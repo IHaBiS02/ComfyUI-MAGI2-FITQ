@@ -1,0 +1,351 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 ComfyUI-MAGI2-FITQ contributors
+"""Triton Grouped INT8 GEMM (+ CPU/eager reference) for Zero-Centre FITQ 2.0 Multi-Head MoE."""
+
+from __future__ import annotations
+
+import math
+from typing import Literal, Optional
+
+import torch
+import torch.nn.functional as F
+
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except Exception:
+    triton = None
+    tl = None
+    _HAS_TRITON = False
+
+
+def route_head_tokens(
+    x_h: torch.Tensor,
+    router_weight: torch.Tensor,
+    expert_bias: Optional[torch.Tensor],
+    *,
+    top_k: int,
+    route_scale: float,
+    score_func: Literal["sigmoid", "softmax"] = "sigmoid",
+    route_norm: bool = True,
+    norm_eps: float = 1e-12,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """FP32 routing for one head (`x_h [S, D]`) returning `(gather_ids, probs_sorted, expert_offsets)`.
+
+    Matches FlashInfer `multi_head_latent_moe` & SandAI MAGI-2:
+    - `expert_bias` steers top-k selection only; routing weights use unbiased scores.
+    - Supports `sigmoid` (default) or `softmax` scoring and optional L1 normalization (`route_norm`).
+    """
+    num_experts = router_weight.shape[0]
+    logits = torch.matmul(x_h.float(), router_weight.float().t())  # [S, E]
+    if score_func == "sigmoid":
+        scores = torch.sigmoid(logits)
+    elif score_func == "softmax":
+        scores = F.softmax(logits, dim=-1)
+    else:
+        raise ValueError(f"Unsupported routing score_func: {score_func!r}")
+    choice_scores = scores + expert_bias.float().unsqueeze(0) if expert_bias is not None else scores
+    topk_ids = torch.topk(choice_scores, k=top_k, dim=-1).indices  # [S, K]
+    topk_probs = scores.gather(-1, topk_ids)
+    if route_norm:
+        denom = topk_probs.sum(dim=-1, keepdim=True).clamp_min(norm_eps)
+        topk_probs = topk_probs / denom
+    topk_probs = topk_probs * float(route_scale)
+
+    s_len = x_h.shape[0]
+    flat_ids = topk_ids.reshape(-1)  # [S*K]
+    flat_probs = topk_probs.reshape(-1)
+    token_ids = torch.arange(s_len, device=x_h.device, dtype=torch.int32).repeat_interleave(top_k)
+
+    order = torch.argsort(flat_ids, stable=True)
+    gather_ids = token_ids[order]
+    probs_sorted = flat_probs[order].float()
+    counts = torch.bincount(flat_ids, minlength=num_experts).to(torch.int64)
+    offsets = torch.zeros(num_experts + 1, device=x_h.device, dtype=torch.int64)
+    offsets[1:] = counts.cumsum(0)
+    return gather_ids, probs_sorted, offsets
+
+
+def grouped_int8_gemm_eager(
+    a_i8: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_s8: torch.Tensor,
+    w_eff_scale: torch.Tensor,
+    gather_ids: Optional[torch.Tensor],
+    expert_offsets: torch.Tensor,
+    *,
+    rem_centre: float = 0.0,
+    sum_a: Optional[torch.Tensor] = None,
+    w_raw_eff_scale: Optional[torch.Tensor] = None,
+    out_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Exact reference Grouped INT8 GEMM (CPU & CUDA safe): `Y[t, n] = (A[src] @ W[e]^T) * x_scale[src] * w_scale[e, n]`.
+
+    Args:
+        a_i8: `[S_in, K]` int8 activations (indexed by `gather_ids` if provided, else already sorted `[T, K]`).
+        x_scale: `[S_in]` float32 per-token activation scales.
+        w_s8: `[E, N, K]` int8 decoded weights (zero-centre centered for 13/15 FITQ 2.0 codes).
+        w_eff_scale: `[E, N]` float32 effective row scales (`s_row * unit * scale_mult`).
+        gather_ids: optional `[T]` int32 row indices into `a_i8`/`x_scale`. If None, `a_i8` has length `T`.
+        expert_offsets: `[E + 1]` int64 CSR offsets over `[0..T]`.
+        rem_centre: non-zero only for `fq5`/`fq5p5` (`-0.5`); zero for all 13 zero-centre FITQ 2.0 codes.
+    """
+    t_total = int(expert_offsets[-1].item())
+    num_experts, n_out, _ = w_s8.shape
+    out = torch.empty((t_total, n_out), device=a_i8.device, dtype=out_dtype)
+    if t_total == 0:
+        return out
+
+    counts = expert_offsets.diff().tolist()
+    offsets = expert_offsets.tolist()
+    use_rem = rem_centre != 0.0 and sum_a is not None
+    raw_scale = w_eff_scale if w_raw_eff_scale is None else w_raw_eff_scale
+
+    for e, cnt in enumerate(counts):
+        if cnt == 0:
+            continue
+        start = offsets[e]
+        stop = start + cnt
+        if gather_ids is not None:
+            idx = gather_ids[start:stop].long()
+            a_blk = a_i8.index_select(0, idx)
+            xs_blk = x_scale.index_select(0, idx)
+            sa_blk = sum_a.index_select(0, idx) if use_rem else None
+        else:
+            a_blk = a_i8[start:stop]
+            xs_blk = x_scale[start:stop]
+            sa_blk = sum_a[start:stop] if use_rem else None
+
+        # Exact integer dot product in int32 -> float32 scaling (matches FORMAT.md §2.2).
+        acc_f32 = torch.matmul(a_blk.to(torch.float32), w_s8[e].to(torch.float32).t())
+        y_blk = acc_f32 * xs_blk[:, None] * w_eff_scale[e][None, :]
+        if use_rem and sa_blk is not None:
+            y_blk = y_blk - (float(rem_centre) * sa_blk.float() * xs_blk)[:, None] * raw_scale[e][None, :]
+        out[start:stop] = y_blk.to(out_dtype)
+    return out
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _binary_search_expert(
+        cu_tiles_ptr,
+        tile_id,
+        NUM_EXPERTS: tl.constexpr,
+        LOG2_EXPERTS: tl.constexpr,
+    ):
+        lo = 0
+        hi = NUM_EXPERTS
+        for _ in tl.static_range(0, LOG2_EXPERTS + 1):
+            mid = (lo + hi + 1) // 2
+            below = tl.load(cu_tiles_ptr + mid) <= tile_id
+            lo = tl.where(below, mid, lo)
+            hi = tl.where(below, hi, mid - 1)
+        return lo
+
+    @triton.jit
+    def _grouped_int8_gemm_kernel(
+        a_ptr,
+        xs_ptr,
+        w_ptr,
+        ws_ptr,
+        out_ptr,
+        gather_ptr,
+        offsets_ptr,
+        cu_tiles_ptr,
+        stride_a_m,
+        stride_a_k,
+        stride_w_e,
+        stride_w_n,
+        stride_w_k,
+        stride_ws_e,
+        stride_ws_n,
+        stride_out_m,
+        stride_out_n,
+        N,
+        K,
+        HAS_GATHER: tl.constexpr,
+        NUM_EXPERTS: tl.constexpr,
+        LOG2_EXPERTS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+
+        total_m_tiles = tl.load(cu_tiles_ptr + NUM_EXPERTS)
+        if pid_m >= total_m_tiles:
+            return
+
+        expert_id = _binary_search_expert(cu_tiles_ptr, pid_m, NUM_EXPERTS, LOG2_EXPERTS)
+        expert_i64 = expert_id.to(tl.int64)
+        tile_in_e = (pid_m - tl.load(cu_tiles_ptr + expert_id)).to(tl.int64)
+        t_start = tl.load(offsets_ptr + expert_id).to(tl.int64) + tile_in_e * BLOCK_M
+        t_end = tl.load(offsets_ptr + expert_id + 1).to(tl.int64)
+        m_valid = tl.minimum(t_start + BLOCK_M, t_end) - t_start
+
+        offs_m = tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K)
+        mask_m = offs_m < m_valid
+        mask_n = offs_n < N
+
+        out_row_idx = t_start + offs_m
+        if HAS_GATHER:
+            src_rows = tl.load(gather_ptr + out_row_idx, mask=mask_m, other=0).to(tl.int64)
+        else:
+            src_rows = out_row_idx.to(tl.int64)
+
+        xs = tl.load(xs_ptr + src_rows, mask=mask_m, other=0.0).to(tl.float32)
+        ws = tl.load(
+            ws_ptr + expert_i64 * stride_ws_e + offs_n * stride_ws_n,
+            mask=mask_n,
+            other=0.0,
+        ).to(tl.float32)
+
+        acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.int32)
+        for k0 in tl.range(0, K, BLOCK_K):
+            k_offs = k0 + offs_k
+            mask_k = k_offs < K
+            a_blk = tl.load(
+                a_ptr + src_rows[:, None] * stride_a_m + k_offs[None, :] * stride_a_k,
+                mask=mask_m[:, None] & mask_k[None, :],
+                other=0,
+            )
+            # Load W[e, N, K] transposed as [BLOCK_K, BLOCK_N] for int8 x int8 -> int32 tl.dot.
+            w_blk = tl.load(
+                w_ptr
+                + expert_i64 * stride_w_e
+                + offs_n[None, :] * stride_w_n
+                + k_offs[:, None] * stride_w_k,
+                mask=mask_k[:, None] & mask_n[None, :],
+                other=0,
+            )
+            acc = tl.dot(a_blk, w_blk, acc, out_dtype=tl.int32)
+
+        y = acc.to(tl.float32) * xs[:, None] * ws[None, :]
+        tl.store(
+            out_ptr + out_row_idx[:, None] * stride_out_m + offs_n[None, :] * stride_out_n,
+            y.to(out_ptr.dtype.element_ty),
+            mask=mask_m[:, None] & mask_n[None, :],
+        )
+
+
+def will_use_triton_grouped_int8(
+    device: torch.device,
+    *,
+    rem_centre: float,
+    n_out: int,
+    k_in: int,
+) -> bool:
+    """Single source of truth for whether `grouped_int8_gemm` launches Triton vs eager fallback."""
+    return (
+        _HAS_TRITON
+        and device.type == "cuda"
+        and rem_centre == 0.0
+        and (k_in % 16) == 0
+        and (n_out % 16) == 0
+        and torch.cuda.get_device_capability(device) >= (8, 0)
+    )
+
+
+def grouped_int8_gemm(
+    a_i8: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_s8: torch.Tensor,
+    w_eff_scale: torch.Tensor,
+    gather_ids: Optional[torch.Tensor],
+    expert_offsets: torch.Tensor,
+    *,
+    rem_centre: float = 0.0,
+    sum_a: Optional[torch.Tensor] = None,
+    w_raw_eff_scale: Optional[torch.Tensor] = None,
+    out_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Dispatch Grouped INT8 GEMM to Triton on CUDA (when zero-centre) or exact eager fallback."""
+    t_total = int(expert_offsets[-1].item())
+    num_experts, n_out, k_in = w_s8.shape
+    if (
+        a_i8.device != w_s8.device
+        or a_i8.device != x_scale.device
+        or a_i8.device != w_eff_scale.device
+        or a_i8.device != expert_offsets.device
+        or (gather_ids is not None and gather_ids.device != a_i8.device)
+    ):
+        raise ValueError(
+            f"All grouped_int8_gemm inputs must reside on the same device (got a_i8={a_i8.device}, w_s8={w_s8.device})"
+        )
+
+    can_use_triton = (
+        will_use_triton_grouped_int8(a_i8.device, rem_centre=rem_centre, n_out=n_out, k_in=k_in)
+        and w_s8.is_cuda
+        and a_i8.dtype == torch.int8
+        and w_s8.dtype == torch.int8
+        and t_total > 0
+    )
+    if not can_use_triton:
+        return grouped_int8_gemm_eager(
+            a_i8,
+            x_scale,
+            w_s8,
+            w_eff_scale,
+            gather_ids,
+            expert_offsets,
+            rem_centre=rem_centre,
+            sum_a=sum_a,
+            w_raw_eff_scale=w_raw_eff_scale,
+            out_dtype=out_dtype,
+        )
+
+    a_i8 = a_i8.contiguous()
+    x_scale = x_scale.contiguous()
+    w_s8 = w_s8.contiguous()
+    w_eff_scale = w_eff_scale.contiguous()
+    expert_offsets = expert_offsets.contiguous()
+    if gather_ids is not None:
+        gather_ids = gather_ids.contiguous()
+
+    with torch.cuda.device(a_i8.device):
+        out = torch.empty((t_total, n_out), device=a_i8.device, dtype=out_dtype)
+        block_m, block_n, block_k = 64, 64, 64
+        counts = expert_offsets.diff()
+        tiles_per_expert = (counts + block_m - 1) // block_m
+        cu_tiles = torch.zeros(num_experts + 1, device=a_i8.device, dtype=torch.int32)
+        cu_tiles[1:] = torch.cumsum(tiles_per_expert, dim=0, dtype=torch.int32)
+        max_m_tiles = (t_total + block_m - 1) // block_m + num_experts
+        log2_e = max(1, math.ceil(math.log2(max(num_experts, 1) + 1)))
+        grid = (max_m_tiles, triton.cdiv(n_out, block_n))
+
+        _grouped_int8_gemm_kernel[grid](
+            a_i8,
+            x_scale,
+            w_s8,
+            w_eff_scale,
+            out,
+            gather_ids if gather_ids is not None else expert_offsets,
+            expert_offsets,
+            cu_tiles,
+            a_i8.stride(0),
+            a_i8.stride(1),
+            w_s8.stride(0),
+            w_s8.stride(1),
+            w_s8.stride(2),
+            w_eff_scale.stride(0),
+            w_eff_scale.stride(1),
+            out.stride(0),
+            out.stride(1),
+            n_out,
+            k_in,
+            HAS_GATHER=gather_ids is not None,
+            NUM_EXPERTS=num_experts,
+            LOG2_EXPERTS=log2_e,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            num_stages=2,
+            num_warps=4,
+        )
+    return out

@@ -1,0 +1,1317 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 ComfyUI-MAGI2-FITQ contributors
+"""Block-Wise Sequential GPTAQ + Causal Expert-Streamed LDLQ driver for MAGI-2 & MAGI-2-preview."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, Optional
+
+import torch
+
+from ..fitq_interop import FitqInterop, get_fitq_interop
+from ..kernels.fitq2_moe_bank import (
+    FITQMHLMoEBank,
+    Fitq2HeadWeights,
+    _decode_bank_s8_centered,
+    _quantize_act_head,
+)
+from ..kernels.triton_grouped_int8 import grouped_int8_gemm, route_head_tokens
+from ..model.dit import Magi2TransformerLayer
+from ..model.mhc import FlagshipHyperConnection, GroupedLinear, preview_mhc_post, swiglu7, swiglu7_pair
+from .calib_flow import Block0CalibrationSample
+from .head_ldlq import (
+    quantize_head_projection_bank,
+    resolve_encoder_device,
+    shrink_single_expert_hessian,
+    shrink_sparse_expert_hessians,
+)
+
+
+@dataclass
+class HeadRoutingStats:
+    """Single-head routed expert `H`/`C` statistics for `w13` and optionally `w2` (post-SwiGLU7)."""
+
+    h_w13: torch.Tensor                  # [E, D, D] float64
+    c_w13: torch.Tensor                  # [E, D, D] float64
+    h_head: torch.Tensor                 # [D, D] float64 (summed over `head_tokens` rows)
+    counts: torch.Tensor                 # [E] int64
+    head_tokens: int = 0                 # Exact number of tokens S accumulated into `h_head`
+    h_w2: Optional[torch.Tensor] = None  # [E, I, I] float64
+    c_w2: Optional[torch.Tensor] = None  # [E, I, I] float64
+    h_head_w2: Optional[torch.Tensor] = None  # [I, I] float64 (summed over `counts.sum()` routed rows)
+
+
+@dataclass
+class CoreLinearStats:
+    """Per-linear `H` and `C` GPTAQ statistics for 2D single-modality core linears inside a layer."""
+
+    h_sum: torch.Tensor  # [K, K] float64
+    c_sum: torch.Tensor  # [K, K] float64
+    n_tokens: int = 0
+
+    def normalized(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.n_tokens <= 0:
+            k = self.h_sum.shape[0]
+            return torch.eye(k, dtype=torch.float64), torch.zeros((k, k), dtype=torch.float64)
+        inv = 1.0 / float(self.n_tokens)
+        return self.h_sum * inv, self.c_sum * inv
+
+
+def _infer_layer_dtype(layer: Magi2TransformerLayer) -> torch.dtype:
+    qkv = layer.attention.linear_qkv
+    if hasattr(qkv, "weight") and qkv.weight is not None and qkv.weight.is_floating_point():
+        return qkv.weight.dtype
+    for p in layer.parameters():
+        if p.is_floating_point() and p.dtype in (torch.bfloat16, torch.float16):
+            return p.dtype
+    return torch.float32
+
+
+def _move_layer_core_to_device(layer: Magi2TransformerLayer, device: torch.device) -> None:
+    """Move all non-expert layer submodules to `device` while keeping dense BF16 experts on CPU."""
+    moe_mod = layer.mlp.moe_mlp if layer.is_moe else None
+    saved_w13 = None
+    saved_w2 = None
+    if moe_mod is not None:
+        saved_w13 = moe_mod._parameters.get("W_gate_up")
+        saved_w2 = moe_mod._parameters.get("W_down")
+        moe_mod._parameters["W_gate_up"] = None
+        moe_mod._parameters["W_down"] = None
+    try:
+        layer.to(device)
+    finally:
+        if moe_mod is not None:
+            moe_mod._parameters["W_gate_up"] = saved_w13
+            moe_mod._parameters["W_down"] = saved_w2
+
+
+@torch.no_grad()
+def execute_dense_head_streamed(
+    x_h: torch.Tensor,
+    rw_h: torch.Tensor,
+    eb_h: torch.Tensor,
+    w13_h: torch.Tensor,
+    w2_h: torch.Tensor,
+    *,
+    top_k: int,
+    route_scale: float,
+    score_func: str = "sigmoid",
+    route_norm: bool = True,
+    norm_eps: float = 1e-12,
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+    swiglu_bias: float = 1.0,
+    max_activation_bytes: int = 128 << 20,
+) -> torch.Tensor:
+    """Exact BF16/FP32 forward for ONE routing head with CPU-resident `(w13_h, w2_h)` and chunked scratch."""
+    s_len, d = x_h.shape
+    if s_len == 0:
+        return torch.zeros_like(x_h)
+    d_expert = int(w13_h.shape[1]) // 2
+    # Bound simultaneous gathered routed input + output + SwiGLU7 FP32 intermediates.
+    bytes_per_routed_row = (8 * d_expert * 4) + (d * 12)
+    token_chunk = max(1, int(max_activation_bytes) // max(1, top_k * bytes_per_routed_row))
+    row_chunk = max(1, int(max_activation_bytes) // max(1, bytes_per_routed_row))
+
+    out = torch.empty((s_len, d), device=x_h.device, dtype=x_h.dtype)
+    for t0 in range(0, s_len, token_chunk):
+        t1 = min(t0 + token_chunk, s_len)
+        xc = x_h[t0:t1]
+        c_len = t1 - t0
+        gather_ids, probs_sorted, offsets = route_head_tokens(
+            xc,
+            rw_h,
+            eb_h,
+            top_k=top_k,
+            route_scale=route_scale,
+            score_func=score_func,
+            route_norm=route_norm,
+            norm_eps=norm_eps,
+        )
+        if int(offsets[-1].item()) == 0:
+            out[t0:t1].zero_()
+            del gather_ids, probs_sorted, offsets
+            continue
+
+        chunk_out = torch.zeros((c_len, d), device=x_h.device, dtype=torch.float32)
+        counts = offsets.diff().tolist()
+        off_list = offsets.tolist()
+        for e, cnt in enumerate(counts):
+            if cnt == 0:
+                continue
+            st, en = off_list[e], off_list[e + 1]
+            w13_e = w13_h[e].to(device=x_h.device, dtype=xc.dtype)
+            w2_e = w2_h[e].to(device=x_h.device, dtype=xc.dtype)
+            for r0 in range(st, en, row_chunk):
+                r1 = min(r0 + row_chunk, en)
+                idx = gather_ids[r0:r1].long()
+                rows = xc.index_select(0, idx)
+                g_part, u_part = torch.matmul(rows, w13_e.t()).chunk(2, dim=-1)
+                act = swiglu7_pair(
+                    g_part, u_part, alpha=swiglu_alpha, limit=swiglu_limit, bias=swiglu_bias
+                ).to(rows.dtype)
+                y_rows = torch.matmul(act, w2_e.t()).float()
+                chunk_out.index_add_(0, idx, y_rows * probs_sorted[r0:r1, None])
+                del idx, rows, g_part, u_part, act, y_rows
+            del w13_e, w2_e
+        out[t0:t1] = chunk_out.to(x_h.dtype)
+        del chunk_out, gather_ids, probs_sorted, offsets
+    return out
+
+
+@torch.no_grad()
+def capture_layer_inputs(
+    layer: Magi2TransformerLayer,
+    samples: list[Block0CalibrationSample],
+    target_names: set[str],
+    *,
+    device: torch.device | str = "cpu",
+    head_loader_fn: Optional[Callable[[int], tuple[torch.Tensor, torch.Tensor]]] = None,
+) -> tuple[dict[str, list[torch.Tensor]], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]:
+    """Run `layer` on `samples` (streaming MoE heads one at a time if `head_loader_fn` is set).
+
+    Returns `(captured_by_mod, y_out_list, moe_in_list, merge_in_list)` — all CPU tensors.
+    """
+    dev = torch.device(device)
+    _move_layer_core_to_device(layer, dev)
+    comp_dtype = _infer_layer_dtype(layer)
+
+    targets: dict[str, GroupedLinear] = {}
+    for name, mod in layer.named_modules():
+        if name in target_names and isinstance(mod, GroupedLinear) and mod.num_modality == 1:
+            targets[name] = mod
+
+    captured: dict[str, list[torch.Tensor]] = {name: [] for name in targets}
+    y_out_list: list[torch.Tensor] = []
+    moe_in_list: list[torch.Tensor] = []
+    merge_in_list: list[torch.Tensor] = []
+
+    if not layer.is_moe or head_loader_fn is None:
+        for s_item in samples:
+            cur: dict[str, torch.Tensor] = {}
+            hooks = []
+            for name, mod in targets.items():
+                def _mk(key: str):
+                    def _hk(_m, inputs):
+                        cur[key] = inputs[0].detach().cpu()
+                    return _hk
+                hooks.append(mod.register_forward_pre_hook(_mk(name)))
+            if layer.is_moe:
+                def _hk_moe(_m, inputs):
+                    cur["__moe_in__"] = inputs[0].detach().cpu()
+                def _hk_merge(_m, inputs):
+                    cur["__merge_in__"] = inputs[0].detach().cpu()
+                hooks.append(layer.mlp.moe_mlp.register_forward_pre_hook(_hk_moe))
+                hooks.append(layer.mlp.merge_linear.register_forward_pre_hook(_hk_merge))
+            try:
+                x_in = s_item.hidden.to(device=dev, dtype=comp_dtype)
+                y = layer(
+                    x_in,
+                    s_item.rope.to(dev),
+                    s_item.make_ctx(dev),
+                    local_attn_spec=s_item.local_attn_spec,
+                )
+                y_out_list.append(y.detach().cpu())
+            finally:
+                for hk in hooks:
+                    hk.remove()
+            for name in targets:
+                if name in cur:
+                    captured[name].append(cur[name])
+            if "__moe_in__" in cur:
+                moe_in_list.append(cur["__moe_in__"])
+            if "__merge_in__" in cur:
+                merge_in_list.append(cur["__merge_in__"])
+        return captured, y_out_list, moe_in_list, merge_in_list
+
+    # Streaming head-by-head reference MoE execution: only 1 head in RAM at a time!
+    moe_layer = layer.mlp
+    moe = moe_layer.moe_mlp
+    h_cnt = moe.num_heads
+    e_cnt = moe.num_experts
+    d_head = moe.d_head
+    rw = moe.router.weight.to(dev).view(h_cnt, e_cnt, d_head)
+    eb = moe.router.expert_bias.to(dev).view(h_cnt, e_cnt)
+
+    cached_state = []
+    for s_item in samples:
+        cur: dict[str, torch.Tensor] = {}
+        hooks = []
+        for name, mod in targets.items():
+            if name == "mlp.merge_linear":
+                continue
+            def _mk2(key: str):
+                def _hk(_m, inputs):
+                    cur[key] = inputs[0].detach().cpu()
+                return _hk
+            hooks.append(mod.register_forward_pre_hook(_mk2(name)))
+        try:
+            x = s_item.hidden.to(device=dev, dtype=comp_dtype)
+            rope = s_item.rope.to(dev)
+            ctx = s_item.make_ctx(dev)
+            s_after_attn, h_post_m, h_res_m, mlp_in = layer.forward_attention_residual(
+                x, rope, ctx, local_attn_spec=s_item.local_attn_spec
+            )
+
+            x_norm = moe_layer.pre_norm(mlp_in, ctx.sizes)
+            moe_in = moe_layer.split_linear(x_norm)
+            shared_act = swiglu7(
+                moe_layer.shared_gate_up_proj(x_norm),
+                layout=moe_layer.swiglu_layout,
+                alpha=moe_layer.swiglu_alpha,
+                limit=moe_layer.swiglu_limit,
+                bias=moe_layer.swiglu_bias,
+                out_dtype=mlp_in.dtype,
+            )
+            shared_out = moe_layer.shared_down_proj(shared_act)
+            spec_act = swiglu7(
+                moe_layer.modality_gate_up_proj(x_norm, ctx.sizes),
+                layout=moe_layer.swiglu_layout,
+                alpha=moe_layer.swiglu_alpha,
+                limit=moe_layer.swiglu_limit,
+                bias=moe_layer.swiglu_bias,
+                out_dtype=mlp_in.dtype,
+            )
+            spec_out = moe_layer.modality_down_proj(spec_act, ctx.sizes)
+            shared_plus_spec = (shared_out + spec_out).detach().cpu()
+        finally:
+            for hk in hooks:
+                hk.remove()
+
+        for name in targets:
+            if name in cur:
+                captured[name].append(cur[name])
+        moe_in_cpu = moe_in.detach().cpu()
+        moe_in_list.append(moe_in_cpu)
+        cached_state.append((
+            s_after_attn.detach().cpu(),
+            None if h_post_m is None else h_post_m.detach().cpu(),
+            None if h_res_m is None else h_res_m.detach().cpu(),
+            shared_plus_spec,
+            list(ctx.sizes),
+        ))
+
+    routed_accum = [
+        torch.empty((mi.shape[0], h_cnt, d_head), dtype=mi.dtype)
+        for mi in moe_in_list
+    ]
+    for h_idx in range(h_cnt):
+        w13_h, w2_h = head_loader_fn(h_idx)
+        for s_idx, mi_cpu in enumerate(moe_in_list):
+            xh = mi_cpu.view(-1, h_cnt, d_head)[:, h_idx].to(device=dev)
+            routed_accum[s_idx][:, h_idx] = execute_dense_head_streamed(
+                xh,
+                rw[h_idx],
+                eb[h_idx],
+                w13_h,
+                w2_h,
+                top_k=moe.top_k,
+                route_scale=moe.route_scale,
+                score_func=moe.score_func,
+                route_norm=moe.route_norm,
+                norm_eps=moe.norm_eps,
+                swiglu_alpha=moe.swiglu_alpha,
+                swiglu_limit=moe.swiglu_limit,
+                swiglu_bias=moe.swiglu_bias,
+            ).detach().cpu()
+        del w13_h, w2_h
+
+    post_fn = FlagshipHyperConnection.post if layer.mhc_style == "flagship" else preview_mhc_post
+    for s_idx, (s_after_attn_c, h_post_m_c, h_res_m_c, shared_spec_c, ctx_sizes) in enumerate(cached_state):
+        merge_in_cpu = routed_accum[s_idx].reshape(-1, h_cnt * d_head)
+        merge_in_list.append(merge_in_cpu)
+        if "mlp.merge_linear" in targets:
+            captured["mlp.merge_linear"].append(merge_in_cpu)
+        routed_out = moe_layer.merge_linear(merge_in_cpu.to(device=dev, dtype=comp_dtype))
+        mlp_out = routed_out + shared_spec_c.to(device=dev, dtype=comp_dtype)
+        if not layer.mhc_enabled:
+            if layer.mlp_post_norm is not None:
+                mlp_out = layer.mlp_post_norm(mlp_out, ctx_sizes)
+            y_out = s_after_attn_c.to(device=dev, dtype=comp_dtype) + mlp_out
+        else:
+            y_s = post_fn(
+                s_after_attn_c.to(device=dev, dtype=comp_dtype),
+                mlp_out,
+                h_post_m_c.to(device=dev, dtype=comp_dtype),
+                h_res_m_c.to(device=dev, dtype=comp_dtype),
+            )
+            y_out = y_s.reshape(y_s.shape[0], -1)
+        y_out_list.append(y_out.detach().cpu())
+
+    return captured, y_out_list, moe_in_list, merge_in_list
+
+
+def compute_linear_stats_from_pairs(
+    fp_inputs: list[torch.Tensor],
+    q_inputs: list[torch.Tensor],
+    *,
+    row_chunk: int = 4096,
+) -> CoreLinearStats:
+    if not q_inputs:
+        raise ValueError("Empty input list for CoreLinearStats")
+    k = int(q_inputs[0].shape[-1])
+    h_sum = torch.zeros((k, k), dtype=torch.float64)
+    c_sum = torch.zeros((k, k), dtype=torch.float64)
+    n_tok = 0
+    step = max(1, int(row_chunk))
+    for xf, xq in zip(fp_inputs, q_inputs):
+        rows = int(xq.shape[0])
+        if rows == 0:
+            continue
+        for r0 in range(0, rows, step):
+            r1 = min(r0 + step, rows)
+            xf_d = xf[r0:r1].double()
+            xq_d = xq[r0:r1].double()
+            h_sum.add_(xq_d.t() @ xq_d)
+            c_sum.add_((xf_d - xq_d).t() @ xq_d)
+            del xf_d, xq_d
+        n_tok += rows
+    return CoreLinearStats(h_sum=h_sum, c_sum=c_sum, n_tokens=n_tok)
+
+
+@torch.no_grad()
+def collect_core_linear_stats(
+    layer: Magi2TransformerLayer,
+    samples_fp: list[Block0CalibrationSample],
+    samples_q: list[Block0CalibrationSample],
+    target_names: set[str],
+    *,
+    device: torch.device | str = "cpu",
+    head_loader_fn: Optional[Callable[[int], tuple[torch.Tensor, torch.Tensor]]] = None,
+) -> tuple[dict[str, CoreLinearStats], list[torch.Tensor]]:
+    """Collect exact `(H, C)` for selected 2D `GroupedLinear` submodules inside `layer`."""
+    cap_fp, y_fp_list, _, _ = capture_layer_inputs(
+        layer, samples_fp, target_names, device=device, head_loader_fn=head_loader_fn
+    )
+    cap_q, _, _, _ = capture_layer_inputs(
+        layer, samples_q, target_names, device=device, head_loader_fn=head_loader_fn
+    )
+    stats: dict[str, CoreLinearStats] = {}
+    for name in cap_fp:
+        if cap_fp[name] and cap_q[name]:
+            stats[name] = compute_linear_stats_from_pairs(cap_fp[name], cap_q[name])
+    return stats, y_fp_list
+
+
+@torch.no_grad()
+def extract_moe_inputs_for_samples(
+    layer: Magi2TransformerLayer,
+    samples: list[Block0CalibrationSample],
+    *,
+    device: torch.device | str = "cpu",
+) -> list[torch.Tensor]:
+    """Compute `split_linear(pre_norm(mlp_in))` on CPU for every sample using `layer`'s current attention & split_linear."""
+    dev = torch.device(device)
+    _move_layer_core_to_device(layer, dev)
+    comp_dtype = _infer_layer_dtype(layer)
+    moe_layer = layer.mlp
+    out: list[torch.Tensor] = []
+    for s_sample in samples:
+        x = s_sample.hidden.to(device=dev, dtype=comp_dtype)
+        rope = s_sample.rope.to(dev)
+        ctx = s_sample.make_ctx(dev)
+        _, _, _, mlp_in = layer.forward_attention_residual(
+            x, rope, ctx, local_attn_spec=s_sample.local_attn_spec
+        )
+        x_norm = moe_layer.pre_norm(mlp_in, ctx.sizes)
+        out.append(moe_layer.split_linear(x_norm).detach().cpu())
+    return out
+
+
+def _normalize_head_hessian(h_head_sum: torch.Tensor, denom: float) -> torch.Tensor:
+    k = h_head_sum.shape[0]
+    h_norm = h_head_sum.to(torch.float64)
+    if denom > 0.0:
+        h_norm = h_norm / float(denom)
+    if float(h_norm.diagonal().sum().item()) <= 0.0:
+        return torch.eye(k, dtype=torch.float64)
+    return h_norm
+
+
+@torch.no_grad()
+def _route_head_samples(
+    head_idx: int,
+    moe_in_fp_list: list[torch.Tensor],
+    moe_in_q_list: list[torch.Tensor],
+    rw_h: torch.Tensor,
+    eb_h: torch.Tensor,
+    *,
+    num_heads: int,
+    num_experts: int,
+    d_head: int,
+    top_k: int,
+    route_scale: float,
+    score_func: str,
+    route_norm: bool,
+    norm_eps: float,
+    device: torch.device,
+    row_chunk: int = 4096,
+) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], torch.Tensor, torch.Tensor, int]:
+    """Route all calibration samples for ONE head once; returns compact int32 `(gather_ids, offsets)` + `h_head` + `counts`."""
+    rw_dev = rw_h.to(device)
+    eb_dev = eb_h.to(device)
+    h_head = torch.zeros((d_head, d_head), dtype=torch.float64)
+    counts = torch.zeros((num_experts,), dtype=torch.int64)
+    head_tokens = 0
+    routed_indices: list[tuple[torch.Tensor, torch.Tensor]] = []
+    step = max(1, int(row_chunk))
+
+    for mi_q in moe_in_q_list:
+        xq_cpu = mi_q.view(-1, num_heads, d_head)[:, head_idx]
+        rows = int(xq_cpu.shape[0])
+        exp_buckets: list[list[torch.Tensor]] = [[] for _ in range(num_experts)]
+        for r0 in range(0, rows, step):
+            r1 = min(r0 + step, rows)
+            xq_c = xq_cpu[r0:r1].to(device=device)
+            g_c, _, off_c = route_head_tokens(
+                xq_c,
+                rw_dev,
+                eb_dev,
+                top_k=top_k,
+                route_scale=route_scale,
+                score_func=score_func,
+                route_norm=route_norm,
+                norm_eps=norm_eps,
+            )
+            g_cpu = g_c.detach().cpu()
+            off_list = off_c.detach().cpu().tolist()
+            for e in range(num_experts):
+                s_e, e_e = off_list[e], off_list[e + 1]
+                if e_e > s_e:
+                    exp_buckets[e].append(g_cpu[s_e:e_e] + int(r0))
+            xq_d = xq_c.double()
+            h_head.add_((xq_d.t() @ xq_d).cpu())
+            del xq_c, xq_d, g_c, off_c
+
+        offsets_list = [0]
+        flat_parts: list[torch.Tensor] = []
+        for e in range(num_experts):
+            if exp_buckets[e]:
+                merged_e = exp_buckets[e][0] if len(exp_buckets[e]) == 1 else torch.cat(exp_buckets[e], dim=0)
+                flat_parts.append(merged_e)
+                offsets_list.append(offsets_list[-1] + int(merged_e.numel()))
+            else:
+                offsets_list.append(offsets_list[-1])
+        gather_all = (
+            torch.cat(flat_parts, dim=0).to(torch.int32)
+            if flat_parts
+            else torch.empty((0,), dtype=torch.int32)
+        )
+        offsets_all = torch.tensor(offsets_list, dtype=torch.int32)
+        head_tokens += rows
+        counts.add_(offsets_all.diff())
+        routed_indices.append((gather_all, offsets_all))
+    return routed_indices, h_head, counts, head_tokens
+
+
+@torch.no_grad()
+def _replay_student_w13_expert_rows(
+    xq_rows: torch.Tensor,
+    *,
+    w13_s8_e: torch.Tensor,
+    eff13_e: torch.Tensor,
+    raw_eff13_e: torch.Tensor,
+    rc13: float,
+    sign13_dev: Optional[torch.Tensor],
+    w13_rot_in: int,
+    swiglu_alpha: float,
+    swiglu_limit: float,
+    swiglu_bias: float,
+    replay_dtype: torch.dtype,
+    interop: FitqInterop,
+) -> torch.Tensor:
+    """Execute the EXACT runtime FITQ2 W13 + SwiGLU7 path (including `replay_dtype` rounding) for one expert's row chunk."""
+    dev = xq_rows.device
+    xq_cast = xq_rows.to(dtype=replay_dtype)
+    a13_i8, x13_scale, sum_a13 = _quantize_act_head(xq_cast, sign13_dev, w13_rot_in, interop)
+    sub_off = torch.tensor([0, int(xq_cast.shape[0])], device=dev, dtype=torch.int32)
+    gu_q = grouped_int8_gemm(
+        a13_i8,
+        x13_scale,
+        w13_s8_e.unsqueeze(0),
+        eff13_e.unsqueeze(0),
+        None,
+        sub_off,
+        rem_centre=rc13,
+        sum_a=sum_a13,
+        w_raw_eff_scale=raw_eff13_e.unsqueeze(0),
+        out_dtype=torch.float32,
+    )
+    del a13_i8, x13_scale, sum_a13, sub_off
+    gq, uq = gu_q.chunk(2, dim=-1)
+    act_q = swiglu7_pair(gq, uq, alpha=swiglu_alpha, limit=swiglu_limit, bias=swiglu_bias).to(replay_dtype)
+    del gu_q, gq, uq
+    return act_q
+
+
+@torch.no_grad()
+def replay_causal_w2_head_hessian_only(
+    moe_in_q_list: list[torch.Tensor],
+    routed_indices: list[tuple[torch.Tensor, torch.Tensor]],
+    *,
+    head_idx: int,
+    num_heads: int,
+    d_head: int,
+    d_expert: int,
+    w13_s8: torch.Tensor,
+    eff13: torch.Tensor,
+    raw_eff13: torch.Tensor,
+    rc13: float,
+    sign13_dev: Optional[torch.Tensor],
+    w13_rot_in: int,
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+    swiglu_bias: float = 1.0,
+    replay_dtype: torch.dtype = torch.bfloat16,
+    max_activation_bytes: int = 128 << 20,
+    device: torch.device | str = "cpu",
+    interop: Optional[FitqInterop] = None,
+) -> torch.Tensor:
+    """Stream causal student W2 head Hessian `H_head_w2 [I, I]` with ZERO retained `[T, I]` activations."""
+    interop = interop or get_fitq_interop()
+    dev = torch.device(device)
+    # Budget per row: gate_up FP32 (2*I*4) + SwiGLU7 FP32 (~6*I*4) + act_q FP64 (I*8)
+    bytes_per_row = max(1, (8 * d_expert * 4) + (d_expert * 8))
+    row_chunk = max(1, min(4096, int(max_activation_bytes) // bytes_per_row))
+
+    h_head_w2 = torch.zeros((d_expert, d_expert), dtype=torch.float64)
+    for mi_q, (gather_c, offsets_c) in zip(moe_in_q_list, routed_indices):
+        if int(offsets_c[-1].item()) == 0:
+            continue
+        xq_h = mi_q.view(-1, num_heads, d_head)[:, head_idx]
+        counts_l = offsets_c.diff().tolist()
+        off_l = offsets_c.tolist()
+        for e, cnt in enumerate(counts_l):
+            if cnt == 0:
+                continue
+            st, en = off_l[e], off_l[e + 1]
+            for r0 in range(st, en, row_chunk):
+                r1 = min(r0 + row_chunk, en)
+                idx = gather_c[r0:r1].long()
+                xq_rows = xq_h.index_select(0, idx).to(device=dev)
+                act_q = _replay_student_w13_expert_rows(
+                    xq_rows,
+                    w13_s8_e=w13_s8[e],
+                    eff13_e=eff13[e],
+                    raw_eff13_e=raw_eff13[e],
+                    rc13=rc13,
+                    sign13_dev=sign13_dev,
+                    w13_rot_in=w13_rot_in,
+                    swiglu_alpha=swiglu_alpha,
+                    swiglu_limit=swiglu_limit,
+                    swiglu_bias=swiglu_bias,
+                    replay_dtype=replay_dtype,
+                    interop=interop,
+                )
+                act_q_d = act_q.double()
+                h_head_w2.add_((act_q_d.t() @ act_q_d).cpu())
+                del xq_rows, act_q, act_q_d
+    return h_head_w2
+
+
+@torch.no_grad()
+def compute_causal_w2_expert_hc_streamed(
+    moe_in_fp_list: list[torch.Tensor],
+    moe_in_q_list: list[torch.Tensor],
+    routed_indices: list[tuple[torch.Tensor, torch.Tensor]],
+    *,
+    head_idx: int,
+    expert_idx: int,
+    num_heads: int,
+    d_head: int,
+    d_expert: int,
+    w13_fp_e: torch.Tensor,
+    w13_s8_e: torch.Tensor,
+    eff13_e: torch.Tensor,
+    raw_eff13_e: torch.Tensor,
+    rc13: float,
+    sign13_dev: Optional[torch.Tensor],
+    w13_rot_in: int,
+    h_head_w2_norm: torch.Tensor,
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+    swiglu_bias: float = 1.0,
+    replay_dtype: torch.dtype = torch.bfloat16,
+    min_tokens_shrink: float = 64.0,
+    max_activation_bytes: int = 128 << 20,
+    device: torch.device | str = "cpu",
+    interop: Optional[FitqInterop] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Stream causal `(H_w2, C_w2)` for ONE expert in bounded row chunks with ZERO retained `[T, I]` buffers.
+
+    Preserves exact `replay_dtype` (BF16/FP16/FP32) rounding at the W13->W2 boundary on BOTH teacher
+    (`execute_dense_head_streamed`) and student (`execute_fitq2_head`) paths.
+    """
+    interop = interop or get_fitq_interop()
+    dev = torch.device(device)
+    bytes_per_row = max(1, (10 * d_expert * 4) + (2 * d_expert * 8))
+    row_chunk = max(1, min(4096, int(max_activation_bytes) // bytes_per_row))
+
+    h_sum = torch.zeros((d_expert, d_expert), dtype=torch.float64)
+    c_sum = torch.zeros((d_expert, d_expert), dtype=torch.float64)
+    n_e = 0
+    w13_fp_dev = w13_fp_e.to(device=dev, dtype=replay_dtype)
+
+    for mi_fp, mi_q, (gather_c, offsets_c) in zip(moe_in_fp_list, moe_in_q_list, routed_indices):
+        st = int(offsets_c[expert_idx].item())
+        en = int(offsets_c[expert_idx + 1].item())
+        if en <= st:
+            continue
+        xf_h = mi_fp.view(-1, num_heads, d_head)[:, head_idx]
+        xq_h = mi_q.view(-1, num_heads, d_head)[:, head_idx]
+        for r0 in range(st, en, row_chunk):
+            r1 = min(r0 + row_chunk, en)
+            idx = gather_c[r0:r1].long()
+            xq_rows = xq_h.index_select(0, idx).to(device=dev)
+            act_q = _replay_student_w13_expert_rows(
+                xq_rows,
+                w13_s8_e=w13_s8_e,
+                eff13_e=eff13_e,
+                raw_eff13_e=raw_eff13_e,
+                rc13=rc13,
+                sign13_dev=sign13_dev,
+                w13_rot_in=w13_rot_in,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_limit=swiglu_limit,
+                swiglu_bias=swiglu_bias,
+                replay_dtype=replay_dtype,
+                interop=interop,
+            )
+            xf_rows = xf_h.index_select(0, idx).to(device=dev, dtype=replay_dtype)
+            gf, uf = torch.matmul(xf_rows, w13_fp_dev.t()).chunk(2, dim=-1)
+            act_f = swiglu7_pair(gf, uf, alpha=swiglu_alpha, limit=swiglu_limit, bias=swiglu_bias).to(replay_dtype)
+            act_q_d = act_q.double()
+            act_f_d = act_f.double()
+            h_sum.add_((act_q_d.t() @ act_q_d).cpu())
+            c_sum.add_(((act_f_d - act_q_d).t() @ act_q_d).cpu())
+            n_e += r1 - r0
+            del xq_rows, xf_rows, gf, uf, act_q, act_f, act_q_d, act_f_d
+
+    del w13_fp_dev
+    h_eff, c_eff = shrink_single_expert_hessian(
+        h_sum, c_sum, float(n_e), h_head_w2_norm, min_tokens=min_tokens_shrink
+    )
+    assert c_eff is not None
+    return h_eff, c_eff
+
+
+@torch.no_grad()
+def replay_causal_w2_head_activations(
+    routed_samples: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+    *,
+    w13_fp: torch.Tensor,
+    w13_code: str,
+    w13_unit: float,
+    w13_rot_in: int,
+    w13_streams: torch.Tensor,
+    w13_s_row: torch.Tensor,
+    w13_sign_in: Optional[torch.Tensor],
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+    swiglu_bias: float = 1.0,
+    replay_dtype: torch.dtype = torch.float32,
+    device: torch.device | str = "cpu",
+    interop: Optional[FitqInterop] = None,
+) -> tuple[list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]], torch.Tensor]:
+    """Small-scale inspection helper returning `(act_f_sorted, act_q_sorted, offsets)` in `replay_dtype`."""
+    interop = interop or get_fitq_interop()
+    dev = torch.device(device)
+    _, n13, d_head = w13_fp.shape
+    d_expert = n13 // 2
+
+    w13_s8, sm13, rc13 = _decode_bank_s8_centered(
+        w13_code, w13_streams.to(dev), n13, d_head, interop
+    )
+    raw_eff13 = w13_s_row.to(device=dev, dtype=torch.float32) * float(w13_unit)
+    eff13 = raw_eff13 * float(sm13)
+    sign13_dev = None if w13_sign_in is None else w13_sign_in.to(dev)
+
+    h_head_w2 = torch.zeros((d_expert, d_expert), dtype=torch.float64)
+    pairs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
+    try:
+        for xf_c, xq_c, gather_c, offsets_c in routed_samples:
+            t_total = int(offsets_c[-1].item())
+            if t_total == 0:
+                empty = torch.empty((0, d_expert), dtype=replay_dtype)
+                pairs.append((empty, empty, offsets_c))
+                continue
+
+            act_q = torch.empty((t_total, d_expert), device=dev, dtype=replay_dtype)
+            act_f = torch.empty((t_total, d_expert), device=dev, dtype=replay_dtype)
+            counts_l = offsets_c.diff().tolist()
+            off_l = offsets_c.tolist()
+            for e, cnt in enumerate(counts_l):
+                if cnt == 0:
+                    continue
+                st, en = off_l[e], off_l[e + 1]
+                idx = gather_c[st:en].long()
+                xq_rows = xq_c.index_select(0, idx).to(device=dev)
+                aq_e = _replay_student_w13_expert_rows(
+                    xq_rows,
+                    w13_s8_e=w13_s8[e],
+                    eff13_e=eff13[e],
+                    raw_eff13_e=raw_eff13[e],
+                    rc13=rc13,
+                    sign13_dev=sign13_dev,
+                    w13_rot_in=w13_rot_in,
+                    swiglu_alpha=swiglu_alpha,
+                    swiglu_limit=swiglu_limit,
+                    swiglu_bias=swiglu_bias,
+                    replay_dtype=replay_dtype,
+                    interop=interop,
+                )
+                act_q[st:en] = aq_e
+                aq_d = aq_e.double()
+                h_head_w2.add_((aq_d.t() @ aq_d).cpu())
+
+                xf_rows = xf_c.index_select(0, idx).to(device=dev, dtype=replay_dtype)
+                w13_e = w13_fp[e].to(device=dev, dtype=replay_dtype)
+                gf, uf = torch.matmul(xf_rows, w13_e.t()).chunk(2, dim=-1)
+                act_f[st:en] = swiglu7_pair(gf, uf, alpha=swiglu_alpha, limit=swiglu_limit, bias=swiglu_bias).to(replay_dtype)
+                del xq_rows, aq_e, aq_d, xf_rows, w13_e, gf, uf
+
+            pairs.append((act_f.detach().cpu(), act_q.detach().cpu(), offsets_c))
+    finally:
+        del w13_s8
+
+    return pairs, h_head_w2
+
+
+@torch.no_grad()
+def compute_causal_w2_expert_hc(
+    act_pairs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    expert_idx: int,
+    h_head_w2_norm: torch.Tensor,
+    *,
+    min_tokens_shrink: float = 64.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute shrunk `(H_w2, C_w2)` for ONE expert `expert_idx` only (64 MiB peak on Flagship 482B)."""
+    k = h_head_w2_norm.shape[0]
+    h_sum = torch.zeros((k, k), dtype=torch.float64)
+    c_sum = torch.zeros((k, k), dtype=torch.float64)
+    n_e = 0
+    for act_f, act_q, offsets in act_pairs:
+        st = int(offsets[expert_idx].item())
+        en = int(offsets[expert_idx + 1].item())
+        if en <= st:
+            continue
+        af = act_f[st:en].double()
+        aq = act_q[st:en].double()
+        h_sum.add_(aq.t() @ aq)
+        c_sum.add_((af - aq).t() @ aq)
+        n_e += en - st
+    h_eff, c_eff = shrink_single_expert_hessian(
+        h_sum, c_sum, float(n_e), h_head_w2_norm, min_tokens=min_tokens_shrink
+    )
+    assert c_eff is not None
+    return h_eff, c_eff
+
+
+@torch.no_grad()
+def collect_single_head_stats(
+    head_idx: int,
+    moe_in_fp_list: list[torch.Tensor],
+    moe_in_q_list: list[torch.Tensor],
+    rw_h: torch.Tensor,
+    eb_h: torch.Tensor,
+    *,
+    num_heads: int,
+    num_experts: int,
+    d_head: int,
+    d_expert: int,
+    top_k: int,
+    route_scale: float,
+    score_func: str = "sigmoid",
+    route_norm: bool = True,
+    norm_eps: float = 1e-12,
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+    swiglu_bias: float = 1.0,
+    w13_h: Optional[torch.Tensor] = None,
+    collect_w2: bool = True,
+    device: torch.device | str = "cpu",
+) -> HeadRoutingStats:
+    """Collect dense `(H, C)` stats for ONE head (utility for inspection & small-scale unit tests)."""
+    dev = torch.device(device)
+    routed, h_head, counts, head_tokens = _route_head_samples(
+        head_idx,
+        moe_in_fp_list,
+        moe_in_q_list,
+        rw_h,
+        eb_h,
+        num_heads=num_heads,
+        num_experts=num_experts,
+        d_head=d_head,
+        top_k=top_k,
+        route_scale=route_scale,
+        score_func=score_func,
+        route_norm=route_norm,
+        norm_eps=norm_eps,
+        device=dev,
+    )
+    do_w2 = bool(collect_w2 and w13_h is not None)
+    st = HeadRoutingStats(
+        h_w13=torch.zeros((num_experts, d_head, d_head), dtype=torch.float64),
+        c_w13=torch.zeros((num_experts, d_head, d_head), dtype=torch.float64),
+        h_head=h_head,
+        counts=counts,
+        head_tokens=head_tokens,
+        h_w2=torch.zeros((num_experts, d_expert, d_expert), dtype=torch.float64) if do_w2 else None,
+        c_w2=torch.zeros((num_experts, d_expert, d_expert), dtype=torch.float64) if do_w2 else None,
+        h_head_w2=torch.zeros((d_expert, d_expert), dtype=torch.float64) if do_w2 else None,
+    )
+    for mi_fp, mi_q, (gather_c, offsets_c) in zip(moe_in_fp_list, moe_in_q_list, routed):
+        xf_c = mi_fp.view(-1, num_heads, d_head)[:, head_idx].float()
+        xq_c = mi_q.view(-1, num_heads, d_head)[:, head_idx].float()
+        counts_l = offsets_c.diff().tolist()
+        off_l = offsets_c.tolist()
+        for e, cnt in enumerate(counts_l):
+            if cnt == 0:
+                continue
+            idx = gather_c[off_l[e] : off_l[e + 1]].long()
+            xq_e = xq_c.index_select(0, idx)
+            xf_e = xf_c.index_select(0, idx)
+            xq_ed = xq_e.double()
+            xf_ed = xf_e.double()
+            st.h_w13[e].add_(xq_ed.t() @ xq_ed)
+            st.c_w13[e].add_((xf_ed - xq_ed).t() @ xq_ed)
+            if do_w2 and w13_h is not None:
+                w13_e = w13_h[e].to(dtype=torch.float32)
+                gf, uf = torch.matmul(xf_e, w13_e.t()).chunk(2, dim=-1)
+                gq, uq = torch.matmul(xq_e, w13_e.t()).chunk(2, dim=-1)
+                af = swiglu7_pair(gf, uf, alpha=swiglu_alpha, limit=swiglu_limit, bias=swiglu_bias).double()
+                aq = swiglu7_pair(gq, uq, alpha=swiglu_alpha, limit=swiglu_limit, bias=swiglu_bias).double()
+                h2_blk = aq.t() @ aq
+                st.h_w2[e].add_(h2_blk)
+                st.c_w2[e].add_((af - aq).t() @ aq)
+                st.h_head_w2.add_(h2_blk)
+    return st
+
+
+@torch.no_grad()
+def collect_moe_head_stats(
+    layer: Magi2TransformerLayer,
+    samples_fp: list[Block0CalibrationSample],
+    samples_q: list[Block0CalibrationSample],
+    *,
+    collect_w2: bool = True,
+    device: torch.device | str = "cpu",
+    head_loader_fn: Optional[Callable[[int], tuple[torch.Tensor, torch.Tensor]]] = None,
+) -> tuple[list[HeadRoutingStats], list[torch.Tensor]]:
+    """Collect per-head routed expert `H`/`C` statistics (keeps dense experts off GPU)."""
+    if not layer.is_moe:
+        raise ValueError(f"Layer {layer.layer_idx} is not an MoE layer")
+    dev = torch.device(device)
+    moe = layer.mlp.moe_mlp
+    h_cnt, e_cnt, d_head, d_expert = moe.num_heads, moe.num_experts, moe.d_head, moe.d_expert
+    _, y_fp_list, moe_in_fp, _ = capture_layer_inputs(
+        layer, samples_fp, set(), device=dev, head_loader_fn=head_loader_fn
+    )
+    moe_in_q = extract_moe_inputs_for_samples(layer, samples_q, device=dev)
+    rw = moe.router.weight.detach().cpu().view(h_cnt, e_cnt, d_head)
+    eb = moe.router.expert_bias.detach().cpu().view(h_cnt, e_cnt)
+
+    stats: list[HeadRoutingStats] = []
+    for h in range(h_cnt):
+        if head_loader_fn is not None:
+            w13_h, _ = head_loader_fn(h)
+        elif moe.W_gate_up is not None:
+            w13_h = moe.W_gate_up[h * e_cnt : (h + 1) * e_cnt].detach().cpu()
+        else:
+            w13_h = None
+        stats.append(
+            collect_single_head_stats(
+                h,
+                moe_in_fp,
+                moe_in_q,
+                rw[h],
+                eb[h],
+                num_heads=h_cnt,
+                num_experts=e_cnt,
+                d_head=d_head,
+                d_expert=d_expert,
+                top_k=moe.top_k,
+                route_scale=moe.route_scale,
+                score_func=moe.score_func,
+                route_norm=moe.route_norm,
+                norm_eps=moe.norm_eps,
+                swiglu_alpha=moe.swiglu_alpha,
+                swiglu_limit=moe.swiglu_limit,
+                swiglu_bias=moe.swiglu_bias,
+                w13_h=w13_h,
+                collect_w2=collect_w2,
+                device=dev,
+            )
+        )
+        del w13_h
+    return stats, y_fp_list
+
+
+@torch.no_grad()
+def quantize_moe_layer_sequential_gptaq(
+    layer: Magi2TransformerLayer,
+    samples_fp: list[Block0CalibrationSample],
+    samples_q: list[Block0CalibrationSample],
+    *,
+    code_w13: str = "fq3",
+    code_w2: str = "fq3",
+    rot_in_max: int = 1024,
+    beam: int = 32,
+    starts: int = 1,
+    min_tokens_shrink: float = 64.0,
+    gptaq_alpha: float = 1.0,
+    damp: float = 0.01,
+    gptaq_damp: float = 0.05,
+    gptaq_max_rel_shift: float = 0.35,
+    collect_w2: bool = False,
+    device: torch.device | str = "cpu",
+    encoder_device: Optional[torch.device | str] = None,
+    allow_cpu_encoder: bool = False,
+    head_loader_fn: Optional[Callable[[int], tuple[torch.Tensor, torch.Tensor]]] = None,
+    precomputed_y_fp_list: Optional[list[torch.Tensor]] = None,
+    precomputed_moe_in_fp_list: Optional[list[torch.Tensor]] = None,
+    precomputed_moe_in_q_list: Optional[list[torch.Tensor]] = None,
+    propagate_samples: bool = True,
+    quant_head_fn: Optional[Callable[..., tuple[Fitq2HeadWeights, dict[str, float]]]] = None,
+    interop: Optional[FitqInterop] = None,
+) -> tuple[list[Fitq2HeadWeights], list[Block0CalibrationSample], list[Block0CalibrationSample], dict[str, float]]:
+    """Run one MoE layer of Block-Wise Sequential GPTAQ streaming ONE head and ONE expert Hessian at a time.
+
+    When `collect_w2=True`, quantizes `W13` first, replays student activations through the ACTUAL
+    FITQ2 quantized `W13` execution path + SwiGLU7, and computes causal `(H_w2, C_w2)` one expert
+    at a time (~96 MiB peak RAM on 482B Flagship instead of 32 GiB).
+    """
+    interop = interop or get_fitq_interop()
+    dev = torch.device(device)
+    if quant_head_fn is None:
+        enc_dev = resolve_encoder_device(
+            encoder_device if encoder_device is not None else (dev if dev.type == "cuda" else None),
+            allow_cpu_encoder=allow_cpu_encoder,
+        )
+    else:
+        enc_dev = None
+    _move_layer_core_to_device(layer, dev)
+    comp_dtype = _infer_layer_dtype(layer)
+
+    moe = layer.mlp.moe_mlp
+    h_cnt = moe.num_heads
+    e_cnt = moe.num_experts
+    d_head = moe.d_head
+    d_expert = moe.d_expert
+
+    if precomputed_y_fp_list is not None and precomputed_moe_in_fp_list is not None:
+        y_fp_list = precomputed_y_fp_list
+        moe_in_fp_list = precomputed_moe_in_fp_list
+    else:
+        _, y_fp_list, moe_in_fp_list, _ = capture_layer_inputs(
+            layer, samples_fp, set(), device=dev, head_loader_fn=head_loader_fn
+        )
+
+    moe_in_q_list = (
+        precomputed_moe_in_q_list
+        if precomputed_moe_in_q_list is not None
+        else extract_moe_inputs_for_samples(layer, samples_q, device=dev)
+    )
+
+    rw = moe.router.weight.detach().cpu().view(h_cnt, e_cnt, d_head)
+    eb = moe.router.expert_bias.detach().cpu().view(h_cnt, e_cnt)
+
+    heads_out: list[Fitq2HeadWeights] = []
+    sqnr13_vals: list[float] = []
+    sqnr2_vals: list[float] = []
+    dead_experts_total = 0
+
+    for h in range(h_cnt):
+        if head_loader_fn is not None:
+            w13_h, w2_h = head_loader_fn(h)
+        else:
+            assert moe.W_gate_up is not None and moe.W_down is not None
+            row0, row1 = h * e_cnt, (h + 1) * e_cnt
+            w13_h = moe.W_gate_up[row0:row1].detach().cpu()
+            w2_h = moe.W_down[row0:row1].detach().cpu()
+
+        routed, h_head_13, counts, head_tokens = _route_head_samples(
+            h,
+            moe_in_fp_list,
+            moe_in_q_list,
+            rw[h],
+            eb[h],
+            num_heads=h_cnt,
+            num_experts=e_cnt,
+            d_head=d_head,
+            top_k=moe.top_k,
+            route_scale=moe.route_scale,
+            score_func=moe.score_func,
+            route_norm=moe.route_norm,
+            norm_eps=moe.norm_eps,
+            device=dev,
+        )
+        dead_experts_total += int((counts == 0).sum().item())
+        h_head_13_norm = _normalize_head_hessian(h_head_13, float(head_tokens))
+
+        if quant_head_fn is not None:
+            # Custom test/mock hook path
+            st = collect_single_head_stats(
+                h,
+                moe_in_fp_list,
+                moe_in_q_list,
+                rw[h],
+                eb[h],
+                num_heads=h_cnt,
+                num_experts=e_cnt,
+                d_head=d_head,
+                d_expert=d_expert,
+                top_k=moe.top_k,
+                route_scale=moe.route_scale,
+                score_func=moe.score_func,
+                route_norm=moe.route_norm,
+                norm_eps=moe.norm_eps,
+                swiglu_alpha=moe.swiglu_alpha,
+                swiglu_limit=moe.swiglu_limit,
+                swiglu_bias=moe.swiglu_bias,
+                w13_h=w13_h,
+                collect_w2=collect_w2,
+                device=dev,
+            )
+            h_eff_13 = shrink_sparse_expert_hessians(
+                st.h_w13, st.counts, st.h_head, head_token_count=float(st.head_tokens), min_tokens=min_tokens_shrink
+            )
+            c_norm_13 = torch.zeros_like(st.c_w13)
+            for e in range(e_cnt):
+                n_e = float(st.counts[e].item())
+                if n_e > 0.0:
+                    c_norm_13[e] = (n_e / (n_e + float(min_tokens_shrink))) * (st.c_w13[e] / n_e)
+            h_eff_2 = c_norm_2 = None
+            if st.h_w2 is not None and st.c_w2 is not None and st.h_head_w2 is not None:
+                h_eff_2 = shrink_sparse_expert_hessians(
+                    st.h_w2, st.counts, st.h_head_w2, head_token_count=float(st.counts.sum().item()), min_tokens=min_tokens_shrink
+                )
+                c_norm_2 = torch.zeros_like(st.c_w2)
+                for e in range(e_cnt):
+                    n_e = float(st.counts[e].item())
+                    if n_e > 0.0:
+                        c_norm_2[e] = (n_e / (n_e + float(min_tokens_shrink))) * (st.c_w2[e] / n_e)
+            hw, hm = quant_head_fn(
+                w13_h,
+                w2_h,
+                layer_idx=layer.layer_idx,
+                head_idx=h,
+                code_w13=code_w13,
+                code_w2=code_w2,
+                rot_in_max=rot_in_max,
+                beam=beam,
+                starts=starts,
+                h_w13=h_eff_13,
+                c_w13=c_norm_13,
+                h_w2=h_eff_2,
+                c_w2=c_norm_2,
+                gptaq_alpha=gptaq_alpha,
+                damp=damp,
+                gptaq_damp=gptaq_damp,
+                gptaq_max_rel_shift=gptaq_max_rel_shift,
+                compute_device=enc_dev,
+                interop=interop,
+            )
+            heads_out.append(hw)
+            sqnr13_vals.append(float(hm.get("mean_sqnr_w13_db", 0.0)))
+            sqnr2_vals.append(float(hm.get("mean_sqnr_w2_db", 0.0)))
+            del st, h_eff_13, c_norm_13, h_eff_2, c_norm_2, w13_h, w2_h, routed
+            continue
+
+        # Production causal expert-streamed path: O(K^2) RAM per expert, ZERO retained W2 activations!
+        def _w13_hc_provider(e_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+            h_sum = torch.zeros((d_head, d_head), dtype=torch.float64)
+            c_sum = torch.zeros((d_head, d_head), dtype=torch.float64)
+            n_e = 0
+            for mi_fp, mi_q, (gather_c, offsets_c) in zip(moe_in_fp_list, moe_in_q_list, routed):
+                st_i = int(offsets_c[e_idx].item())
+                en_i = int(offsets_c[e_idx + 1].item())
+                if en_i <= st_i:
+                    continue
+                xf_h = mi_fp.view(-1, h_cnt, d_head)[:, h]
+                xq_h = mi_q.view(-1, h_cnt, d_head)[:, h]
+                for r0 in range(st_i, en_i, 4096):
+                    r1 = min(r0 + 4096, en_i)
+                    idx = gather_c[r0:r1].long()
+                    xq_e = xq_h.index_select(0, idx).double()
+                    xf_e = xf_h.index_select(0, idx).double()
+                    h_sum.add_(xq_e.t() @ xq_e)
+                    c_sum.add_((xf_e - xq_e).t() @ xq_e)
+                    del xq_e, xf_e
+                n_e += en_i - st_i
+            he, ce = shrink_single_expert_hessian(
+                h_sum, c_sum, float(n_e), h_head_13_norm, min_tokens=min_tokens_shrink
+            )
+            assert ce is not None
+            return he, ce
+
+        # Step 1: Quantize W13 first!
+        s13, sr13, sin13, u13, rot13, sq13 = quantize_head_projection_bank(
+            w13_h,
+            layer_idx=layer.layer_idx,
+            head_idx=h,
+            role="w13",
+            code=code_w13,
+            rot_in_max=rot_in_max,
+            beam=beam,
+            starts=starts,
+            hc_provider=_w13_hc_provider,
+            gptaq_alpha=gptaq_alpha,
+            damp=damp,
+            gptaq_damp=gptaq_damp,
+            gptaq_max_rel_shift=gptaq_max_rel_shift,
+            compute_device=enc_dev,
+            allow_cpu_encoder=allow_cpu_encoder,
+            interop=interop,
+        )
+
+        # Step 2: If collect_w2, stream causal (H_w2, C_w2) via chunked runtime-dtype W13 replay
+        # (ZERO retained [T, I] activation matrices independent of calibration token count!).
+        w13_s8 = None
+        try:
+            w2_provider: Optional[Callable[[int], tuple[Optional[torch.Tensor], Optional[torch.Tensor]]]] = None
+            if collect_w2:
+                w13_s8, sm13, rc13 = _decode_bank_s8_centered(
+                    code_w13, s13.to(dev), 2 * d_expert, d_head, interop
+                )
+                raw_eff13 = sr13.to(device=dev, dtype=torch.float32) * float(u13)
+                eff13 = raw_eff13 * float(sm13)
+                sign13_dev = None if sin13 is None else sin13.to(dev)
+                h_head_w2 = replay_causal_w2_head_hessian_only(
+                    moe_in_q_list,
+                    routed,
+                    head_idx=h,
+                    num_heads=h_cnt,
+                    d_head=d_head,
+                    d_expert=d_expert,
+                    w13_s8=w13_s8,
+                    eff13=eff13,
+                    raw_eff13=raw_eff13,
+                    rc13=rc13,
+                    sign13_dev=sign13_dev,
+                    w13_rot_in=rot13,
+                    swiglu_alpha=moe.swiglu_alpha,
+                    swiglu_limit=moe.swiglu_limit,
+                    swiglu_bias=moe.swiglu_bias,
+                    replay_dtype=comp_dtype,
+                    device=dev,
+                    interop=interop,
+                )
+                h_head_w2_norm = _normalize_head_hessian(h_head_w2, float(counts.sum().item()))
+
+                def _w2_hc_provider(e_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+                    assert w13_s8 is not None
+                    return compute_causal_w2_expert_hc_streamed(
+                        moe_in_fp_list,
+                        moe_in_q_list,
+                        routed,
+                        head_idx=h,
+                        expert_idx=e_idx,
+                        num_heads=h_cnt,
+                        d_head=d_head,
+                        d_expert=d_expert,
+                        w13_fp_e=w13_h[e_idx],
+                        w13_s8_e=w13_s8[e_idx],
+                        eff13_e=eff13[e_idx],
+                        raw_eff13_e=raw_eff13[e_idx],
+                        rc13=rc13,
+                        sign13_dev=sign13_dev,
+                        w13_rot_in=rot13,
+                        h_head_w2_norm=h_head_w2_norm,
+                        swiglu_alpha=moe.swiglu_alpha,
+                        swiglu_limit=moe.swiglu_limit,
+                        swiglu_bias=moe.swiglu_bias,
+                        replay_dtype=comp_dtype,
+                        min_tokens_shrink=min_tokens_shrink,
+                        device=dev,
+                        interop=interop,
+                    )
+
+                w2_provider = _w2_hc_provider
+
+            s2, sr2, sin2, u2, rot2, sq2 = quantize_head_projection_bank(
+                w2_h,
+                layer_idx=layer.layer_idx,
+                head_idx=h,
+                role="w2",
+                code=code_w2,
+                rot_in_max=rot_in_max,
+                beam=beam,
+                starts=starts,
+                hc_provider=w2_provider,
+                gptaq_alpha=gptaq_alpha,
+                damp=damp,
+                gptaq_damp=gptaq_damp,
+                gptaq_max_rel_shift=gptaq_max_rel_shift,
+                compute_device=enc_dev,
+                allow_cpu_encoder=allow_cpu_encoder,
+                interop=interop,
+            )
+        finally:
+            if w13_s8 is not None:
+                del w13_s8
+        hw = Fitq2HeadWeights(
+            code_w13=code_w13,
+            unit_w13=u13,
+            rot_in_w13=rot13,
+            w13_streams=s13,
+            w13_s_row=sr13,
+            w13_sign_in=sin13,
+            code_w2=code_w2,
+            unit_w2=u2,
+            rot_in_w2=rot2,
+            w2_streams=s2,
+            w2_s_row=sr2,
+            w2_sign_in=sin2,
+        )
+        heads_out.append(hw)
+        sqnr13_vals.append(sq13)
+        sqnr2_vals.append(sq2)
+        del routed, w13_h, w2_h
+
+    bank = FITQMHLMoEBank(heads_out, head_buffer_slots=1, interop=interop)
+    moe.attach_fitq2_bank(bank)
+
+    next_fp: list[Block0CalibrationSample] = []
+    next_q: list[Block0CalibrationSample] = []
+    if propagate_samples:
+        for s_fp, s_q, y_fp in zip(samples_fp, samples_q, y_fp_list):
+            ctx_q = s_q.make_ctx(dev)
+            y_q = layer(
+                s_q.hidden.to(device=dev, dtype=comp_dtype),
+                s_q.rope.to(dev),
+                ctx_q,
+                local_attn_spec=s_q.local_attn_spec,
+            ).detach().cpu()
+            next_fp.append(
+                Block0CalibrationSample(
+                    y_fp,
+                    s_fp.rope,
+                    s_fp.modality,
+                    s_fp.valid,
+                    s_fp.sigma_video,
+                    s_fp.sigma_audio,
+                    local_attn_spec=s_fp.local_attn_spec,
+                )
+            )
+            next_q.append(
+                Block0CalibrationSample(
+                    y_q,
+                    s_q.rope,
+                    s_q.modality,
+                    s_q.valid,
+                    s_q.sigma_video,
+                    s_q.sigma_audio,
+                    local_attn_spec=s_q.local_attn_spec,
+                )
+            )
+
+    metrics = {
+        "layer_idx": float(layer.layer_idx),
+        "dead_experts_shrunk": float(dead_experts_total),
+        "mean_sqnr_w13_db": sum(sqnr13_vals) / max(1, len(sqnr13_vals)),
+        "mean_sqnr_w2_db": sum(sqnr2_vals) / max(1, len(sqnr2_vals)),
+    }
+    return heads_out, next_fp, next_q, metrics

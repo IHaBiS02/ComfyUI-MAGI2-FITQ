@@ -1,0 +1,428 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 ComfyUI-MAGI2-FITQ contributors
+"""Unified MAGI-2 Diffusion Transformer supporting Preview (114B), Refiner (30L), and Flagship (482B)."""
+
+from __future__ import annotations
+
+import math
+from typing import Optional
+
+import torch
+from torch import nn
+import torch.nn.functional as F
+
+from ..config import Magi2Config
+from .attention import LocalAttnSpec, Magi2Attention, validate_local_attn_spec
+from .mhc import (
+    AUDIO,
+    NUM_MODALITY,
+    TEXT,
+    VIDEO,
+    FlagshipHyperConnection,
+    ForwardContext,
+    ModalityRMSNorm,
+    preview_mhc_post,
+    preview_mhc_pre_branch,
+    rms_norm,
+)
+from .mhl_moe import Magi2DenseMLP, Magi2MoELayer
+from .rope import FourierRope
+
+
+class Magi2PreAdapter(nn.Module):
+    """FP32 per-modality input embedders + Fourier RoPE generator."""
+
+    def __init__(self, config: Magi2Config) -> None:
+        super().__init__()
+        self.width = config.adapter_width
+        self.video_in_channels = config.video_in_channels
+        self.audio_in_channels = config.audio_in_channels
+        self.text_in_channels = config.text_in_channels
+        self.video_embedder = nn.Linear(config.video_in_channels, self.width, dtype=torch.float32)
+        self.text_embedder = nn.Linear(config.text_in_channels, self.width, dtype=torch.float32)
+        self.audio_embedder = nn.Linear(config.audio_in_channels, self.width, dtype=torch.float32)
+        # Matches SandAI official PreAdapter across all 3 variants:
+        # Preview 3072//24=128 (16 bands -> 96ch), Refiner 4096//32=128 (16 bands -> 96ch),
+        # Flagship 6144//64=96 (12 bands -> 96ch, leaving head_dim channels 96..127 unrotated).
+        rope_dim = config.hidden_size // config.num_heads_q
+        self.rope = FourierRope(rope_dim, multimodal=config.use_multimodal_rope)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        text: torch.Tensor,
+        modality: torch.Tensor,
+        *,
+        out_dtype: torch.dtype = torch.bfloat16,
+    ) -> torch.Tensor:
+        out = torch.zeros((x.shape[0], self.width), dtype=out_dtype, device=x.device)
+        text_mask = modality == TEXT
+        if bool(text_mask.any()):
+            out[text_mask] = self.text_embedder(text.float()).to(out_dtype)
+        for mod_id, linear in ((AUDIO, self.audio_embedder), (VIDEO, self.video_embedder)):
+            rows = (modality == mod_id).nonzero(as_tuple=False).flatten()
+            if rows.numel() > 0:
+                out[rows] = linear(x[rows, : linear.in_features].float()).to(out_dtype)
+        return out
+
+
+class Magi2PostAdapter(nn.Module):
+    """FP32 output heads for video and audio streams (with optional learned final norms on Preview/Refiner)."""
+
+    def __init__(self, config: Magi2Config) -> None:
+        super().__init__()
+        width = config.adapter_width
+        self.out_dim = max(config.video_in_channels, config.audio_in_channels)
+        self.has_final_norm = config.has_post_final_norm
+        if self.has_final_norm:
+            wb = config.rms_norm_weight_bias
+            self.final_norm_video: Optional[ModalityRMSNorm] = ModalityRMSNorm(
+                width, num_modality=1, out_dtype=torch.float32, weight_bias=wb
+            )
+            self.final_norm_audio: Optional[ModalityRMSNorm] = ModalityRMSNorm(
+                width, num_modality=1, out_dtype=torch.float32, weight_bias=wb
+            )
+        else:
+            self.final_norm_video = None
+            self.final_norm_audio = None
+        self.final_linear_video = nn.Linear(width, config.video_in_channels, bias=False, dtype=torch.float32)
+        self.final_linear_audio = nn.Linear(width, config.audio_in_channels, bias=False, dtype=torch.float32)
+
+    def forward(self, x: torch.Tensor, modality: torch.Tensor) -> torch.Tensor:
+        out = torch.zeros((x.shape[0], self.out_dim), dtype=torch.float32, device=x.device)
+        for mod_id, norm, linear in (
+            (VIDEO, self.final_norm_video, self.final_linear_video),
+            (AUDIO, self.final_norm_audio, self.final_linear_audio),
+        ):
+            rows = (modality == mod_id).nonzero(as_tuple=False).flatten()
+            if rows.numel() == 0:
+                continue
+            h = x[rows]
+            if norm is not None:
+                h_norm = norm(h, [h.shape[0]])
+            else:
+                h_norm = rms_norm(h, None, [], 1e-6, torch.float32)
+            y = F.linear(h_norm.float(), linear.weight.float())
+            out[rows, : linear.out_features] = y
+        return out
+
+
+class Magi2TransformerLayer(nn.Module):
+    """Single MAGI-2 transformer layer supporting Flagship mHC, Preview mHC, or standard residual (Refiner)."""
+
+    def __init__(
+        self,
+        config: Magi2Config,
+        layer_idx: int,
+        *,
+        allocate_dense_experts: bool = True,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.mhc_enabled = config.mhc.enabled
+        self.mhc_style = config.mhc.style
+        self.num_stream = config.mhc.num_stream if config.mhc.enabled else 1
+        num_modality = NUM_MODALITY if layer_idx in config.mm_layers else 1
+        use_local = layer_idx in config.local_attn_layers
+        self.post_norm = layer_idx in config.post_norm_layers
+
+        self.attention = Magi2Attention(config, num_modality, use_local_attn=use_local, dtype=dtype)
+        self.is_moe = config.moe.enabled and (layer_idx in config.moe.moe_layers)
+        if self.is_moe:
+            self.mlp: nn.Module = Magi2MoELayer(
+                config, layer_idx, allocate_dense_experts=allocate_dense_experts, dtype=dtype
+            )
+        else:
+            self.mlp = Magi2DenseMLP(config, num_modality, dtype=dtype)
+
+        if self.post_norm:
+            wb = config.rms_norm_weight_bias
+            self.attn_post_norm: Optional[ModalityRMSNorm] = ModalityRMSNorm(
+                config.hidden_size, num_modality=num_modality, weight_bias=wb
+            )
+            self.mlp_post_norm: Optional[ModalityRMSNorm] = ModalityRMSNorm(
+                config.hidden_size, num_modality=num_modality, weight_bias=wb
+            )
+        else:
+            self.attn_post_norm = None
+            self.mlp_post_norm = None
+
+        if self.mhc_enabled and self.mhc_style == "flagship":
+            self.mhc_attn: Optional[FlagshipHyperConnection] = FlagshipHyperConnection(
+                self.num_stream,
+                config.hidden_size,
+                num_modality,
+                sinkhorn_iters=config.mhc.sinkhorn_iters,
+                sinkhorn_eps=config.mhc.sinkhorn_eps,
+            )
+            self.mhc_mlp: Optional[FlagshipHyperConnection] = FlagshipHyperConnection(
+                self.num_stream,
+                config.hidden_size,
+                num_modality,
+                sinkhorn_iters=config.mhc.sinkhorn_iters,
+                sinkhorn_eps=config.mhc.sinkhorn_eps,
+            )
+        elif self.mhc_enabled and self.mhc_style == "preview":
+            self.mhc_attn = None
+            self.mhc_mlp = None
+            # Register Preview mHC parameters directly on the layer so state_dict() matches
+            # official `sand-ai/MAGI-2-preview` HF keys (`block.layers.{L}.mhc_*`) 1:1.
+            n = self.num_stream
+            c = config.hidden_size
+            alpha = float(config.mhc.alpha_init)
+            self._mhc_matmul_scale = 1.0 / math.sqrt(float(n * c))
+            self._mhc_sinkhorn_iters = config.mhc.sinkhorn_iters
+            self._mhc_sinkhorn_eps = config.mhc.sinkhorn_eps
+            self.mhc_alpha_pre_attn = nn.Parameter(torch.full((1,), alpha, dtype=torch.float32))
+            self.mhc_alpha_post_attn = nn.Parameter(torch.full((1,), alpha, dtype=torch.float32))
+            self.mhc_alpha_res_attn = nn.Parameter(torch.full((1,), alpha, dtype=torch.float32))
+            self.mhc_alpha_pre_mlp = nn.Parameter(torch.full((1,), alpha, dtype=torch.float32))
+            self.mhc_alpha_post_mlp = nn.Parameter(torch.full((1,), alpha, dtype=torch.float32))
+            self.mhc_alpha_res_mlp = nn.Parameter(torch.full((1,), alpha, dtype=torch.float32))
+            self.mhc_bias_pre_attn = nn.Parameter(torch.zeros(n, dtype=torch.float32))
+            self.mhc_bias_post_attn = nn.Parameter(torch.zeros(n, dtype=torch.float32))
+            self.mhc_bias_pre_mlp = nn.Parameter(torch.zeros(n, dtype=torch.float32))
+            self.mhc_bias_post_mlp = nn.Parameter(torch.zeros(n, dtype=torch.float32))
+            self.mhc_bias_res_attn = nn.Parameter(torch.zeros(n, n, dtype=torch.float32))
+            self.mhc_bias_res_mlp = nn.Parameter(torch.zeros(n, n, dtype=torch.float32))
+            fused_dim = 2 * n + n * n
+            self.mhc_phi_fused_attn = nn.Parameter(torch.zeros(n * c, fused_dim, dtype=torch.float32))
+            self.mhc_phi_fused_mlp = nn.Parameter(torch.zeros(n * c, fused_dim, dtype=torch.float32))
+            self.mhc_norm = ModalityRMSNorm(
+                n * c,
+                num_modality=num_modality,
+                out_dtype=torch.float32,
+                weight_bias=config.rms_norm_weight_bias,
+            )
+        else:
+            self.mhc_attn = None
+            self.mhc_mlp = None
+
+    def mhc_pre_attn(self, s: torch.Tensor, ctx: ForwardContext) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.mhc_style == "flagship":
+            assert self.mhc_attn is not None
+            return self.mhc_attn.pre(s, ctx)
+        return preview_mhc_pre_branch(
+            s,
+            ctx,
+            mhc_norm=self.mhc_norm,
+            phi_fused=self.mhc_phi_fused_attn,
+            alpha_pre=self.mhc_alpha_pre_attn,
+            bias_pre=self.mhc_bias_pre_attn,
+            alpha_post=self.mhc_alpha_post_attn,
+            bias_post=self.mhc_bias_post_attn,
+            alpha_res=self.mhc_alpha_res_attn,
+            bias_res=self.mhc_bias_res_attn,
+            num_stream=self.num_stream,
+            matmul_scale=self._mhc_matmul_scale,
+            sinkhorn_iters=self._mhc_sinkhorn_iters,
+            sinkhorn_eps=self._mhc_sinkhorn_eps,
+        )
+
+    def mhc_pre_mlp(self, s: torch.Tensor, ctx: ForwardContext) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.mhc_style == "flagship":
+            assert self.mhc_mlp is not None
+            return self.mhc_mlp.pre(s, ctx)
+        return preview_mhc_pre_branch(
+            s,
+            ctx,
+            mhc_norm=self.mhc_norm,
+            phi_fused=self.mhc_phi_fused_mlp,
+            alpha_pre=self.mhc_alpha_pre_mlp,
+            bias_pre=self.mhc_bias_pre_mlp,
+            alpha_post=self.mhc_alpha_post_mlp,
+            bias_post=self.mhc_bias_post_mlp,
+            alpha_res=self.mhc_alpha_res_mlp,
+            bias_res=self.mhc_bias_res_mlp,
+            num_stream=self.num_stream,
+            matmul_scale=self._mhc_matmul_scale,
+            sinkhorn_iters=self._mhc_sinkhorn_iters,
+            sinkhorn_eps=self._mhc_sinkhorn_eps,
+        )
+
+    def forward_attention_residual(
+        self,
+        x: torch.Tensor,
+        rope: torch.Tensor,
+        ctx: ForwardContext,
+        *,
+        local_attn_spec: Optional[LocalAttnSpec] = None,
+        allow_unmasked_local: bool = False,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor]:
+        """Run the attention branch + residual/mHC/post-norm, returning `(state_after_attn, h_post_mlp, h_res_mlp, mlp_in)`."""
+        if not self.mhc_enabled:
+            attn_out = self.attention(
+                x, rope, ctx, local_attn_spec=local_attn_spec, allow_unmasked_local=allow_unmasked_local
+            )
+            if self.attn_post_norm is not None:
+                attn_out = self.attn_post_norm(attn_out, ctx.sizes)
+            x_mid = x + attn_out
+            return x_mid, None, None, x_mid
+
+        s = x.view(x.shape[0], self.num_stream, -1)
+        post_fn = FlagshipHyperConnection.post if self.mhc_style == "flagship" else preview_mhc_post
+        h_post_a, h_res_a, inp_a = self.mhc_pre_attn(s, ctx)
+        s = post_fn(
+            s,
+            self.attention(
+                inp_a, rope, ctx, local_attn_spec=local_attn_spec, allow_unmasked_local=allow_unmasked_local
+            ),
+            h_post_a,
+            h_res_a,
+        )
+        h_post_m, h_res_m, inp_m = self.mhc_pre_mlp(s, ctx)
+        return s, h_post_m, h_res_m, inp_m
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        rope: torch.Tensor,
+        ctx: ForwardContext,
+        *,
+        local_attn_spec: Optional[LocalAttnSpec] = None,
+        allow_unmasked_local: bool = False,
+    ) -> torch.Tensor:
+        state, h_post_m, h_res_m, mlp_in = self.forward_attention_residual(
+            x, rope, ctx, local_attn_spec=local_attn_spec, allow_unmasked_local=allow_unmasked_local
+        )
+        mlp_out = self.mlp(mlp_in, ctx)
+        if not self.mhc_enabled:
+            if self.mlp_post_norm is not None:
+                mlp_out = self.mlp_post_norm(mlp_out, ctx.sizes)
+            return state + mlp_out
+        post_fn = FlagshipHyperConnection.post if self.mhc_style == "flagship" else preview_mhc_post
+        assert h_post_m is not None and h_res_m is not None
+        return post_fn(state, mlp_out, h_post_m, h_res_m).reshape(x.shape[0], -1)
+
+
+class _BlockContainer(nn.Module):
+    def __init__(
+        self,
+        config: Magi2Config,
+        *,
+        allocate_dense_experts: bool = True,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        self.layers = nn.ModuleList(
+            [
+                Magi2TransformerLayer(
+                    config, i, allocate_dense_experts=allocate_dense_experts, dtype=dtype
+                )
+                for i in range(config.num_layers)
+            ]
+        )
+
+
+def build_local_attn_spec_for_config(
+    config: Magi2Config,
+    coords: torch.Tensor,
+    modality: torch.Tensor,
+    valid: int,
+) -> Optional[LocalAttnSpec]:
+    """Build O(1)-mask-memory `LocalAttnSpec` for Refiner local-attention layers (`frame_window`, `block_grid`, `block_scan`)."""
+    if not config.local_attn_layers:
+        return None
+    if valid <= 0:
+        raise ValueError(f"Refiner local attention requires valid > 0, got {valid}")
+    if int(modality[0].item()) != VIDEO:
+        raise ValueError(
+            f"Refiner local-attention layers require leading VIDEO tokens, got leading modality={int(modality[0].item())}"
+        )
+    size_col = 4 if config.use_multimodal_rope else 3
+    lead_t = int(round(float(coords[0, size_col].item())))
+    lead_h = int(round(float(coords[0, size_col + 1].item())))
+    lead_w = int(round(float(coords[0, size_col + 2].item())))
+    num_vid = lead_t * lead_h * lead_w
+    if lead_t <= 0 or lead_h <= 0 or lead_w <= 0 or num_vid <= 0 or num_vid > valid:
+        raise ValueError(
+            f"Invalid Refiner leading video grid {(lead_t, lead_h, lead_w)} for valid={valid}"
+        )
+    if not bool((modality[:num_vid] == VIDEO).all()):
+        raise ValueError("Refiner local attention requires leading generated video tokens to have VIDEO modality")
+    rw = config.refiner_window
+    mode = config.refiner_attn_mode
+    spec = LocalAttnSpec(
+        num_video_tokens=num_vid,
+        num_frames=lead_t,
+        frame_receptive_field=int(config.frame_receptive_field),
+        mode=mode,
+        grid_thw=(lead_t, lead_h, lead_w),
+        block_sizes=(rw.block_t_size, rw.block_h_size, rw.block_w_size),
+        block_radii=(rw.block_t_radius, rw.block_h_radius, rw.block_w_radius),
+        win_size=int(rw.win_size),
+        valid_tokens=int(valid),
+    )
+    validate_local_attn_spec(spec, valid)
+    return spec
+
+
+class Magi2Transformer(nn.Module):
+    """Unified single-stream Audio+Video+Text Diffusion Transformer for MAGI-2 & MAGI-2-preview."""
+
+    def __init__(
+        self,
+        config: Magi2Config,
+        *,
+        allocate_dense_experts: bool = True,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self.compute_dtype = dtype
+        self.pre_adapter = Magi2PreAdapter(config)
+        self.post_adapter = Magi2PostAdapter(config)
+        self.block = _BlockContainer(
+            config, allocate_dense_experts=allocate_dense_experts, dtype=dtype
+        )
+
+    def reset_buffers(self) -> None:
+        self.pre_adapter.rope.reset_buffers()
+
+    def attach_moe_streamer(self, streamer) -> None:
+        """Bind a layer streamer to every MoE layer in this transformer."""
+        for layer in self.block.layers:
+            if layer.is_moe:
+                layer.mlp.moe_mlp.attach_streamer(streamer)
+
+    def prepare_block0_inputs(
+        self,
+        x: torch.Tensor,
+        text: torch.Tensor,
+        coords: torch.Tensor,
+        modality: torch.Tensor,
+        time_features: torch.Tensor,
+        valid: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, ForwardContext]:
+        """Run PreAdapter + optional time feature injection and sort rows into modality order for `block.layers[0]`."""
+        rope = self.pre_adapter.rope(coords)
+        hidden = self.pre_adapter(x, text, modality, out_dtype=self.compute_dtype)
+        # Refiner (`time_channel_dim == 0`) does NOT overwrite leading hidden channels with time_features.
+        if time_features is not None and time_features.shape[-1] > 0:
+            hidden[:, : time_features.shape[-1]] = time_features.to(hidden.dtype)
+        ctx = ForwardContext(modality, valid)
+        return hidden[ctx.perm], rope, ctx
+
+    def build_local_attn_spec(
+        self, coords: torch.Tensor, modality: torch.Tensor, valid: int
+    ) -> Optional[LocalAttnSpec]:
+        """Build O(1)-memory `LocalAttnSpec` for Refiner local-attention layers (ZERO `[S, S]` allocation)."""
+        return build_local_attn_spec_for_config(self.config, coords, modality, valid)
+
+    @torch.no_grad()
+    def forward(
+        self,
+        x: torch.Tensor,
+        text: torch.Tensor,
+        coords: torch.Tensor,
+        modality: torch.Tensor,
+        time_features: torch.Tensor,
+        valid: int,
+    ) -> torch.Tensor:
+        hidden, rope, ctx = self.prepare_block0_inputs(x, text, coords, modality, time_features, valid)
+        local_spec = self.build_local_attn_spec(coords, modality, valid)
+        for layer in self.block.layers:
+            hidden = layer(hidden, rope, ctx, local_attn_spec=local_spec)
+        hidden = hidden[ctx.inv_perm]
+        return self.post_adapter(hidden, modality)

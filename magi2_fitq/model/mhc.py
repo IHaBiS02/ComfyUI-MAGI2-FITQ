@@ -1,0 +1,361 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 ComfyUI-MAGI2-FITQ contributors
+"""Core primitives: Modality context, RMSNorm, GroupedLinear, SwiGLU7, and 4-stream mHC."""
+
+from __future__ import annotations
+
+import math
+from typing import Optional
+
+import torch
+from torch import nn
+import torch.nn.functional as F
+
+from ..config import Magi2MHCConfig, SwigluLayout
+
+VIDEO, AUDIO, TEXT = 0, 1, 2
+NUM_MODALITY = 3
+
+
+class ForwardContext:
+    """Modality-sorted permutation & slice lengths for a unified (video, audio, text) sequence."""
+
+    def __init__(self, modality: torch.Tensor, valid: int) -> None:
+        self.perm = torch.argsort(modality, stable=True)
+        self.inv_perm = torch.argsort(self.perm)
+        self.sizes = torch.bincount(modality.to(torch.long), minlength=NUM_MODALITY).tolist()
+        self.valid = int(valid)
+
+
+def rms_norm(
+    x: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    sizes: list[int],
+    eps: float = 1e-6,
+    out_dtype: Optional[torch.dtype] = None,
+    weight_bias: float = 0.0,
+) -> torch.Tensor:
+    """FP32 RMSNorm supporting unscaled (`weight=None`), shared (`[dim]`), or per-modality (`[E*dim]`).
+
+    `weight_bias=1.0` matches Preview/Refiner zero-centered `MultiModalityRMSNorm` (`weight + 1.0`),
+    while `weight_bias=0.0` matches Flagship `RMSNorm` (`weight`).
+    """
+    target_dtype = out_dtype or x.dtype
+    t = x.float()
+    t = t * torch.rsqrt(t.pow(2).mean(dim=-1, keepdim=True) + eps)
+    if weight is None:
+        return t.to(target_dtype)
+    w = weight.float().view(-1, x.shape[-1])
+    if weight_bias != 0.0:
+        w = w + float(weight_bias)
+    if w.shape[0] > 1:
+        if sum(sizes) != x.shape[0]:
+            raise ValueError(f"Modality sizes {sizes} sum to {sum(sizes)} != rows {x.shape[0]}")
+        rep = torch.tensor(sizes, device=x.device, dtype=torch.long)
+        w = w.repeat_interleave(rep, dim=0, output_size=x.shape[0])
+        w = w.view(x.shape[0], *([1] * (x.dim() - 2)), x.shape[-1])
+    return (t * w).to(target_dtype)
+
+
+class ModalityRMSNorm(nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        num_modality: int = 1,
+        out_dtype: Optional[torch.dtype] = None,
+        eps: float = 1e-6,
+        weight_bias: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.dim = dim
+        self.num_modality = num_modality
+        self.out_dtype = out_dtype
+        self.eps = eps
+        self.weight_bias = float(weight_bias)
+        init_fn = torch.zeros if self.weight_bias != 0.0 else torch.ones
+        self.weight = nn.Parameter(init_fn(num_modality * dim, dtype=torch.float32))
+
+    def forward(self, x: torch.Tensor, sizes: list[int]) -> torch.Tensor:
+        return rms_norm(
+            x, self.weight, sizes, self.eps, self.out_dtype or x.dtype, weight_bias=self.weight_bias
+        )
+
+
+class GroupedLinear(nn.Module):
+    """Bias-free linear with optional per-modality weights `[num_modality * out, in]`.
+
+    When `num_modality == 1`, `self.weight` can be either a dense `nn.Parameter` or a
+    `comfy_kitchen` / `comfyui-fitq` `QuantizedTensor` (`FITQLayout`) dispatched transparently
+    through `F.linear(x, self.weight)`.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        num_modality: int = 1,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.num_modality = num_modality
+        self._orig_shape = (num_modality * out_features, in_features)
+        self.weight = nn.Parameter(torch.empty(num_modality * out_features, in_features, dtype=dtype))
+        self.modality_weights: nn.ParameterList | None = None
+
+    def set_quantized_weight(self, qweight: torch.Tensor) -> None:
+        """Attach a `FITQLayout` `QuantizedTensor` (or dense tensor) cleanly."""
+        self.weight = nn.Parameter(qweight, requires_grad=False)
+
+    def forward(self, x: torch.Tensor, sizes: Optional[list[int]] = None) -> torch.Tensor:
+        if self.num_modality == 1:
+            return F.linear(x, self.weight)
+        if sizes is None:
+            raise ValueError("GroupedLinear with num_modality > 1 requires modality slice sizes")
+        if self.modality_weights is not None:
+            chunks = [
+                F.linear(rows, self.modality_weights[i])
+                for i, rows in enumerate(x.split(sizes))
+                if rows.shape[0]
+            ]
+            return torch.cat(chunks, dim=0) if chunks else x.new_empty(0, self.out_features)
+        weight = self.weight.view(self.num_modality, self.out_features, self.in_features)
+        chunks = [
+            F.linear(rows, weight[i])
+            for i, rows in enumerate(x.split(sizes))
+            if rows.shape[0]
+        ]
+        return torch.cat(chunks, dim=0) if chunks else x.new_empty(0, self.out_features)
+
+
+def swiglu7_pair(
+    gate: torch.Tensor,
+    linear: torch.Tensor,
+    *,
+    alpha: float = 1.702,
+    limit: float = 7.0,
+    bias: float = 1.0,
+) -> torch.Tensor:
+    """Clamped SwiGLU (SwiGLU7) in FP32: `clamp_hi(g) * sigmoid(alpha * g) * (clamp(u, -L, L) + bias)`."""
+    g = gate.float().clamp(max=limit)
+    u = linear.float().clamp(min=-limit, max=limit)
+    return g * torch.sigmoid(alpha * g) * (u + bias)
+
+
+def swiglu7(
+    x: torch.Tensor,
+    *,
+    layout: SwigluLayout = "chunked",
+    alpha: float = 1.702,
+    limit: float = 7.0,
+    bias: float = 1.0,
+    out_dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    """Apply SwiGLU7 on either chunked (`[gate | linear]`, Flagship) or interleaved (`[::2], [1::2]`, Preview)."""
+    if layout == "interleaved":
+        gate, linear = x[..., ::2], x[..., 1::2]
+    elif layout == "chunked":
+        gate, linear = x.chunk(2, dim=-1)
+    else:
+        raise ValueError(f"Unsupported swiglu7 layout: {layout!r}")
+    y = swiglu7_pair(gate, linear, alpha=alpha, limit=limit, bias=bias)
+    return y if out_dtype is None else y.to(out_dtype)
+
+
+def sinkhorn_knopp_from_logits(
+    logits: torch.Tensor,
+    *,
+    num_iters: int = 20,
+    eps: float = 1e-12,
+    use_row_softmax_init: bool = False,
+) -> torch.Tensor:
+    """Project `[T, n, n]` logits onto doubly stochastic matrices via Sinkhorn-Knopp in FP32.
+
+    - `use_row_softmax_init=True` matches Flagship `HyperConnection` (`softmax(dim=-1) + eps`).
+    - `use_row_softmax_init=False` matches Preview `MHCHandler` (`exp(h - amax(dim=(-2,-1)))`).
+    """
+    h = logits.float()
+    if use_row_softmax_init:
+        m = torch.softmax(h, dim=-1) + eps
+    else:
+        m = torch.exp(h - h.amax(dim=(-2, -1), keepdim=True))
+    for _ in range(num_iters):
+        m = m / (m.sum(dim=-2, keepdim=True) + eps)
+        m = m / (m.sum(dim=-1, keepdim=True) + eps)
+    return m
+
+
+class FlagshipHyperConnection(nn.Module):
+    """Flagship MAGI-2 mHC wrapper (strict FP32, fused `proj` + `bias`)."""
+
+    def __init__(
+        self,
+        num_stream: int,
+        hidden_size: int,
+        num_modality: int,
+        *,
+        sinkhorn_iters: int = 20,
+        sinkhorn_eps: float = 1e-12,
+    ) -> None:
+        super().__init__()
+        self.n = num_stream
+        self.c = hidden_size
+        self.sinkhorn_iters = sinkhorn_iters
+        self.sinkhorn_eps = sinkhorn_eps
+        out_dim = 2 * num_stream + num_stream * num_stream
+        self.proj = GroupedLinear(num_stream * hidden_size, out_dim, num_modality, dtype=torch.float32)
+        self.bias = nn.Parameter(torch.zeros(out_dim, dtype=torch.float32))
+
+    def pre(self, s: torch.Tensor, ctx: ForwardContext) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        t, n = s.shape[0], self.n
+        x = rms_norm(s.flatten(1), None, [], 1e-6, torch.float32)
+        h = self.proj(x, ctx.sizes) + self.bias
+        pre, post, res = h.split([n, n, n * n], dim=-1)
+        m = sinkhorn_knopp_from_logits(
+            res.view(t, n, n),
+            num_iters=self.sinkhorn_iters,
+            eps=self.sinkhorn_eps,
+            use_row_softmax_init=True,
+        )
+        mixed = torch.einsum("tn,tnc->tc", torch.sigmoid(pre).to(s.dtype).float(), s.float())
+        return (2.0 * torch.sigmoid(post)).to(s.dtype), m.to(s.dtype), mixed.to(s.dtype)
+
+    @staticmethod
+    def post(s: torch.Tensor, out: torch.Tensor, h_post: torch.Tensor, h_res: torch.Tensor) -> torch.Tensor:
+        spread = torch.einsum("tn,tc->tnc", h_post.float(), out.float())
+        return (torch.einsum("tij,tjc->tic", h_res.float(), s.float()) + spread).to(s.dtype)
+
+
+def preview_mhc_pre_branch(
+    s: torch.Tensor,
+    ctx: ForwardContext,
+    *,
+    mhc_norm: ModalityRMSNorm,
+    phi_fused: torch.Tensor,
+    alpha_pre: torch.Tensor,
+    bias_pre: torch.Tensor,
+    alpha_post: torch.Tensor,
+    bias_post: torch.Tensor,
+    alpha_res: torch.Tensor,
+    bias_res: torch.Tensor,
+    num_stream: int,
+    matmul_scale: float,
+    sinkhorn_iters: int = 20,
+    sinkhorn_eps: float = 1e-12,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Stateless Preview mHC pre-branch computation matching SandAI `MHCHandler`."""
+    n = num_stream
+    s_flat = s.reshape(s.shape[0], -1)
+    normed = mhc_norm(s_flat, ctx.sizes).float()
+    h_fused = torch.matmul(normed, phi_fused.float())
+    h_pre_, h_post_, h_res_ = h_fused.split([n, n, n * n], dim=-1)
+
+    h_pre = torch.sigmoid(alpha_pre.float() * matmul_scale * h_pre_ + bias_pre.float().unsqueeze(0))
+    mixed = torch.einsum("tn,tnc->tc", h_pre.to(s.dtype).float(), s.float()).to(s.dtype)
+
+    h_post = (
+        2.0 * torch.sigmoid(alpha_post.float() * matmul_scale * h_post_ + bias_post.float().unsqueeze(0))
+    ).to(s.dtype)
+    h_res_logits = (
+        alpha_res.float() * matmul_scale * h_res_.view(-1, n, n)
+        + bias_res.float().unsqueeze(0)
+    )
+    h_res = sinkhorn_knopp_from_logits(
+        h_res_logits,
+        num_iters=sinkhorn_iters,
+        eps=sinkhorn_eps,
+        use_row_softmax_init=False,
+    ).to(s.dtype)
+    return h_post, h_res, mixed
+
+
+def preview_mhc_post(
+    s: torch.Tensor, out: torch.Tensor, h_post: torch.Tensor, h_res: torch.Tensor
+) -> torch.Tensor:
+    spread = torch.einsum("tn,tc->tnc", h_post.float(), out.float())
+    return (torch.einsum("tij,tjc->tic", h_res.float(), s.float()) + spread).to(s.dtype)
+
+
+class PreviewLayerMHC(nn.Module):
+    """Standalone Preview MAGI-2-preview mHC module (matches official `mhc_*` math)."""
+
+    def __init__(
+        self,
+        mhc_cfg: Magi2MHCConfig,
+        hidden_size: int,
+        num_modality: int,
+        *,
+        weight_bias: float = 1.0,
+    ) -> None:
+        super().__init__()
+        n = mhc_cfg.num_stream
+        c = hidden_size
+        self.n = n
+        self.c = c
+        self.sinkhorn_iters = mhc_cfg.sinkhorn_iters
+        self.sinkhorn_eps = mhc_cfg.sinkhorn_eps
+        self.matmul_scale = 1.0 / math.sqrt(float(n * c))
+        dtype = torch.float32
+        alpha = float(mhc_cfg.alpha_init)
+
+        self.mhc_alpha_pre_attn = nn.Parameter(torch.full((1,), alpha, dtype=dtype))
+        self.mhc_alpha_post_attn = nn.Parameter(torch.full((1,), alpha, dtype=dtype))
+        self.mhc_alpha_res_attn = nn.Parameter(torch.full((1,), alpha, dtype=dtype))
+        self.mhc_alpha_pre_mlp = nn.Parameter(torch.full((1,), alpha, dtype=dtype))
+        self.mhc_alpha_post_mlp = nn.Parameter(torch.full((1,), alpha, dtype=dtype))
+        self.mhc_alpha_res_mlp = nn.Parameter(torch.full((1,), alpha, dtype=dtype))
+
+        self.mhc_bias_pre_attn = nn.Parameter(torch.zeros(n, dtype=dtype))
+        self.mhc_bias_post_attn = nn.Parameter(torch.zeros(n, dtype=dtype))
+        self.mhc_bias_pre_mlp = nn.Parameter(torch.zeros(n, dtype=dtype))
+        self.mhc_bias_post_mlp = nn.Parameter(torch.zeros(n, dtype=dtype))
+        self.mhc_bias_res_attn = nn.Parameter(torch.zeros(n, n, dtype=dtype))
+        self.mhc_bias_res_mlp = nn.Parameter(torch.zeros(n, n, dtype=dtype))
+
+        fused_dim = 2 * n + n * n
+        self.mhc_phi_fused_attn = nn.Parameter(torch.zeros(n * c, fused_dim, dtype=dtype))
+        self.mhc_phi_fused_mlp = nn.Parameter(torch.zeros(n * c, fused_dim, dtype=dtype))
+        self.mhc_norm = ModalityRMSNorm(
+            n * c, num_modality=num_modality, out_dtype=dtype, weight_bias=weight_bias
+        )
+
+    def pre_attn(self, s: torch.Tensor, ctx: ForwardContext) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return preview_mhc_pre_branch(
+            s,
+            ctx,
+            mhc_norm=self.mhc_norm,
+            phi_fused=self.mhc_phi_fused_attn,
+            alpha_pre=self.mhc_alpha_pre_attn,
+            bias_pre=self.mhc_bias_pre_attn,
+            alpha_post=self.mhc_alpha_post_attn,
+            bias_post=self.mhc_bias_post_attn,
+            alpha_res=self.mhc_alpha_res_attn,
+            bias_res=self.mhc_bias_res_attn,
+            num_stream=self.n,
+            matmul_scale=self.matmul_scale,
+            sinkhorn_iters=self.sinkhorn_iters,
+            sinkhorn_eps=self.sinkhorn_eps,
+        )
+
+    def pre_mlp(self, s: torch.Tensor, ctx: ForwardContext) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return preview_mhc_pre_branch(
+            s,
+            ctx,
+            mhc_norm=self.mhc_norm,
+            phi_fused=self.mhc_phi_fused_mlp,
+            alpha_pre=self.mhc_alpha_pre_mlp,
+            bias_pre=self.mhc_bias_pre_mlp,
+            alpha_post=self.mhc_alpha_post_mlp,
+            bias_post=self.mhc_bias_post_mlp,
+            alpha_res=self.mhc_alpha_res_mlp,
+            bias_res=self.mhc_bias_res_mlp,
+            num_stream=self.n,
+            matmul_scale=self.matmul_scale,
+            sinkhorn_iters=self.sinkhorn_iters,
+            sinkhorn_eps=self.sinkhorn_eps,
+        )
+
+    @staticmethod
+    def post(s: torch.Tensor, out: torch.Tensor, h_post: torch.Tensor, h_res: torch.Tensor) -> torch.Tensor:
+        return preview_mhc_post(s, out, h_post, h_res)

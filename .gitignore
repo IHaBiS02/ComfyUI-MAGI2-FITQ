@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.cache/
+*.safetensors
+*.ckpt
+*.pth
+*.pyt
+*.pt
+*.mp4
+*.wav
+models_out/
+results/
+scratch/
+.env

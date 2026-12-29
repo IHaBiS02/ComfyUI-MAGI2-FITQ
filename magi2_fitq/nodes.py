@@ -1,0 +1,669 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 ComfyUI-MAGI2-FITQ contributors
+"""ComfyUI custom nodes for MAGI-2 & MAGI-2-preview FITQ 2.0 (co-installed with `comfyui-fitq`)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+
+from .config import (
+    magi2_flagship_config,
+    magi2_preview_config,
+    magi2_refiner_config,
+    require_strict_int,
+)
+from .fitq_interop import get_fitq_interop
+from .loader.model_loader import Magi2ModelHandle, load_magi2_fitq2_checkpoint
+from .model.audio_vae import Magi2AudioVAE
+from .model.sampling import (
+    Magi2References,
+    Magi2Sequence,
+    denoise_euler,
+    ensure_preview_figure_tokens,
+    extract_preview_figure_special_tokens,
+    latent_lengths,
+    sample_stream_noise,
+)
+from .model.turbo_vaed import Magi2VideoVAE
+from .quantizer.quantize_magi2 import QUANT_PRESETS, estimate_quantized_plan
+
+
+def _resolve_device(device_choice: str) -> torch.device:
+    if device_choice == "cpu":
+        return torch.device("cpu")
+    if device_choice == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device_choice)
+
+
+class MAGI2PlanInfo:
+    """Zero-weight-load FITQ 2.0 size, VRAM scratch, and NVMe streaming estimator for MAGI-2 variants."""
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "variant": (["preview", "flagship", "refiner"], {"default": "preview"}),
+                "preset": (list(QUANT_PRESETS.keys()), {"default": "balanced"}),
+                "expert_code_override": (
+                    ["auto", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq6"],
+                    {"default": "auto"},
+                ),
+            }
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("plan_json",)
+    FUNCTION = "compute_plan"
+    CATEGORY = "MAGI2-FITQ"
+
+    def compute_plan(self, variant: str, preset: str, expert_code_override: str) -> tuple[str]:
+        cfg = (
+            magi2_preview_config()
+            if variant == "preview"
+            else magi2_refiner_config()
+            if variant == "refiner"
+            else magi2_flagship_config()
+        )
+        override = None if expert_code_override == "auto" else expert_code_override
+        plan = estimate_quantized_plan(cfg, preset, expert_code_override=override)
+        return (json.dumps(plan, indent=2),)
+
+
+class MAGI2ModelLoader:
+    """Load a layer-sharded MAGI-2 / MAGI-2-preview FITQ 2.0 checkpoint with Resident or NVMe Streaming."""
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "checkpoint_dir": ("STRING", {"default": "", "multiline": False}),
+                "load_mode": (["auto", "nvme_streaming", "resident"], {"default": "auto"}),
+                "head_buffer_slots": ([2, 1], {"default": 2}),
+                "device": (["auto", "cuda", "cpu"], {"default": "auto"}),
+                "dtype": (["bfloat16", "float16", "float32"], {"default": "bfloat16"}),
+                "verify_hashes": ("BOOLEAN", {"default": False}),
+            }
+        }
+
+    RETURN_TYPES = ("MAGI2_MODEL",)
+    RETURN_NAMES = ("magi2_model",)
+    FUNCTION = "load_model"
+    CATEGORY = "MAGI2-FITQ"
+
+    def load_model(
+        self,
+        checkpoint_dir: str,
+        load_mode: str,
+        head_buffer_slots: int,
+        device: str,
+        dtype: str,
+        verify_hashes: bool,
+    ) -> tuple[Magi2ModelHandle]:
+        get_fitq_interop().ensure_comfy_bridge_installed()
+        dt = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[dtype]
+        handle = load_magi2_fitq2_checkpoint(
+            checkpoint_dir,
+            load_mode=load_mode,
+            head_buffer_slots=int(head_buffer_slots),
+            device=_resolve_device(device),
+            dtype=dt,
+            verify_hashes=bool(verify_hashes),
+        )
+        return (handle,)
+
+
+class MAGI2VideoVAELoader:
+    """Attach ComfyUI's native Wan2.2 VAE (encode/decode) and optional MAGI-2-TurboVAED (fast decode)."""
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "device": (["auto", "cuda", "cpu"], {"default": "auto"}),
+                "dtype": (["bfloat16", "float16", "float32"], {"default": "bfloat16"}),
+            },
+            "optional": {
+                "wan_vae": ("VAE",),
+                "turbo_vaed_dir": ("STRING", {"default": "", "multiline": False}),
+            },
+        }
+
+    RETURN_TYPES = ("MAGI2_VIDEO_VAE",)
+    RETURN_NAMES = ("video_vae",)
+    FUNCTION = "load_video_vae"
+    CATEGORY = "MAGI2-FITQ"
+
+    def load_video_vae(
+        self,
+        device: str,
+        dtype: str,
+        wan_vae: Any = None,
+        turbo_vaed_dir: str = "",
+    ) -> tuple[Magi2VideoVAE]:
+        dt = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[dtype]
+        vdir = turbo_vaed_dir.strip() or None
+        vae = Magi2VideoVAE.from_paths(
+            wan_vae=wan_vae,
+            turbo_vaed_dir=vdir,
+            device=_resolve_device(device),
+            dtype=dt,
+        )
+        return (vae,)
+
+
+class MAGI2AudioVAELoader:
+    """Load Stable Audio Open VAE (Preview) or EAR-VAE 44.1 kHz stereo (Flagship) strictly in FP32."""
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "audio_vae_path": ("STRING", {"default": "", "multiline": False}),
+                "vae_type": (["auto", "stable_audio_open", "ear_vae"], {"default": "auto"}),
+                "device": (["auto", "cuda", "cpu"], {"default": "auto"}),
+            },
+            "optional": {
+                "audio_latent_stats_path": ("STRING", {"default": "", "multiline": False}),
+            },
+        }
+
+    RETURN_TYPES = ("MAGI2_AUDIO_VAE",)
+    RETURN_NAMES = ("audio_vae",)
+    FUNCTION = "load_audio_vae"
+    CATEGORY = "MAGI2-FITQ"
+
+    def load_audio_vae(
+        self,
+        audio_vae_path: str,
+        vae_type: str,
+        device: str,
+        audio_latent_stats_path: str = "",
+    ) -> tuple[Magi2AudioVAE]:
+        stats_p = audio_latent_stats_path.strip() or None
+        vae = Magi2AudioVAE.from_checkpoint(
+            audio_vae_path,
+            vae_type=vae_type,
+            stats_path=stats_p,
+            device=_resolve_device(device),
+        )
+        return (vae,)
+
+
+class MAGI2EmptyAVLatent:
+    """Create initial unified video + audio Gaussian noise latents matching MAGI-2 variant schedules."""
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "magi2_model": ("MAGI2_MODEL",),
+                "width": ("INT", {"default": 896, "min": 64, "max": 2048, "step": 16}),
+                "height": ("INT", {"default": 512, "min": 64, "max": 2048, "step": 16}),
+                "seconds": ("FLOAT", {"default": 5.0, "min": 0.5, "max": 30.0, "step": 0.5}),
+                "fps": ([25.0, 12.5], {"default": 25.0}),
+                "seed": ("INT", {"default": 42, "min": 0, "max": 2**31 - 1}),
+            },
+            "optional": {
+                "use_model_defaults": ("BOOLEAN", {"default": True}),
+                "audio_vae": ("MAGI2_AUDIO_VAE",),
+            },
+        }
+
+    RETURN_TYPES = ("MAGI2_LATENT",)
+    RETURN_NAMES = ("av_latent",)
+    FUNCTION = "create_latent"
+    CATEGORY = "MAGI2-FITQ"
+
+    def create_latent(
+        self,
+        magi2_model: Magi2ModelHandle,
+        width: int,
+        height: int,
+        seconds: float,
+        fps: float,
+        seed: int,
+        use_model_defaults: bool = True,
+        audio_vae: Magi2AudioVAE | None = None,
+    ) -> tuple[dict[str, Any]]:
+        cfg = magi2_model.config
+        used_fps = float(cfg.sampling.default_fps) if use_model_defaults else float(fps)
+        audio_fps = float(audio_vae.latent_fps if audio_vae is not None else cfg.sampling.audio_latent_fps)
+        if not math.isfinite(used_fps) or used_fps <= 0.0:
+            raise ValueError(f"MAGI2EmptyAVLatent requires positive finite fps, got {used_fps}")
+        if not math.isfinite(audio_fps) or audio_fps <= 0.0:
+            raise ValueError(f"MAGI2EmptyAVLatent requires positive finite audio_latent_fps, got {audio_fps}")
+        stride_t, stride_h, stride_w = cfg.sampling.vae_stride
+        vid_t, aud_len = latent_lengths(seconds, used_fps, cfg, audio_latent_fps=audio_fps)
+        grid = (vid_t, height // stride_h, width // stride_w)
+        video_noise = sample_stream_noise((cfg.video_in_channels, *grid), seed=seed, stream="base_video")
+        audio_noise = sample_stream_noise((aud_len, cfg.audio_in_channels), seed=seed, stream="base_audio")
+        return (
+            {
+                "video": video_noise,
+                "audio": audio_noise,
+                "grid": grid,
+                "fps": used_fps,
+                "audio_latent_fps": float(audio_fps),
+                "width": int(width),
+                "height": int(height),
+            },
+        )
+
+
+class MAGI2PreviewFigureTokens:
+    """Extract SandAI MAGI-2-preview `<Figure N>` special-token embeddings from `CLIP` + `prompt`."""
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "clip": ("CLIP",),
+                "prompt": ("STRING", {"default": "", "multiline": True}),
+                "num_images": ("INT", {"default": 1, "min": 1, "max": 16}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING", "TENSOR")
+    RETURN_NAMES = ("prompt_with_figures", "ref_image_special_tokens")
+    FUNCTION = "extract"
+    CATEGORY = "MAGI2-FITQ"
+
+    def extract(self, clip: Any, prompt: str, num_images: int) -> tuple[str, torch.Tensor]:
+        full_prompt = ensure_preview_figure_tokens(prompt, int(num_images))
+        tokens = clip.tokenize(full_prompt)
+        cond_out = clip.encode_from_tokens_scheduled(tokens)
+        text_tensor = cond_out[0][0]
+        if text_tensor.ndim == 3:
+            text_tensor = text_tensor[0]
+        pooled = extract_preview_figure_special_tokens(
+            full_prompt, text_tensor, int(num_images), clip=clip, encoded_tokens=tokens
+        )
+        return (full_prompt, torch.cat(pooled, dim=0))
+
+
+class MAGI2Conditioning:
+    """Package Qwen3.5 text conditioning + optional I2V first frame & R2V reference latents."""
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "clip": ("CLIP",),
+                "prompt": ("STRING", {"default": "", "multiline": True}),
+            },
+            "optional": {
+                "video_vae": ("MAGI2_VIDEO_VAE",),
+                "audio_vae": ("MAGI2_AUDIO_VAE",),
+                "first_frame": ("IMAGE",),
+                "ref_image": ("IMAGE",),
+                "ref_image_special_token_embedding": ("TENSOR",),
+                "extract_preview_figure_tokens": ("BOOLEAN", {"default": False}),
+                "ref_audio": ("AUDIO",),
+            },
+        }
+
+    RETURN_TYPES = ("MAGI2_COND",)
+    RETURN_NAMES = ("cond",)
+    FUNCTION = "encode"
+    CATEGORY = "MAGI2-FITQ"
+
+    def encode(
+        self,
+        clip: Any,
+        prompt: str,
+        video_vae: Magi2VideoVAE | None = None,
+        audio_vae: Magi2AudioVAE | None = None,
+        first_frame: torch.Tensor | None = None,
+        ref_image: torch.Tensor | None = None,
+        ref_image_special_token_embedding: torch.Tensor | None = None,
+        extract_preview_figure_tokens: bool = False,
+        ref_audio: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any]]:
+        num_ref_imgs = int(ref_image.shape[0]) if ref_image is not None else 0
+        used_prompt = (
+            ensure_preview_figure_tokens(prompt, num_ref_imgs)
+            if (extract_preview_figure_tokens and num_ref_imgs > 0 and ref_image_special_token_embedding is None)
+            else prompt
+        )
+        tokens = clip.tokenize(used_prompt)
+        cond_out = clip.encode_from_tokens_scheduled(tokens)
+        text_tensor = cond_out[0][0]
+        if text_tensor.ndim == 3:
+            text_tensor = text_tensor[0]
+
+        ff_lat = None
+        if first_frame is not None:
+            if video_vae is None:
+                raise ValueError("`first_frame` was provided to MAGI2Conditioning, but `video_vae` is not connected")
+            if first_frame.ndim != 4 or int(first_frame.shape[0]) != 1:
+                raise ValueError(
+                    f"`first_frame` must be a single image tensor [1, H, W, C], got {tuple(first_frame.shape)}"
+                )
+            ff_lat = video_vae.encode_images(first_frame)
+
+        refs = Magi2References()
+        if ref_image_special_token_embedding is not None and ref_image is None:
+            raise ValueError("`ref_image_special_token_embedding` was provided without `ref_image`")
+        if ref_image is not None:
+            if video_vae is None:
+                raise ValueError("`ref_image` was provided to MAGI2Conditioning, but `video_vae` is not connected")
+            if ref_image.ndim != 4 or int(ref_image.shape[0]) <= 0:
+                raise ValueError(f"`ref_image` must have shape [M, H, W, C] with M >= 1, got {tuple(ref_image.shape)}")
+            for i in range(num_ref_imgs):
+                refs.images.append(video_vae.encode_images(ref_image[i : i + 1]))
+
+            if ref_image_special_token_embedding is not None:
+                tok = ref_image_special_token_embedding.detach().cpu()
+                if tok.ndim == 1:
+                    tok = tok.unsqueeze(0)
+                if (
+                    tok.ndim != 2
+                    or int(tok.shape[0]) != num_ref_imgs
+                    or not tok.is_floating_point()
+                    or not torch.isfinite(tok).all()
+                    or int(tok.shape[1]) != int(text_tensor.shape[-1])
+                ):
+                    raise ValueError(
+                        f"`ref_image_special_token_embedding` must be a finite float tensor of shape "
+                        f"[{num_ref_imgs}, {int(text_tensor.shape[-1])}], "
+                        f"got {tok.dtype} {tuple(ref_image_special_token_embedding.shape)}"
+                    )
+                for i in range(num_ref_imgs):
+                    refs.image_special_tokens.append(tok[i : i + 1])
+            elif extract_preview_figure_tokens:
+                refs.image_special_tokens.extend(
+                    extract_preview_figure_special_tokens(
+                        used_prompt, text_tensor, num_ref_imgs, clip=clip, encoded_tokens=tokens
+                    )
+                )
+        if ref_audio is not None:
+            if audio_vae is None:
+                raise ValueError("`ref_audio` was provided to MAGI2Conditioning, but `audio_vae` is not connected")
+            wav = ref_audio["waveform"]
+            if wav.ndim == 3:
+                wav = wav[0]
+            if wav.ndim == 1:
+                wav = wav.unsqueeze(0)
+            if wav.shape[0] == 1:
+                wav = wav.repeat(2, 1)
+            in_sr = int(ref_audio.get("sample_rate", audio_vae.sample_rate))
+            target_sr = int(audio_vae.sample_rate)
+            if in_sr != target_sr and wav.shape[-1] > 0:
+                new_len = max(1, int(round(wav.shape[-1] * float(target_sr) / float(in_sr))))
+                wav = F.interpolate(
+                    wav.float().unsqueeze(0), size=new_len, mode="linear", align_corners=False
+                ).squeeze(0)
+            refs.audios.append(audio_vae.encode(wav))
+            refs.audio_parents.append(-1)
+
+        return (
+            {
+                "text": text_tensor.detach().cpu(),
+                "first_frame": None if ff_lat is None else ff_lat.detach().cpu(),
+                "refs": refs,
+            },
+        )
+
+
+class MAGI2Sampler:
+    """Euler Dual-Shift Flow-Matching Sampler for MAGI-2 (CFG-free) and MAGI-2-preview (dual CFG)."""
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "magi2_model": ("MAGI2_MODEL",),
+                "positive": ("MAGI2_COND",),
+                "av_latent": ("MAGI2_LATENT",),
+                "steps": ("INT", {"default": 16, "min": 1, "max": 200}),
+                "video_shift": ("FLOAT", {"default": 7.0, "min": 0.1, "max": 20.0, "step": 0.1}),
+                "audio_shift": ("FLOAT", {"default": 3.0, "min": 0.1, "max": 20.0, "step": 0.1}),
+                "video_cfg": ("FLOAT", {"default": 1.0, "min": 1.0, "max": 15.0, "step": 0.1}),
+                "audio_cfg": ("FLOAT", {"default": 1.0, "min": 1.0, "max": 15.0, "step": 0.1}),
+            },
+            "optional": {
+                "negative": ("MAGI2_COND",),
+                "use_model_defaults": ("BOOLEAN", {"default": True}),
+                "use_ref_for_uncond": (["auto", "true", "false"], {"default": "auto"}),
+            },
+        }
+
+    RETURN_TYPES = ("MAGI2_LATENT",)
+    RETURN_NAMES = ("av_latent",)
+    FUNCTION = "sample"
+    CATEGORY = "MAGI2-FITQ"
+
+    def sample(
+        self,
+        magi2_model: Magi2ModelHandle,
+        positive: dict[str, Any],
+        av_latent: dict[str, Any],
+        steps: int,
+        video_shift: float,
+        audio_shift: float,
+        video_cfg: float,
+        audio_cfg: float,
+        negative: dict[str, Any] | None = None,
+        use_model_defaults: bool = True,
+        use_ref_for_uncond: str = "auto",
+    ) -> tuple[dict[str, Any]]:
+        model = magi2_model.model
+        cfg = magi2_model.config
+        if use_model_defaults:
+            steps = cfg.sampling.num_inference_steps
+            video_shift = cfg.sampling.video_shift
+            audio_shift = cfg.sampling.audio_shift
+            video_cfg = cfg.sampling.video_guidance_scale
+            audio_cfg = cfg.sampling.audio_guidance_scale
+
+        needs_cfg = (float(video_cfg) != 1.0) or (float(audio_cfg) != 1.0)
+        if needs_cfg and negative is None:
+            raise ValueError(
+                f"video_cfg={video_cfg} / audio_cfg={audio_cfg} requires `negative` conditioning to be connected "
+                "(or set both guidance scales to 1.0 for CFG-free sampling)."
+            )
+
+        dev = next(model.parameters()).device
+        grid = tuple(av_latent["grid"])
+        fps = float(av_latent["fps"])
+        if not math.isfinite(fps) or fps <= 0.0:
+            raise ValueError(f"av_latent['fps'] must be positive and finite, got {fps}")
+        audio_latent_fps = av_latent.get("audio_latent_fps")
+        if audio_latent_fps is not None:
+            afps_f = float(audio_latent_fps)
+            if not math.isfinite(afps_f) or afps_f <= 0.0:
+                raise ValueError(f"av_latent['audio_latent_fps'] must be positive and finite, got {audio_latent_fps}")
+            audio_latent_fps = afps_f
+        video = av_latent["video"].to(dev)
+        audio = av_latent["audio"].to(dev)
+
+        first_frame = positive.get("first_frame")
+        if first_frame is not None:
+            if tuple(first_frame.shape[-2:]) != (int(grid[1]), int(grid[2])):
+                raise ValueError(
+                    f"first_frame spatial latent shape {tuple(first_frame.shape[-2:])} != av_latent grid {(int(grid[1]), int(grid[2]))}"
+                )
+
+        pos_seq = Magi2Sequence(
+            cfg,
+            grid=grid,
+            fps=fps,
+            audio_len=int(audio.shape[0]),
+            text=positive["text"],
+            refs=positive.get("refs"),
+            audio_latent_fps=audio_latent_fps,
+            device=dev,
+        )
+        neg_seq = None
+        if needs_cfg and negative is not None:
+            keep_ref_uncond = (
+                cfg.sampling.use_ref_for_uncond
+                if use_ref_for_uncond == "auto"
+                else (use_ref_for_uncond == "true")
+            )
+            neg_refs = negative.get("refs")
+            neg_refs_empty = (
+                neg_refs is None
+                or (not neg_refs.audios and not neg_refs.images and not neg_refs.videos)
+            )
+            if keep_ref_uncond and neg_refs_empty:
+                neg_refs = positive.get("refs")
+            elif not keep_ref_uncond and use_ref_for_uncond == "false":
+                neg_refs = None
+            neg_seq = Magi2Sequence(
+                cfg,
+                grid=grid,
+                fps=fps,
+                audio_len=int(audio.shape[0]),
+                text=negative["text"],
+                refs=neg_refs,
+                audio_latent_fps=audio_latent_fps,
+                device=dev,
+            )
+
+        out_v, out_a = denoise_euler(
+            model,
+            pos_seq,
+            video=video,
+            audio=audio,
+            first_frame=first_frame,
+            steps=int(steps),
+            video_shift=float(video_shift),
+            audio_shift=float(audio_shift),
+            neg_seq=neg_seq,
+            video_cfg_scale=float(video_cfg),
+            audio_cfg_scale=float(audio_cfg),
+        )
+        return (
+            {
+                **av_latent,
+                "video": out_v.detach().cpu(),
+                "audio": out_a.detach().cpu(),
+            },
+        )
+
+
+class MAGI2AVDecode:
+    """Decode MAGI-2 unified video + audio latents into ComfyUI `IMAGE` and `AUDIO` outputs."""
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "av_latent": ("MAGI2_LATENT",),
+                "video_vae": ("MAGI2_VIDEO_VAE",),
+                "audio_vae": ("MAGI2_AUDIO_VAE",),
+                "convert_chunk_frames": (
+                    "INT",
+                    {
+                        "default": 16,
+                        "min": 1,
+                        "max": 128,
+                        "tooltip": "Frame chunk size for output tensor FP32/CPU conversion (not causal VAE decoder tiling).",
+                    },
+                ),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE", "AUDIO")
+    RETURN_NAMES = ("images", "audio")
+    FUNCTION = "decode"
+    CATEGORY = "MAGI2-FITQ"
+
+    def decode(
+        self,
+        av_latent: dict[str, Any],
+        video_vae: Magi2VideoVAE,
+        audio_vae: Magi2AudioVAE,
+        convert_chunk_frames: int = 16,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        fps = float(av_latent.get("fps", 25.0))
+        if not math.isfinite(fps) or fps <= 0.0:
+            raise ValueError(f"MAGI2AVDecode requires positive finite av_latent['fps'], got {fps}")
+        sample_rate_int = require_strict_int(
+            getattr(audio_vae, "sample_rate", None), "audio_vae.sample_rate", min_val=1
+        )
+        downsampling_ratio_int = require_strict_int(
+            getattr(audio_vae, "downsampling_ratio", None), "audio_vae.downsampling_ratio", min_val=1
+        )
+        try:
+            vae_afps = float(audio_vae.latent_fps)
+        except Exception as exc:
+            raise ValueError(f"MAGI2AVDecode failed to evaluate audio_vae.latent_fps: {exc}") from exc
+        if not math.isfinite(vae_afps) or vae_afps <= 0.0:
+            raise ValueError(f"MAGI2AVDecode requires positive finite audio_vae.latent_fps, got {vae_afps}")
+
+        lat_afps = av_latent.get("audio_latent_fps")
+        if lat_afps is not None:
+            afps_f = float(lat_afps)
+            if not math.isfinite(afps_f) or afps_f <= 0.0:
+                raise ValueError(f"MAGI2AVDecode requires positive finite av_latent['audio_latent_fps'], got {lat_afps}")
+            if abs(afps_f - vae_afps) / max(vae_afps, 1e-6) > 0.01:
+                logging.warning(
+                    "MAGI2AVDecode audio latent rate mismatch before decode: latent audio_latent_fps=%.4f Hz vs "
+                    "connected audio_vae.latent_fps=%.4f Hz",
+                    afps_f,
+                    vae_afps,
+                )
+
+        images = video_vae.decode_video(av_latent["video"], convert_chunk_frames=int(convert_chunk_frames))
+        waveform = audio_vae.decode(av_latent["audio"])  # [2, S]
+        if waveform.ndim == 2:
+            waveform = waveform.unsqueeze(0)  # ComfyUI AUDIO format: [B, C, S]
+        if images.shape[0] <= 0 or waveform.shape[-1] <= 0:
+            raise ValueError(
+                f"MAGI2AVDecode produced empty decoded output: video_frames={int(images.shape[0])}, "
+                f"audio_samples={int(waveform.shape[-1])}"
+            )
+        vid_sec = float(images.shape[0]) / fps
+        aud_sec = float(waveform.shape[-1]) / float(sample_rate_int)
+        tol_sec = (1.0 / fps) + (float(downsampling_ratio_int) / float(sample_rate_int)) + 1e-3
+        drift = abs(vid_sec - aud_sec)
+        if drift > tol_sec:
+            logging.warning(
+                "MAGI2AVDecode AV duration mismatch: video=%.3fs (%d frames @ %.2f fps) vs "
+                "audio=%.3fs (%d samples @ %d Hz, hop=%d); drift=%.3fs > tol=%.3fs",
+                vid_sec,
+                int(images.shape[0]),
+                fps,
+                aud_sec,
+                int(waveform.shape[-1]),
+                sample_rate_int,
+                downsampling_ratio_int,
+                drift,
+                tol_sec,
+            )
+        audio_dict = {"waveform": waveform.detach().cpu(), "sample_rate": sample_rate_int}
+        return (images, audio_dict)
+
+
+NODE_CLASS_MAPPINGS = {
+    "MAGI2PlanInfo": MAGI2PlanInfo,
+    "MAGI2ModelLoader": MAGI2ModelLoader,
+    "MAGI2VideoVAELoader": MAGI2VideoVAELoader,
+    "MAGI2AudioVAELoader": MAGI2AudioVAELoader,
+    "MAGI2EmptyAVLatent": MAGI2EmptyAVLatent,
+    "MAGI2PreviewFigureTokens": MAGI2PreviewFigureTokens,
+    "MAGI2Conditioning": MAGI2Conditioning,
+    "MAGI2Sampler": MAGI2Sampler,
+    "MAGI2AVDecode": MAGI2AVDecode,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "MAGI2PlanInfo": "MAGI-2 FITQ2 Plan & Sizing Info",
+    "MAGI2ModelLoader": "MAGI-2 FITQ2 Model Loader (Resident / NVMe)",
+    "MAGI2VideoVAELoader": "MAGI-2 Video VAE Loader (Wan2.2 / TurboVAED)",
+    "MAGI2AudioVAELoader": "MAGI-2 Audio VAE Loader (StableAudio / EAR-VAE)",
+    "MAGI2EmptyAVLatent": "MAGI-2 Empty Audio+Video Latent",
+    "MAGI2PreviewFigureTokens": "MAGI-2 Preview Figure Special Tokens",
+    "MAGI2Conditioning": "MAGI-2 Conditioning (Qwen3.5 + I2V/R2V)",
+    "MAGI2Sampler": "MAGI-2 Dual-Shift Flow Sampler",
+    "MAGI2AVDecode": "MAGI-2 Audio+Video Decode",
+}

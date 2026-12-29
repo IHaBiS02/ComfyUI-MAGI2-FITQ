@@ -1,0 +1,18 @@
+ComfyUI-MAGI2-FITQ
+Copyright 2026 ComfyUI-MAGI2-FITQ contributors
+Licensed under the Apache License, Version 2.0.
+
+Third-Party Attributions:
+1. FITQ 2.0 Format Specification & Reference Codec:
+   Includes or derives from FITQ by Morrowmake (https://github.com/Morrowmake/fitq),
+   Apache-2.0 (reference code) / CC BY 4.0 (FORMAT.md & test vectors), Copyright 2026 Morrowmake.
+2. ComfyUI-FITQ:
+   Integrates at runtime with ComfyUI-FITQ (https://github.com/IHaBiS02/ComfyUI-FITQ),
+   Apache-2.0, Copyright 2026 IHaBiS02 / comfyui-fitq contributors.
+3. Sand.ai MAGI-2 & MAGI-2-preview:
+   Model architecture definitions, Multi-Head Latent MoE routing, SwiGLU7, mHC,
+   FourierRoPE, and audio/video VAE layouts follow SandAI-org/MAGI-2 and
+   SandAI-org/MAGI-2-preview (Apache-2.0, Copyright 2025-2026 SandAI).
+4. Audio VAEs:
+   - EAR_VAE (Eps-Acoustic-Revolution-Lab, Apache-2.0)
+   - Stable Audio Open VAE / Oobleck (Stability AI / GAIR-NLP daVinci-MagiHuman, MIT / Apache-2.0)
