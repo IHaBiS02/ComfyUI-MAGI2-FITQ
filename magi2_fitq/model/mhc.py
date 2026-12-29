@@ -101,7 +101,10 @@ class GroupedLinear(nn.Module):
         self.out_features = out_features
         self.num_modality = num_modality
         self._orig_shape = (num_modality * out_features, in_features)
-        self.weight = nn.Parameter(torch.empty(num_modality * out_features, in_features, dtype=dtype))
+        w = torch.empty(num_modality * out_features, in_features, dtype=dtype)
+        if w.device.type != "meta":
+            nn.init.normal_(w, mean=0.0, std=0.02)
+        self.weight = nn.Parameter(w)
         self.modality_weights: nn.ParameterList | None = None
 
     def set_quantized_weight(self, qweight: torch.Tensor) -> None:
@@ -210,7 +213,7 @@ class FlagshipHyperConnection(nn.Module):
     def pre(self, s: torch.Tensor, ctx: ForwardContext) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         t, n = s.shape[0], self.n
         x = rms_norm(s.flatten(1), None, [], 1e-6, torch.float32)
-        h = self.proj(x, ctx.sizes) + self.bias
+        h = self.proj(x.to(self.proj.weight.dtype), ctx.sizes).float() + self.bias.float()
         pre, post, res = h.split([n, n, n * n], dim=-1)
         m = sinkhorn_knopp_from_logits(
             res.view(t, n, n),

@@ -58,11 +58,13 @@ class Magi2PreAdapter(nn.Module):
         out = torch.zeros((x.shape[0], self.width), dtype=out_dtype, device=x.device)
         text_mask = modality == TEXT
         if bool(text_mask.any()):
-            out[text_mask] = self.text_embedder(text.float()).to(out_dtype)
+            t_b = None if self.text_embedder.bias is None else self.text_embedder.bias.float()
+            out[text_mask] = F.linear(text.float(), self.text_embedder.weight.float(), t_b).to(out_dtype)
         for mod_id, linear in ((AUDIO, self.audio_embedder), (VIDEO, self.video_embedder)):
             rows = (modality == mod_id).nonzero(as_tuple=False).flatten()
             if rows.numel() > 0:
-                out[rows] = linear(x[rows, : linear.in_features].float()).to(out_dtype)
+                l_b = None if linear.bias is None else linear.bias.float()
+                out[rows] = F.linear(x[rows, : linear.in_features].float(), linear.weight.float(), l_b).to(out_dtype)
         return out
 
 
@@ -379,6 +381,28 @@ class Magi2Transformer(nn.Module):
 
     def reset_buffers(self) -> None:
         self.pre_adapter.rope.reset_buffers()
+
+    def to(self, *args, **kwargs):
+        _, dtype, _, _ = torch._C._nn._parse_to(*args, **kwargs)
+        res = super().to(*args, **kwargs)
+        if dtype is not None and dtype.is_floating_point:
+            res.compute_dtype = dtype
+        return res
+
+    def float(self):
+        res = super().float()
+        res.compute_dtype = torch.float32
+        return res
+
+    def half(self):
+        res = super().half()
+        res.compute_dtype = torch.float16
+        return res
+
+    def bfloat16(self):
+        res = super().bfloat16()
+        res.compute_dtype = torch.bfloat16
+        return res
 
     def attach_moe_streamer(self, streamer) -> None:
         """Bind a layer streamer to every MoE layer in this transformer."""

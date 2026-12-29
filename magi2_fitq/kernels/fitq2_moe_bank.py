@@ -170,6 +170,12 @@ def execute_fitq2_head(
     s_len, d_head = x_h.shape
     if s_len == 0:
         return torch.zeros_like(x_h)
+    if head_weights.w13_streams.device != x_h.device:
+        head_weights = head_weights.to(x_h.device)
+    if router_weight.device != x_h.device:
+        router_weight = router_weight.to(x_h.device)
+    if expert_bias is not None and expert_bias.device != x_h.device:
+        expert_bias = expert_bias.to(x_h.device)
     _, n_w13 = head_weights.w13_s_row.shape
     d_expert = n_w13 // 2
 

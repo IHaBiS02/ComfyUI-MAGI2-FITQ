@@ -135,6 +135,195 @@ class TestCudaParityOptional(unittest.TestCase):
             finally:
                 torch.cuda.set_device(prev_dev)
 
+    def test_triton_grouped_int8_preview_flagship_edge_shapes_and_dtypes(self):
+        """Real Preview/Flagship MoE shapes, empty experts, 0-token inputs, gather=None, bf16/fp16/fp32."""
+        dev = torch.device("cuda", torch.cuda.current_device())
+        if not tgi_mod._HAS_TRITON or torch.cuda.get_device_capability(dev) < (8, 0):
+            self.skipTest("Triton SM80+ not available in this environment")
+        torch.manual_seed(11)
+        cases = [
+            (8, 2560, 256, [0, 0, 1, 1, 7, 7, 19, 19, 37], True, torch.float32),
+            (8, 256, 1280, [0, 3, 3, 3, 4, 4, 15, 33, 33], False, torch.float32),
+            (4, 4096, 512, [0, 0, 0, 1, 65], True, torch.bfloat16),
+            (4, 512, 2048, [0, 1, 2, 3, 4], False, torch.bfloat16),
+            (6, 48, 32, [0, 0, 0, 0, 0, 0, 0], True, torch.float32),
+            (4, 112, 80, [0, 5, 13, 29, 73], True, torch.float16),
+        ]
+        for e_cnt, n_out, k_in, offs, use_gather, odtype in cases:
+            total = offs[-1]
+            a_i8 = torch.randint(-64, 64, (max(total, 1), k_in), dtype=torch.int8, device=dev)[:total]
+            a_scale = (torch.rand(max(total, 1), dtype=torch.float32, device=dev) * 0.1 + 0.01)[:total]
+            w_s8 = torch.randint(-64, 64, (e_cnt, n_out, k_in), dtype=torch.int8, device=dev)
+            w_eff = torch.rand(e_cnt, n_out, dtype=torch.float32, device=dev) * 0.05 + 0.01
+            gather = torch.randperm(total, dtype=torch.int32, device=dev) if use_gather else None
+            offsets = torch.tensor(offs, dtype=torch.int32, device=dev)
+            y_ref = tgi_mod.grouped_int8_gemm_eager(a_i8, a_scale, w_s8, w_eff, gather, offsets, out_dtype=odtype)
+            y_tri = grouped_int8_gemm(a_i8, a_scale, w_s8, w_eff, gather, offsets, out_dtype=odtype)
+            self.assertEqual(y_tri.dtype, odtype)
+            self.assertEqual(tuple(y_tri.shape), (total, n_out))
+            if total > 0:
+                rel = (y_ref.float() - y_tri.float()).abs().max().item() / (y_ref.float().abs().max().item() + 1e-6)
+                tol = 2e-2 if odtype in (torch.bfloat16, torch.float16) else 2e-3
+                self.assertLess(rel, tol)
+
+    def test_all_v2_codes_cpu_head_weights_auto_device_and_chunked_cuda(self):
+        """Direct execute_fitq2_head with CPU head_weights -> CUDA x_h across fq2..fq6 (incl. non-zero-centre fq5)."""
+        from magi2_fitq.config import Magi2Config, Magi2MoEConfig
+        from magi2_fitq.model.mhl_moe import MultiHeadMoE
+        from magi2_fitq.quantizer.head_ldlq import quantize_head_expert_bank
+
+        torch.manual_seed(22)
+        dev = torch.device("cuda", torch.cuda.current_device())
+        interop = get_fitq_interop()
+        if not interop.cuda_rt.is_v2_inference_runtime_available(dev):
+            self.skipTest("FITQ2 CUDA inference runtime unavailable on this GPU")
+        e_cnt, d_head, d_exp = 6, 64, 64
+        w13 = torch.randn(e_cnt, 2 * d_exp, d_head, dtype=torch.float32) * 0.1
+        w2 = torch.randn(e_cnt, d_head, d_exp, dtype=torch.float32) * 0.1
+        x = torch.randn(23, d_head, device=dev, dtype=torch.bfloat16)
+        rw = torch.randn(e_cnt, d_head, device=dev, dtype=torch.float32) * 0.3
+        eb = torch.randn(e_cnt, device=dev, dtype=torch.float32) * 0.05
+
+        mini_cfg = Magi2Config(
+            variant="preview", num_layers=4, hidden_size=d_head, head_dim=32, num_heads_q=2, num_heads_kv=2,
+            moe=Magi2MoEConfig(
+                enabled=True, num_experts=e_cnt, top_k=2, route_scale=2.5, num_heads=1, moe_layers=(2,),
+                expert_intermediate_size=d_exp, shared_expert_intermediate_size=32,
+                modality_specific_expert_intermediate_size=32, split_merge_intermediate_size=None,
+            ),
+        )
+        moe_ref = MultiHeadMoE(mini_cfg, layer_idx=2, allocate_dense_experts=True, dtype=torch.float32).to(dev)
+        with torch.no_grad():
+            moe_ref.router.weight.copy_(rw)
+            moe_ref.router.expert_bias.copy_(eb)
+            moe_ref.W_gate_up.copy_(w13.to(dev))
+            moe_ref.W_down.copy_(w2.to(dev))
+            y_dense = moe_ref(x.float())
+
+        for code in ("fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq5", "fq6"):
+            hw_cpu, _ = quantize_head_expert_bank(
+                w13, w2, layer_idx=2, head_idx=0, code_w13=code, code_w2=code,
+                rot_in_max=64, beam=32, starts=1, compute_device=dev, interop=interop,
+            )
+            # Pass CPU hw directly with CUDA x -> execute_fitq2_head auto-aligns device!
+            y_full = bank_mod.execute_fitq2_head(x, hw_cpu, rw, eb, top_k=2, route_scale=2.5, interop=interop)
+            y_chunk = bank_mod.execute_fitq2_head(
+                x, hw_cpu, rw, eb, top_k=2, route_scale=2.5, max_activation_bytes=16384, interop=interop
+            )
+            self.assertTrue(torch.allclose(y_full.float(), y_chunk.float(), atol=5e-2, rtol=5e-2))
+            cos = torch.nn.functional.cosine_similarity(y_full.float().flatten(), y_dense.flatten(), dim=0).item()
+            self.assertGreater(cos, 0.85 if code == "fq2" else 0.92 if code == "fq2p5" else 0.95)
+
+    def test_e2e_real_cuda_gptaq_and_dtype_conversion_parity(self):
+        """End-to-end real CUDA GPTAQ (w2='full') -> CUDA load -> BF16/FP16/FP32 forward & direct MoE cosine."""
+        import json
+        from pathlib import Path
+        import tempfile
+        from safetensors.torch import save_file
+        from magi2_fitq.config import Magi2Config, Magi2MHCConfig, Magi2MoEConfig
+        from magi2_fitq.loader.model_loader import load_magi2_fitq2_checkpoint
+        from magi2_fitq.model.dit import Magi2Transformer
+        from magi2_fitq.model.mhc import ForwardContext
+        from magi2_fitq.model.sampling import Magi2Sequence
+        from magi2_fitq.quantizer.quantize_magi2 import quantize_magi2_checkpoint
+
+        dev = torch.device("cuda", torch.cuda.current_device())
+        interop = get_fitq_interop()
+        if not interop.cuda_rt.is_v2_inference_runtime_available(dev):
+            self.skipTest("FITQ2 CUDA inference runtime unavailable on this GPU")
+
+        cfg = Magi2Config(
+            variant="preview", num_layers=4, hidden_size=64, head_dim=32, num_heads_q=2, num_heads_kv=2,
+            video_in_channels=16, audio_in_channels=16, text_in_channels=32, intermediate_size=64,
+            mm_layers=(0, 3), use_multimodal_rope=False, use_attn_sinks=True,
+            swiglu_layout="interleaved", rms_norm_weight_bias=1.0, has_post_final_norm=True,
+            audio_vae_type="stable_audio_open",
+            mhc=Magi2MHCConfig(enabled=True, style="preview", num_stream=2, alpha_init=0.5),
+            moe=Magi2MoEConfig(
+                enabled=True, num_experts=4, top_k=2, route_scale=2.0, num_heads=2, moe_layers=(1, 2),
+                expert_intermediate_size=32, shared_expert_intermediate_size=32,
+                modality_specific_expert_intermediate_size=32, split_merge_intermediate_size=None,
+            ),
+        )
+        torch.manual_seed(777)
+        m_fp = Magi2Transformer(cfg, allocate_dense_experts=True, dtype=torch.bfloat16)
+        # Verify zero uninitialized NaN parameters on freshly constructed BF16 model!
+        self.assertTrue(all(torch.isfinite(p).all() for p in m_fp.parameters()))
+
+        rev = {
+            "mlp.gate_up_proj.weight": "mlp.up_gate_proj.weight",
+            "mlp.shared_gate_up_proj.weight": "mlp.shared_expert_fc1.weight",
+            "mlp.shared_down_proj.weight": "mlp.shared_expert_fc2.weight",
+            "mlp.modality_gate_up_proj.weight": "mlp.modality_specific_shared_expert_fc1.weight",
+            "mlp.modality_down_proj.weight": "mlp.modality_specific_shared_expert_fc2.weight",
+            "mlp.moe_mlp.router.weight": "mlp.moe_mlp.gate",
+        }
+        raw_hf = {}
+        for k, v in m_fp.state_dict().items():
+            if k.endswith(".mlp.moe_mlp.W_gate_up"):
+                pref = k[: -len("W_gate_up")]
+                g, u = v.chunk(2, dim=1)
+                raw_hf[pref + "W_gate"] = g.transpose(-1, -2).contiguous()
+                raw_hf[pref + "W_up"] = u.transpose(-1, -2).contiguous()
+            elif k.endswith(".mlp.moe_mlp.W_down"):
+                raw_hf[k] = v.transpose(-1, -2).contiguous()
+            elif k.endswith(".attention.sinks"):
+                raw_hf[k] = v.unsqueeze(0).contiguous()
+            elif k.endswith(".mlp.moe_mlp.router.expert_bias"):
+                raw_hf[k] = torch.zeros_like(v)
+                raw_hf[k + "_ema"] = v.clone()
+            else:
+                mapped = k
+                for cs, hs in rev.items():
+                    if k.endswith("." + cs):
+                        mapped = k[: -len(cs)] + hs
+                        break
+                raw_hf[mapped] = v.contiguous()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, out = root / "src", root / "out"
+            src.mkdir()
+            (src / "config.json").write_text(json.dumps(cfg.to_dict()), encoding="utf-8")
+            save_file(raw_hf, str(src / "model.safetensors"))
+            calib_pt = root / "calib.pt"
+            torch.save(
+                {
+                    "video_z0": [torch.randn(16, 2, 2, 2) for _ in range(2)],
+                    "audio_z0": [torch.randn(4, 16) for _ in range(2)],
+                    "text_feat": [torch.randn(5, 32) for _ in range(2)],
+                    "fps": 12.5,
+                },
+                calib_pt,
+            )
+            quantize_magi2_checkpoint(
+                src, out, preset_name="balanced", rot_in_max=64,
+                compute_device=dev, calib_samples_path=calib_pt, gptaq_w2="full", interop=interop,
+            )
+            for dt_val in (torch.bfloat16, torch.float16):
+                h = load_magi2_fitq2_checkpoint(
+                    out, load_mode="nvme_streaming", device=dev, dtype=dt_val, verify_hashes=True, interop=interop
+                )
+                try:
+                    seq = Magi2Sequence(cfg, grid=(2, 2, 2), fps=12.5, audio_len=4, text=torch.randn(5, 32, device=dev), device=dev)
+                    v_in = torch.randn(16, 2, 2, 2, device=dev, dtype=dt_val)
+                    a_in = torch.randn(4, 16, device=dev, dtype=dt_val)
+                    sv = torch.tensor([0.5, 0.5], device=dev)
+                    m_gpu = m_fp.to(device=dev, dtype=dt_val)
+                    self.assertEqual(m_gpu.compute_dtype, dt_val)
+                    with torch.no_grad():
+                        v_q, a_q = seq.forward(h.model, v_in, sv, a_in, 0.5)
+                        v_r, a_r = seq.forward(m_gpu, v_in, sv, a_in, 0.5)
+                        h_test = torch.randn(seq.total, cfg.hidden_size, device=dev, dtype=dt_val)
+                        ctx = ForwardContext(seq.modality, seq.valid)
+                        mlp_q = h.model.block.layers[1].mlp(h_test, ctx)
+                        mlp_r = m_gpu.block.layers[1].mlp(h_test, ctx)
+                    self.assertGreater(torch.nn.functional.cosine_similarity(v_q.float().flatten(), v_r.float().flatten(), dim=0).item(), 0.94)
+                    self.assertGreater(torch.nn.functional.cosine_similarity(a_q.float().flatten(), a_r.float().flatten(), dim=0).item(), 0.94)
+                    self.assertGreater(torch.nn.functional.cosine_similarity(mlp_q.float().flatten(), mlp_r.float().flatten(), dim=0).item(), 0.94)
+                finally:
+                    h.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -87,16 +87,20 @@ class MultiHeadMoE(nn.Module):
 
         total_e = self.num_heads * self.num_experts
         self.router = nn.Module()
-        self.router.weight = nn.Parameter(torch.empty(total_e, self.d_head, dtype=torch.float32))
+        rw = torch.empty(total_e, self.d_head, dtype=torch.float32)
+        if rw.device.type != "meta":
+            nn.init.normal_(rw, mean=0.0, std=0.02)
+        self.router.weight = nn.Parameter(rw)
         self.router.register_buffer("expert_bias", torch.zeros(total_e, dtype=torch.float32))
 
         if allocate_dense_experts:
-            self.W_gate_up: Optional[nn.Parameter] = nn.Parameter(
-                torch.empty(total_e, 2 * self.d_expert, self.d_head, dtype=dtype)
-            )
-            self.W_down: Optional[nn.Parameter] = nn.Parameter(
-                torch.empty(total_e, self.d_head, self.d_expert, dtype=dtype)
-            )
+            w13 = torch.empty(total_e, 2 * self.d_expert, self.d_head, dtype=dtype)
+            w2 = torch.empty(total_e, self.d_head, self.d_expert, dtype=dtype)
+            if w13.device.type != "meta":
+                nn.init.normal_(w13, mean=0.0, std=0.02)
+                nn.init.normal_(w2, mean=0.0, std=0.02)
+            self.W_gate_up: Optional[nn.Parameter] = nn.Parameter(w13)
+            self.W_down: Optional[nn.Parameter] = nn.Parameter(w2)
         else:
             self.register_parameter("W_gate_up", None)
             self.register_parameter("W_down", None)
