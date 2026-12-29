@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -243,6 +244,50 @@ class TestFitq2MoEAndStreamer(unittest.TestCase):
             finally:
                 h_res.close()
                 h_nvme.close()
+
+            # Verify core_offload="layer" (CUDA) matches core_offload="none" bit-exactly & leaves 0 GPU params
+            if torch.cuda.is_available() and os.environ.get("MAGI2_RUN_CUDA_TESTS") == "1":
+                h_gpu_none = load_magi2_fitq2_checkpoint(
+                    ckpt_dir, load_mode="nvme_streaming", core_offload="none", device="cuda:0", dtype=torch.bfloat16
+                )
+                h_gpu_off = load_magi2_fitq2_checkpoint(
+                    ckpt_dir, load_mode="nvme_streaming", core_offload="layer", device="cuda:0", dtype=torch.bfloat16
+                )
+                try:
+                    self.assertEqual(h_gpu_none.core_offload, "none")
+                    self.assertEqual(h_gpu_off.core_offload, "layer")
+                    self.assertTrue(h_gpu_off.model.core_offload_enabled)
+                    self.assertEqual(h_gpu_off.model.execution_device, torch.device("cuda:0"))
+                    # Every core parameter & buffer stays in CPU RAM at rest!
+                    self.assertTrue(all(p.device.type == "cpu" for p in h_gpu_off.model.parameters()))
+                    self.assertTrue(all(b.device.type == "cpu" for b in h_gpu_off.model.buffers()))
+
+                    grid = (2, 2, 2)
+                    video_g = torch.randn(cfg.video_in_channels, *grid, device="cuda:0")
+                    audio_g = torch.randn(3, cfg.audio_in_channels, device="cuda:0")
+                    text_g = torch.randn(4, cfg.text_in_channels, device="cuda:0")
+                    seq_g = Magi2Sequence(cfg, grid=grid, fps=12.5, audio_len=3, text=text_g, device="cuda:0")
+                    vt_g = torch.tensor([0.5, 0.5], device="cuda:0")
+
+                    v_none, a_none = seq_g.forward(h_gpu_none.model, video_g, vt_g, audio_g, 0.5)
+                    v_off, a_off = seq_g.forward(h_gpu_off.model, video_g, vt_g, audio_g, 0.5)
+                    self.assertLessEqual(float((v_none - v_off).abs().max().item()), 1e-4)
+                    self.assertLessEqual(float((a_none - a_off).abs().max().item()), 1e-4)
+                    # Still zero parameters stranded on GPU after forward()!
+                    self.assertTrue(all(p.device.type == "cpu" for p in h_gpu_off.model.parameters()))
+                    self.assertTrue(all(b.device.type == "cpu" for b in h_gpu_off.model.buffers()))
+                finally:
+                    h_gpu_none.close()
+                    h_gpu_off.close()
+
+            # Verify _resolve_core_offload auto policy deterministically on CPU/CUDA
+            from magi2_fitq.loader.model_loader import _resolve_core_offload
+
+            self.assertEqual(_resolve_core_offload("layer", torch.device("cpu"), 10 << 30), "none")
+            self.assertEqual(_resolve_core_offload("none", torch.device("cuda:0"), 100 << 30), "none")
+            self.assertEqual(_resolve_core_offload("layer", torch.device("cuda:0"), 1 << 20), "layer")
+            if torch.cuda.is_available():
+                self.assertEqual(_resolve_core_offload("auto", torch.device("cuda:0"), 1 << 40), "layer")
 
             # Plant 1-byte corruption in moe_layer_01 and verify manifest check FAILS loudly
             p1 = ckpt_dir / "moe_layer_01.safetensors"

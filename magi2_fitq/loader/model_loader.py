@@ -11,7 +11,7 @@ import math
 import os
 from pathlib import Path
 import stat
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 import weakref
 
 from safetensors import safe_open
@@ -323,6 +323,8 @@ def _attach_fitq2_linear(
     sign_out: Optional[torch.Tensor],
     interop: FitqInterop,
     device: torch.device,
+    *,
+    prefer_plain_module: bool = False,
 ) -> None:
     """Validate and attach a quantized 2D linear using `FITQLayout` if registered, else `Fitq2LinearModule`."""
     dev = _canonicalize_device(device)
@@ -365,20 +367,24 @@ def _attach_fitq2_linear(
     if sign_out is not None:
         sign_out = sign_out.view(torch.int32)
 
-    qt = _try_make_fitq_quantized_tensor(
-        streams,
-        s_row,
-        orig_dtype,
-        orig_shape,
-        code,
-        unit,
-        rot_in,
-        rot_out,
-        sign_in,
-        sign_out,
-        a8_blk,
-        interop,
-        dev,
+    qt = (
+        None
+        if prefer_plain_module
+        else _try_make_fitq_quantized_tensor(
+            streams,
+            s_row,
+            orig_dtype,
+            orig_shape,
+            code,
+            unit,
+            rot_in,
+            rot_out,
+            sign_in,
+            sign_out,
+            a8_blk,
+            interop,
+            dev,
+        )
     )
     if qt is not None:
         if hasattr(target, "set_quantized_weight"):
@@ -402,6 +408,32 @@ def _attach_fitq2_linear(
     setattr(parent, attr_name, adapter)
 
 
+CoreOffloadMode = Literal["auto", "none", "layer"]
+
+
+def _resolve_core_offload(
+    core_offload: CoreOffloadMode,
+    exec_device: torch.device,
+    core_bytes: int,
+) -> Literal["none", "layer"]:
+    if core_offload not in ("auto", "none", "layer"):
+        raise ValueError(f"Unsupported core_offload mode: {core_offload!r} (expected 'auto', 'none', or 'layer')")
+    if exec_device.type != "cuda":
+        return "none"
+    if core_offload == "none":
+        return "none"
+    if core_offload == "layer":
+        return "layer"
+    # Auto: keep core resident on GPU only if `core_bytes + 2 GiB` fits comfortably in free VRAM.
+    try:
+        free_vram, _ = torch.cuda.mem_get_info(exec_device)
+        if int(core_bytes) + (2 << 30) > int(free_vram):
+            return "layer"
+    except RuntimeError:
+        pass
+    return "none"
+
+
 @dataclass
 class Magi2ModelHandle:
     """Loaded MAGI-2 FITQ 2.0 handle returned by `MAGI2ModelLoader`."""
@@ -411,6 +443,7 @@ class Magi2ModelHandle:
     streamer: Optional[Magi2MoELayerStreamer]
     checkpoint_dir: Path
     load_mode: str
+    core_offload: str = "none"
     _finalizer: Optional[weakref.finalize] = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -450,6 +483,7 @@ def load_magi2_fitq2_checkpoint(
     checkpoint_dir: str | Path,
     *,
     load_mode: LoadMode = "auto",
+    core_offload: CoreOffloadMode = "auto",
     head_buffer_slots: int = 2,
     device: torch.device | str = "cpu",
     dtype: torch.dtype = torch.bfloat16,
@@ -615,6 +649,11 @@ def load_magi2_fitq2_checkpoint(
         if core_fd is None and not core_path.is_file():
             raise FileNotFoundError(f"Missing {CORE_SHARD_NAME} in {d}")
 
+        core_bytes = int(os.fstat(core_fd).st_size) if core_fd is not None else int(core_path.stat().st_size)
+        actual_core_offload = _resolve_core_offload(core_offload, dev, core_bytes)
+        core_dev = torch.device("cpu") if actual_core_offload == "layer" else dev
+        prefer_plain_fitq = actual_core_offload == "layer"
+
         fitq_prefixes: dict[str, dict[str, Any]] = {}
         core_tensors: dict[str, torch.Tensor] = {}
 
@@ -635,7 +674,9 @@ def load_magi2_fitq2_checkpoint(
                 sc = fh.get_tensor(f"{mod_path}.weight_scale")
                 sin = fh.get_tensor(f"{mod_path}.weight_sign_in") if f"{mod_path}.weight_sign_in" in all_key_set else None
                 sout = fh.get_tensor(f"{mod_path}.weight_sign_out") if f"{mod_path}.weight_sign_out" in all_key_set else None
-                _attach_fitq2_linear(model, mod_path, w, sc, conf, sin, sout, interop, dev)
+                _attach_fitq2_linear(
+                    model, mod_path, w, sc, conf, sin, sout, interop, core_dev, prefer_plain_module=prefer_plain_fitq
+                )
                 consumed.update({
                     f"{mod_path}.weight",
                     f"{mod_path}.weight_scale",
@@ -682,7 +723,7 @@ def load_magi2_fitq2_checkpoint(
                 if k not in expected_non_fitq:
                     unexpected.append(k)
                     continue
-                _materialize_meta_tensor(model, k, val, model_sd[k], dev)
+                _materialize_meta_tensor(model, k, val, model_sd[k], core_dev)
                 loaded_non_fitq.add(k)
 
         missing = sorted(expected_non_fitq - loaded_non_fitq)
@@ -693,16 +734,19 @@ def load_magi2_fitq2_checkpoint(
                 f"unexpected={unexpected[:8]} (total {len(unexpected)})"
             )
         if not strict and missing:
-            # Materialize any unpopulated keys (when strict=False) as zeros on `dev` so no meta tensors remain.
+            # Materialize any unpopulated keys (when strict=False) as zeros on `core_dev` so no meta tensors remain.
             for k in missing:
                 tgt = model_sd[k]
-                _materialize_meta_tensor(model, k, torch.zeros(tgt.shape, dtype=tgt.dtype), tgt, dev)
+                _materialize_meta_tensor(model, k, torch.zeros(tgt.shape, dtype=tgt.dtype), tgt, core_dev)
 
         # Materialize non-persistent buffers (e.g., Flagship `pre_adapter.rope.bands`) without
         # overwriting persistent `bands` already loaded from Preview/Refiner checkpoints.
         rope_mod = model.pre_adapter.rope
         if rope_mod.bands.device.type == "meta":
-            rope_mod._buffers["bands"] = freq_bands(rope_mod.rope_dim // 8, device=dev)
+            rope_mod._buffers["bands"] = freq_bands(rope_mod.rope_dim // 8, device=core_dev)
+
+        if actual_core_offload == "layer":
+            model._core_offload_device = dev
 
         # Final safety guard: verify zero meta tensors remain anywhere on the model.
         leftover_meta = [
@@ -744,6 +788,7 @@ def load_magi2_fitq2_checkpoint(
             streamer=streamer,
             checkpoint_dir=d,
             load_mode=actual_mode,
+            core_offload=actual_core_offload,
         )
     finally:
         if dir_fd is not None:

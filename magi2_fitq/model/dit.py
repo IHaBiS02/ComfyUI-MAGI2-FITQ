@@ -396,20 +396,51 @@ class Magi2Transformer(nn.Module):
         super().__init__()
         self.config = config
         self.compute_dtype = dtype
+        self._core_offload_device: Optional[torch.device] = None
         self.pre_adapter = Magi2PreAdapter(config)
         self.post_adapter = Magi2PostAdapter(config)
         self.block = _BlockContainer(
             config, allocate_dense_experts=allocate_dense_experts, dtype=dtype
         )
 
+    @property
+    def core_offload_enabled(self) -> bool:
+        return self._core_offload_device is not None
+
+    @property
+    def execution_device(self) -> torch.device:
+        if self._core_offload_device is not None:
+            return self._core_offload_device
+        for p in self.parameters():
+            return p.device
+        for b in self.buffers():
+            return b.device
+        return torch.device("cpu")
+
+    def enable_core_offload(self, exec_device: torch.device | str) -> None:
+        """Keep Core weights in CPU RAM and stream one transformer layer at a time to `exec_device`."""
+        dev = torch.device(exec_device)
+        if dev.type == "cpu":
+            self._core_offload_device = None
+            return
+        if dev.type == "cuda" and dev.index is None:
+            dev = torch.device("cuda", torch.cuda.current_device())
+        super().to(torch.device("cpu"))
+        self._core_offload_device = dev
+
+    def disable_core_offload(self) -> None:
+        self._core_offload_device = None
+
     def reset_buffers(self) -> None:
         self.pre_adapter.rope.reset_buffers()
 
     def to(self, *args, **kwargs):
-        _, dtype, _, _ = torch._C._nn._parse_to(*args, **kwargs)
+        device, dtype, _, _ = torch._C._nn._parse_to(*args, **kwargs)
         res = super().to(*args, **kwargs)
         if dtype is not None and dtype.is_floating_point:
             res.compute_dtype = dtype
+        if device is not None:
+            res._core_offload_device = None
         return res
 
     def float(self):
@@ -443,8 +474,23 @@ class Magi2Transformer(nn.Module):
         valid: int,
     ) -> tuple[torch.Tensor, torch.Tensor, ForwardContext]:
         """Run PreAdapter + optional time feature injection and sort rows into modality order for `block.layers[0]`."""
-        rope = self.pre_adapter.rope(coords)
-        hidden = self.pre_adapter(x, text, modality, out_dtype=self.compute_dtype)
+        offload_dev = self._core_offload_device
+        if offload_dev is not None:
+            x = x.to(offload_dev)
+            text = text.to(offload_dev)
+            coords = coords.to(offload_dev)
+            modality = modality.to(offload_dev)
+            if time_features is not None:
+                time_features = time_features.to(offload_dev)
+            self.pre_adapter.to(offload_dev)
+            try:
+                rope = self.pre_adapter.rope(coords)
+                hidden = self.pre_adapter(x, text, modality, out_dtype=self.compute_dtype)
+            finally:
+                self.pre_adapter.to(torch.device("cpu"))
+        else:
+            rope = self.pre_adapter.rope(coords)
+            hidden = self.pre_adapter(x, text, modality, out_dtype=self.compute_dtype)
         # Refiner (`time_channel_dim == 0`) does NOT overwrite leading hidden channels with time_features.
         if time_features is not None and time_features.shape[-1] > 0:
             hidden[:, : time_features.shape[-1]] = time_features.to(hidden.dtype)
@@ -467,8 +513,23 @@ class Magi2Transformer(nn.Module):
         time_features: torch.Tensor,
         valid: int,
     ) -> torch.Tensor:
+        offload_dev = self._core_offload_device
         hidden, rope, ctx = self.prepare_block0_inputs(x, text, coords, modality, time_features, valid)
         local_spec = self.build_local_attn_spec(coords, modality, valid)
+        if offload_dev is not None:
+            modality_dev = modality.to(offload_dev)
+            for layer in self.block.layers:
+                layer.to(offload_dev)
+                try:
+                    hidden = layer(hidden, rope, ctx, local_attn_spec=local_spec)
+                finally:
+                    layer.to(torch.device("cpu"))
+            hidden = hidden[ctx.inv_perm]
+            self.post_adapter.to(offload_dev)
+            try:
+                return self.post_adapter(hidden, modality_dev)
+            finally:
+                self.post_adapter.to(torch.device("cpu"))
         for layer in self.block.layers:
             hidden = layer(hidden, rope, ctx, local_attn_spec=local_spec)
         hidden = hidden[ctx.inv_perm]

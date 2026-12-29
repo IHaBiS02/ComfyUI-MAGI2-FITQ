@@ -89,7 +89,16 @@ class MAGI2ModelLoader:
                 "device": (["auto", "cuda", "cpu"], {"default": "auto"}),
                 "dtype": (["bfloat16", "float16", "float32"], {"default": "bfloat16"}),
                 "verify_hashes": ("BOOLEAN", {"default": False}),
-            }
+            },
+            "optional": {
+                "core_offload": (
+                    ["auto", "none", "layer"],
+                    {
+                        "default": "auto",
+                        "tooltip": "CPU-to-GPU per-layer Core offloading for low-VRAM GPUs (e.g. 4-12 GB VRAM). 'auto' enables when core.safetensors + 2 GiB exceeds free VRAM.",
+                    },
+                ),
+            },
         }
 
     RETURN_TYPES = ("MAGI2_MODEL",)
@@ -105,12 +114,14 @@ class MAGI2ModelLoader:
         device: str,
         dtype: str,
         verify_hashes: bool,
+        core_offload: str = "auto",
     ) -> tuple[Magi2ModelHandle]:
         get_fitq_interop().ensure_comfy_bridge_installed()
         dt = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[dtype]
         handle = load_magi2_fitq2_checkpoint(
             checkpoint_dir,
             load_mode=load_mode,
+            core_offload=core_offload,
             head_buffer_slots=int(head_buffer_slots),
             device=_resolve_device(device),
             dtype=dt,
@@ -470,7 +481,7 @@ class MAGI2Sampler:
                 "(or set both guidance scales to 1.0 for CFG-free sampling)."
             )
 
-        dev = next(model.parameters()).device
+        dev = model.execution_device
         grid = tuple(av_latent["grid"])
         fps = float(av_latent["fps"])
         if not math.isfinite(fps) or fps <= 0.0:

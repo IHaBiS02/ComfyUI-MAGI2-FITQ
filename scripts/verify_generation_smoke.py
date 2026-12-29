@@ -31,7 +31,12 @@ from magi2_fitq.model.sampling import (
     latent_lengths,
     sample_stream_noise,
 )
-from scripts.build_calib_bundle import WAN22_LATENTS_MEAN, WAN22_LATENTS_STD, _encode_texts_qwen35
+from scripts.build_calib_bundle import (
+    DEFAULT_NEGATIVE_PROMPT,
+    WAN22_LATENTS_MEAN,
+    WAN22_LATENTS_STD,
+    _encode_texts_qwen35,
+)
 
 
 def _save_wav_stereo(path: Path, audio_c_t: torch.Tensor, sample_rate: int = 44100) -> dict[str, float]:
@@ -84,7 +89,8 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True, help="Output directory for PNG grid, WAV, MP4, and JSON metrics")
     ap.add_argument("--prompt", type=str, default="A cinematic shot of a red fox walking through freshly fallen snow in a sunlit pine forest, crisp snow crunching footsteps and soft winter wind.")
     ap.add_argument("--calib-text-cache", type=Path, default=None,
-                    help="Optional .pt bundle to reuse a real Qwen3.5 text_feat[0] instead of loading 27B LLM")
+                    help="Optional .pt bundle to reuse cached Qwen3.5 text_feat[text_index] instead of loading 27B LLM")
+    ap.add_argument("--text-index", type=int, default=0, help="Prompt index inside --calib-text-cache")
     ap.add_argument("--width", type=int, default=896)
     ap.add_argument("--height", type=int, default=512)
     ap.add_argument("--seconds", type=float, default=3.5)
@@ -92,6 +98,7 @@ def main() -> None:
     ap.add_argument("--video-cfg", type=float, default=5.0)
     ap.add_argument("--audio-cfg", type=float, default=7.0)
     ap.add_argument("--load-mode", choices=("auto", "resident", "nvme_streaming"), default="resident")
+    ap.add_argument("--core-offload", choices=("auto", "none", "layer"), default="auto")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", default="cuda:0")
     args = ap.parse_args()
@@ -99,18 +106,18 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     dev = torch.device(args.device)
 
-    # 1. Text embeddings (positive + empty negative for Dual-CFG)
+    # 1. Text embeddings (positive + SandAI DEFAULT_NEGATIVE_PROMPT for Dual-CFG)
     if args.calib_text_cache is not None and args.calib_text_cache.is_file():
         cache = torch.load(str(args.calib_text_cache), map_location="cpu", weights_only=True)
-        pos_text = cache["text_feat"][0].to(torch.bfloat16)
+        pos_text = cache["text_feat"][int(args.text_index)].to(torch.bfloat16)
         neg_text = (
             cache["neg_text_feat"].to(torch.bfloat16)
             if cache.get("neg_text_feat") is not None
             else torch.zeros((1, pos_text.shape[-1]), dtype=torch.bfloat16)
         )
-        logging.info("Loaded cached Qwen3.5 text embedding shape=%s (neg=%s) from %s", tuple(pos_text.shape), tuple(neg_text.shape), args.calib_text_cache)
+        logging.info("Loaded cached Qwen3.5 text embedding[%d] shape=%s (neg=%s) from %s", int(args.text_index), tuple(pos_text.shape), tuple(neg_text.shape), args.calib_text_cache)
     else:
-        feats = _encode_texts_qwen35(args.ckpt_root / "text_encoder", [args.prompt, ""], device=dev)
+        feats = _encode_texts_qwen35(args.ckpt_root / "text_encoder", [args.prompt, DEFAULT_NEGATIVE_PROMPT], device=dev)
         pos_text, neg_text = feats[0], feats[1]
 
     # 2. Load quantized FITQ 2.0 MAGI-2-preview checkpoint
@@ -119,6 +126,7 @@ def main() -> None:
     handle = load_magi2_fitq2_checkpoint(
         args.checkpoint,
         load_mode=args.load_mode,
+        core_offload=args.core_offload,
         head_buffer_slots=2,
         device=dev,
         dtype=torch.bfloat16,
@@ -126,7 +134,12 @@ def main() -> None:
     )
     t_load = time.perf_counter() - t_load0
     cfg = handle.config
-    logging.info("Loaded %s (%s) in %.2fs | load_mode=%s", args.checkpoint.name, cfg.variant, t_load, handle.load_mode)
+    resolved_load_mode = handle.load_mode
+    resolved_core_offload = handle.core_offload
+    logging.info(
+        "Loaded %s (%s) in %.2fs | load_mode=%s | core_offload=%s",
+        args.checkpoint.name, cfg.variant, t_load, resolved_load_mode, resolved_core_offload,
+    )
 
     fps = float(cfg.sampling.default_fps)
     stride_t, stride_h, stride_w = cfg.sampling.vae_stride
@@ -152,15 +165,15 @@ def main() -> None:
     v_lat, a_lat = denoise_euler(
         handle.model,
         pos_seq,
-        v_noise,
-        a_noise,
+        video=v_noise,
+        audio=a_noise,
         steps=args.steps,
         video_shift=cfg.sampling.video_shift,
         audio_shift=cfg.sampling.audio_shift,
         neg_seq=neg_seq if (args.video_cfg != 1.0 or args.audio_cfg != 1.0) else None,
-        video_cfg=args.video_cfg,
-        audio_cfg=args.audio_cfg,
-        progress_cb=_on_step,
+        video_cfg_scale=args.video_cfg,
+        audio_cfg_scale=args.audio_cfg,
+        step_callback=_on_step,
     )
     t_gen = time.perf_counter() - t_gen0
     peak_vram_gb = torch.cuda.max_memory_allocated(dev) / (1024 ** 3)
@@ -211,12 +224,35 @@ def main() -> None:
             "rgb_std": round(float(frames_thwc.std()), 4),
         }
         del vae, sd, mu, rgb
+        if "video_mp4" in video_outputs and (args.out / "sample_audio.wav").is_file():
+            import shutil
+            import subprocess
+
+            if shutil.which("ffmpeg"):
+                mux_path = args.out / "sample_av.mp4"
+                try:
+                    subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-loglevel", "error",
+                            "-i", video_outputs["video_mp4"],
+                            "-i", str(args.out / "sample_audio.wav"),
+                            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-b:a", "192k", "-shortest",
+                            str(mux_path),
+                        ],
+                        check=True,
+                    )
+                    video_outputs["muxed_av_mp4"] = str(mux_path)
+                except Exception as exc:
+                    logging.warning("ffmpeg mux failed (%s); keeping separate video_mp4 and wav", exc)
     else:
         video_stats = {"skipped": "Wan2.2_VAE.pth not found"}
 
     report = {
         "checkpoint": str(args.checkpoint),
         "variant": cfg.variant,
+        "load_mode": resolved_load_mode,
+        "core_offload": resolved_core_offload,
         "grid": list(grid),
         "audio_len": aud_len,
         "steps": args.steps,
