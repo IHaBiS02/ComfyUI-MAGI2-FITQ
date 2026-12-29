@@ -166,6 +166,22 @@ DEFAULT_NEGATIVE_PROMPT = (
 )
 
 
+FLAGSHIP_QWEN_RULES = (
+    "以下是本次请求的参考素材。ref_N 是全局槽位编号；figure_N、video_N、\n"
+    "audio_N 是各模态内的槽位编号。同一行两个编号指同一个参考槽位。\n"
+    "请结合参考素材理解后面的 User Prompt。\n\n"
+)
+FLAGSHIP_USER_PROMPT_LABEL = "User Prompt:"
+FLAGSHIP_USER_PROMPT_MARKER = "User Prompt:\n"
+
+
+def _find_subseq(ids: list[int], needle: list[int], after: int = 0) -> int:
+    for i in range(after, len(ids) - len(needle) + 1):
+        if ids[i : i + len(needle)] == needle:
+            return i
+    raise ValueError(f"Missing Flagship Qwen prompt marker {needle!r} in chat template tokens")
+
+
 @torch.no_grad()
 def _encode_texts_qwen35(
     text_encoder_dir: Path,
@@ -173,26 +189,29 @@ def _encode_texts_qwen35(
     *,
     max_length: int = 512,
     device: torch.device,
+    variant: str = "preview",
 ) -> list[torch.Tensor]:
-    """Encode structured MAGI-2 prompts via `Qwen3_5TextModel` matching SandAI `Qwen35TextEncoder` verbatim."""
+    """Encode MAGI-2 prompts via Qwen3.5 (`last_hidden_state` for Preview/Refiner, `hidden_states[-3]` + chat template for Flagship)."""
     from tokenizers import Regex, pre_tokenizers
     from transformers import AutoTokenizer
 
+    is_flagship = str(variant) == "flagship"
     try:
         from transformers import Qwen3_5TextModel as _TextModelCls
     except ImportError:
         from transformers import AutoModel as _TextModelCls
 
-    logging.info("Loading Qwen3.5 text encoder (%s) from %s ...", _TextModelCls.__name__, text_encoder_dir)
+    logging.info("Loading Qwen3.5 text encoder (%s, variant=%s) from %s ...", _TextModelCls.__name__, variant, text_encoder_dir)
     tokenizer = AutoTokenizer.from_pretrained(str(text_encoder_dir), padding_side="right", trust_remote_code=True)
-    cjk_split = pre_tokenizers.Split(
-        pattern=Regex(
-            r"([\u1100-\u11ff\u2e80-\ua4cf\ua840-\uD7AF\uF900-\uFAFF\uFE30-\uFE4F\uFF65-\uFFDC\U00020000-\U0002FFFF])"
-        ),
-        behavior="isolated",
-    )
-    orig_pre = tokenizer.backend_tokenizer.pre_tokenizer
-    tokenizer.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence([cjk_split, orig_pre])
+    if not is_flagship:
+        cjk_split = pre_tokenizers.Split(
+            pattern=Regex(
+                r"([\u1100-\u11ff\u2e80-\ua4cf\ua840-\uD7AF\uF900-\uFAFF\uFE30-\uFE4F\uFF65-\uFFDC\U00020000-\U0002FFFF])"
+            ),
+            behavior="isolated",
+        )
+        orig_pre = tokenizer.backend_tokenizer.pre_tokenizer
+        tokenizer.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence([cjk_split, orig_pre])
 
     free_gb = (torch.cuda.mem_get_info(device)[0] / (1024 ** 3)) if device.type == "cuda" else 0.0
     load_kw: dict[str, Any] = {
@@ -212,10 +231,18 @@ def _encode_texts_qwen35(
     else:
         max_mem: dict[Any, str] = {"cpu": "160GiB"}
         if device.type == "cuda":
-            gpu_budget_gb = int(free_gb - 4.0)
-            if gpu_budget_gb >= 4:
-                idx = device.index if device.index is not None else 0
-                max_mem[idx] = f"{gpu_budget_gb}GiB"
+            n_gpus = torch.cuda.device_count()
+            if n_gpus > 1:
+                for g_i in range(n_gpus):
+                    g_free = torch.cuda.mem_get_info(g_i)[0] / (1024 ** 3)
+                    g_bud = int(g_free - 4.0)
+                    if g_bud >= 4:
+                        max_mem[g_i] = f"{g_bud}GiB"
+            else:
+                gpu_budget_gb = int(free_gb - 4.0)
+                if gpu_budget_gb >= 4:
+                    idx = device.index if device.index is not None else 0
+                    max_mem[idx] = f"{gpu_budget_gb}GiB"
         model = _TextModelCls.from_pretrained(
             str(text_encoder_dir),
             device_map="auto",
@@ -226,18 +253,50 @@ def _encode_texts_qwen35(
     first_dev = next(model.parameters()).device
     feats: list[torch.Tensor] = []
     for idx, raw_p in enumerate(prompts):
-        norm_p = normalize_preview_prompt(raw_p)
-        toks = tokenizer(
-            [norm_p],
-            return_tensors="pt",
-            padding="longest",
-            truncation=True,
-            max_length=max_length,
+        norm_p = raw_p if is_flagship else normalize_preview_prompt(raw_p)
+        prompt_start = 0
+        if is_flagship and getattr(tokenizer, "chat_template", None):
+            msg_text = FLAGSHIP_QWEN_RULES + FLAGSHIP_USER_PROMPT_MARKER + norm_p
+            ids = tokenizer.apply_chat_template(
+                [{"role": "user", "content": msg_text}],
+                tokenize=True,
+                add_generation_prompt=False,
+            )
+            if isinstance(ids, dict) or hasattr(ids, "get"):
+                ids = list(ids["input_ids"])
+            if ids and isinstance(ids[0], list):
+                ids = list(ids[0])
+            label_ids = tokenizer.encode(FLAGSHIP_USER_PROMPT_LABEL, add_special_tokens=False)
+            sep = _find_subseq(ids, label_ids) + len(label_ids)
+            end_marker = tokenizer.convert_tokens_to_ids("<|im_end|>")
+            prompt_end = max((i for i in range(sep, len(ids)) if ids[i] == end_marker), default=len(ids))
+            delim_ids = tokenizer.encode("\n", add_special_tokens=False)
+            p_ids = tokenizer.encode(norm_p, add_special_tokens=False)[:max_length]
+            full_ids = ids[:sep] + delim_ids + p_ids + ids[prompt_end:]
+            prompt_start = sep + len(delim_ids)
+            input_ids = torch.tensor([full_ids], dtype=torch.long, device=first_dev)
+            attn_mask = torch.ones_like(input_ids)
+        else:
+            toks = tokenizer(
+                [norm_p],
+                return_tensors="pt",
+                padding="longest",
+                truncation=True,
+                max_length=max_length,
+            )
+            input_ids = toks["input_ids"].to(first_dev)
+            attn_mask = toks["attention_mask"].to(first_dev)
+        out = model(
+            input_ids=input_ids,
+            attention_mask=attn_mask,
+            output_hidden_states=is_flagship,
+            use_cache=False,
+            return_dict=True,
         )
-        input_ids = toks["input_ids"].to(first_dev)
-        attn_mask = toks["attention_mask"].to(first_dev)
-        out = model(input_ids=input_ids, attention_mask=attn_mask, output_hidden_states=False, return_dict=True)
-        hs = out.last_hidden_state[0].detach().to(device="cpu", dtype=torch.bfloat16)
+        if is_flagship:
+            hs = out.hidden_states[-3][0, prompt_start:].detach().to(device="cpu", dtype=torch.bfloat16)
+        else:
+            hs = out.last_hidden_state[0].detach().to(device="cpu", dtype=torch.bfloat16)
         feats.append(hs)
         logging.info("  Encoded prompt %d/%d -> text_feat shape=%s std=%.3f", idx + 1, len(prompts), tuple(hs.shape), float(hs.float().std()))
 
@@ -279,11 +338,13 @@ def _compute_text_cache_digest(
     encoder_id: str,
     *,
     max_length: int = 512,
+    variant: str = "preview",
 ) -> tuple[str, list[str], str]:
-    norm_prompts = [normalize_preview_prompt(p) for p in prompts]
-    norm_neg = normalize_preview_prompt(negative_prompt)
+    norm_prompts = [p if variant == "flagship" else normalize_preview_prompt(p) for p in prompts]
+    norm_neg = negative_prompt if variant == "flagship" else normalize_preview_prompt(negative_prompt)
     payload = json.dumps(
         {
+            "variant": str(variant),
             "prompts": norm_prompts,
             "negative_prompt": norm_neg,
             "encoder_id": encoder_id,
@@ -577,8 +638,10 @@ def main() -> None:
     # 1. Text embeddings via real Qwen3.5-27B (keyed strictly by SHA-256 digest of prompts + encoder!)
     te_dir = args.text_encoder_dir or (args.ckpt_root / "text_encoder")
     encoder_id = str(te_dir.resolve()) if te_dir.exists() else str(te_dir)
-    prompt_digest, norm_prompts, norm_neg = _compute_text_cache_digest(prompts, DEFAULT_NEGATIVE_PROMPT, encoder_id)
-    text_cache_path = args.out.parent / f"qwen35_text_cache_{clip_source}_{num_clips}_{prompt_digest}.pt"
+    prompt_digest, norm_prompts, norm_neg = _compute_text_cache_digest(
+        prompts, DEFAULT_NEGATIVE_PROMPT, encoder_id, variant=args.variant
+    )
+    text_cache_path = args.out.parent / f"qwen35_text_cache_{args.variant}_{clip_source}_{num_clips}_{prompt_digest}.pt"
 
     def _validate_text_cache(doc: dict[str, Any], path_label: Path) -> tuple[list[torch.Tensor], torch.Tensor | None]:
         cached_feats = doc.get("text_feat")
@@ -589,9 +652,13 @@ def main() -> None:
                 f"Text cache {path_label} prompt_digest mismatch ({doc['prompt_digest']} != {prompt_digest}); "
                 "refusing to pair mismatched prompts with calibration latents."
             )
-        if "prompts" in doc and [normalize_preview_prompt(x) for x in doc["prompts"][:num_clips]] != norm_prompts:
+        if "prompts" in doc and [
+            (x if args.variant == "flagship" else normalize_preview_prompt(x)) for x in doc["prompts"][:num_clips]
+        ] != norm_prompts:
             raise ValueError(f"Text cache {path_label} prompts do not match requested clip prompts.")
-        if "negative_prompt" in doc and normalize_preview_prompt(str(doc["negative_prompt"])) != norm_neg:
+        if "negative_prompt" in doc and (
+            str(doc["negative_prompt"]) if args.variant == "flagship" else normalize_preview_prompt(str(doc["negative_prompt"]))
+        ) != norm_neg:
             raise ValueError(f"Text cache {path_label} negative_prompt does not match DEFAULT_NEGATIVE_PROMPT.")
         return [t.to(torch.bfloat16) for t in cached_feats[:num_clips]], doc.get("neg_text_feat")
 
@@ -604,7 +671,7 @@ def main() -> None:
         text_feats, neg_text_feat = _validate_text_cache(prev, text_cache_path)
         logging.info("Reused %d validated cached Qwen3.5 text embeddings from %s", len(text_feats), text_cache_path)
     else:
-        encoded = _encode_texts_qwen35(te_dir, [*prompts, DEFAULT_NEGATIVE_PROMPT], device=dev)
+        encoded = _encode_texts_qwen35(te_dir, [*prompts, DEFAULT_NEGATIVE_PROMPT], device=dev, variant=args.variant)
         text_feats = encoded[:num_clips]
         neg_text_feat = encoded[-1]
         text_cache_path.parent.mkdir(parents=True, exist_ok=True)

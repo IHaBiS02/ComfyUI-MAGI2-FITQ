@@ -174,7 +174,7 @@ def main() -> None:
     else:
         te_dir = args.text_encoder_dir or (args.ckpt_root / "text_encoder")
         prompts_to_enc = [args.prompt, DEFAULT_NEGATIVE_PROMPT] if use_cfg else [args.prompt]
-        feats = _encode_texts_qwen35(te_dir, prompts_to_enc, device=dev)
+        feats = _encode_texts_qwen35(te_dir, prompts_to_enc, device=dev, variant=cfg_pre.variant)
         pos_text = feats[0]
         neg_text = feats[1] if use_cfg else None
 
