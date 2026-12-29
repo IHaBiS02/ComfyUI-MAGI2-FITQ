@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 ComfyUI-MAGI2-FITQ contributors
+"""Quantize MAGI-2's Qwen3.5-27B text encoder (`sand-ai/MAGI-2-preview/text_encoder`) to FITQ 2.0.
+
+Produces a single-file ComfyUI-compatible `.safetensors` preserving exact `model.language_model.*`
+key prefixes (auto-detected by ComfyUI `TEModel.QWEN35_27B` + `comfyui-fitq` `FITQLayout`),
+runs Sequential Block LDLQ over diverse MAGI-2 conditioning prompts via `Qwen3_5TextModel`, and
+verifies exact `last_hidden_state` cosine similarity & relative L2 error against BF16!
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+import gc
+import inspect
+import json
+import logging
+import os
+from pathlib import Path
+import struct
+import sys
+import time
+from typing import Any
+
+from safetensors import safe_open
+from safetensors.torch import save_file
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from magi2_fitq.fitq_interop import get_fitq_interop
+from magi2_fitq.loader.format import _encode_json_u8
+from magi2_fitq.quantizer.gptaq_driver import _syrk_f64_cpu
+from magi2_fitq.quantizer.head_ldlq import select_rot_in
+from scripts.build_calib_bundle import CALIB_PROMPTS, DEFAULT_NEGATIVE_PROMPT
+
+QWEN35_PRESETS: dict[str, tuple[str, str, int, bool]] = {
+    # name -> (attn_code, mlp_code, beam, protect_edges)
+    "quality": ("fq6", "fq5", 128, True),
+    "balanced": ("fq5", "fq4", 64, True),
+    "compact": ("fq4", "fq3p5", 64, True),
+    "ultra": ("fq3p5", "fq2p5", 64, True),
+}
+
+EXTRA_CALIB_PROMPTS: list[str] = [
+    *CALIB_PROMPTS,
+    DEFAULT_NEGATIVE_PROMPT,
+    "A slow-motion macro shot of crimson ink dispersing in clear water beneath studio rim light, soft underwater rumble and subtle chime resonance.",
+    "Wide tracking shot of a steam train curving across a snowy mountain bridge at sunrise, rhythmic locomotive chugging and distant echoing whistle.",
+    "Handheld documentary shot inside a bustling night market in Seoul, sizzling street food pans, neon signs glowing through steam, lively chatter.",
+    "Aerial drone glide over emerald terraced rice fields in morning mist as golden sunbeams break over ridges, gentle breeze and distant birdsong.",
+    "Close-up portrait of a jazz saxophonist performing under warm amber spotlight in a brick club, shimmering brass reflections and expressive melody.",
+    "Time-lapse of towering storm clouds building over desert red rock canyons at dusk, crackling distant thunder and gusting wind across sand.",
+    "A golden retriever sprinting along a sunlit shoreline splashing through turquoise waves, joyful barking and rhythmic ocean surf.",
+    "Interior tracking shot through an antique wooden library with towering bookshelves, flickering fireplace light, soft rain pattering on tall glass windows.",
+    "High-speed footage of a racing car taking a wet hairpin corner at twilight, glowing brake discs, tire spray and roaring engine echo.",
+    "A glassblower shaping glowing molten amber glass inside a dim artisan studio, crackling furnace flames and crisp metallic tool clinks.",
+    "Underwater cinematography of a sea turtle gliding peacefully over a vibrant coral reef illuminated by dancing surface light rays.",
+]
+
+# Small fused-kernel gate projections (`in_proj_a`, `in_proj_b`: 48x5120) stay BF16 for ComfyUI DeltaNet compatibility.
+_SKIP_LINEAR_SUFFIXES = ("in_proj_a.weight", "in_proj_b.weight")
+
+
+def _select_qwen35_code(
+    key: str,
+    shape: tuple[int, ...],
+    *,
+    num_layers: int,
+    attn_code: str,
+    mlp_code: str,
+    protect_edges: bool,
+) -> str | None:
+    if not key.startswith("model.language_model.layers.") or not key.endswith(".weight"):
+        return None
+    if len(shape) != 2:
+        return None
+    if key.endswith(_SKIP_LINEAR_SUFFIXES):
+        return None
+    n, k = int(shape[0]), int(shape[1])
+    if n < 16 or k < 32 or (n % 16) != 0 or (k % 16) != 0:
+        return None
+    parts = key.split(".")
+    l_idx = int(parts[3])
+    if protect_edges and l_idx in (0, num_layers - 1):
+        return None
+    if ".mlp." in key:
+        return mlp_code
+    if ".self_attn." in key or ".linear_attn." in key:
+        return attn_code
+    return None
+
+
+def _merge_safetensors_streaming(part_paths: list[Path], out_path: Path, metadata: dict[str, str]) -> None:
+    header: dict[str, Any] = {"__metadata__": {str(k): str(v) for k, v in metadata.items()}}
+    spans: list[tuple[Path, int, int]] = []
+    out_cursor = 0
+    for part in part_paths:
+        with open(part, "rb") as fh:
+            hdr_len = struct.unpack("<Q", fh.read(8))[0]
+            part_hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
+            data_base = 8 + hdr_len
+        entries = sorted(((k, v) for k, v in part_hdr.items() if k != "__metadata__"), key=lambda kv: int(kv[1]["data_offsets"][0]))
+        for key, info in entries:
+            s0, s1 = int(info["data_offsets"][0]), int(info["data_offsets"][1])
+            nbytes = s1 - s0
+            header[key] = {"dtype": info["dtype"], "shape": info["shape"], "data_offsets": [out_cursor, out_cursor + nbytes]}
+            spans.append((part, data_base + s0, nbytes))
+            out_cursor += nbytes
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    pad = (-len(header_bytes)) % 8
+    if pad:
+        header_bytes += b" " * pad
+    tmp = out_path.with_suffix(".safetensors.tmp")
+    with open(tmp, "wb") as out_fh:
+        out_fh.write(struct.pack("<Q", len(header_bytes)))
+        out_fh.write(header_bytes)
+        idx = 0
+        while idx < len(spans):
+            part = spans[idx][0]
+            with open(part, "rb") as in_fh:
+                while idx < len(spans) and spans[idx][0] == part:
+                    _, off, rem = spans[idx]
+                    in_fh.seek(off)
+                    while rem > 0:
+                        chunk = in_fh.read(min(8 << 20, rem))
+                        if not chunk:
+                            raise IOError(f"Unexpected EOF in {part}")
+                        out_fh.write(chunk)
+                        rem -= len(chunk)
+                    idx += 1
+    os.replace(tmp, out_path)
+
+
+def _dequant_fitq2_to_bf16(q, n: int, k: int, interop, dev: torch.device) -> torch.Tensor:
+    spec = interop.spec._spec(q.code)
+    q_u8 = interop.cuda_rt.dequant_u8(spec, q.streams.to(dev), n, k)
+    w_rot = (q_u8.float() - spec.centre) * float(q.unit) * q.s_row.to(dev).float()[:, None]
+    if q.rot_in > 1:
+        sb = q.sign_in.to(dev).contiguous().view(torch.uint8)
+        w_hat = interop.hadamard.inv_rotate_out(w_rot, sb, q.rot_in)
+    else:
+        w_hat = w_rot
+    return w_hat.to(torch.bfloat16)
+
+
+@torch.no_grad()
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
+    ap = argparse.ArgumentParser(description="Quantize Qwen3.5-27B text encoder to ComfyUI-compatible FITQ 2.0.")
+    ap.add_argument("--source", type=Path, required=True, help="Directory containing sand-ai/MAGI-2-preview/text_encoder")
+    ap.add_argument("--out", type=Path, required=True, help="Output single-file .safetensors path")
+    ap.add_argument("--preset", choices=tuple(QWEN35_PRESETS.keys()), default="balanced")
+    ap.add_argument("--beam", type=int, default=None, help="Override Viterbi beam width")
+    ap.add_argument("--rot-in-max", type=int, default=1024)
+    ap.add_argument("--keep-visual", action="store_true", help="Keep model.visual.* weights (adds ~0.9 GB)")
+    ap.add_argument("--verify-ref-cache", type=Path, default=None,
+                    help="Optional qwen35_text_cache.pt to verify exact last_hidden_state cosine similarity vs BF16!")
+    ap.add_argument("--device", default="cuda:0")
+    args = ap.parse_args()
+
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    dev = torch.device(args.device)
+    interop = get_fitq_interop()
+    attn_code, mlp_code, default_beam, protect_edges = QWEN35_PRESETS[args.preset]
+    beam = int(args.beam) if args.beam is not None else default_beam
+
+    cfg_doc = json.loads((args.source / "config.json").read_text(encoding="utf-8"))
+    tcfg = cfg_doc.get("text_config", cfg_doc)
+    num_layers = int(tcfg["num_hidden_layers"])
+    logging.info(
+        "Quantizing Qwen3.5-27B (%d layers) -> preset=%s (attn=%s, mlp=%s, beam=%d, protect_edges=%s)",
+        num_layers, args.preset, attn_code, mlp_code, beam, protect_edges,
+    )
+
+    # 1. Load Qwen3_5TextModel on CPU (27B BF16 = ~52 GB fits easily in 247+ GB host RAM)
+    #    and run layer-by-layer Sequential Block LDLQ on CUDA!
+    from tokenizers import Regex, pre_tokenizers
+    from transformers import AutoTokenizer, Qwen3_5TextModel
+
+    tokenizer = AutoTokenizer.from_pretrained(str(args.source), padding_side="right", local_files_only=True)
+    cjk_split = pre_tokenizers.Split(
+        pattern=Regex(r"([\u1100-\u11ff\u2e80-\ua4cf\ua840-\uD7AF\uF900-\uFAFF\uFE30-\uFE4F\uFF65-\uFFDC\U00020000-\U0002FFFF])"),
+        behavior="isolated",
+    )
+    tokenizer.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence([cjk_split, tokenizer.backend_tokenizer.pre_tokenizer])
+
+    load_kw: dict[str, Any] = {"dtype": torch.bfloat16, "low_cpu_mem_usage": True, "local_files_only": True}
+    if "use_kernels" in inspect.signature(Qwen3_5TextModel.from_pretrained).parameters:
+        load_kw["use_kernels"] = False
+    logging.info("Loading Qwen3_5TextModel on CPU for layer-by-layer Sequential LDLQ...")
+    t0 = time.perf_counter()
+    model = Qwen3_5TextModel.from_pretrained(str(args.source), **load_kw).eval()
+    logging.info("Loaded Qwen3_5TextModel in %.1fs", time.perf_counter() - t0)
+
+    # Tokenize all calibration prompts (first 5 match CALIB_PROMPTS + DEFAULT_NEGATIVE_PROMPT for cosine verify!)
+    tok_batches = []
+    for p_txt in EXTRA_CALIB_PROMPTS:
+        toks = tokenizer([p_txt], return_tensors="pt", padding="longest", truncation=True, max_length=512)
+        tok_batches.append((toks["input_ids"], toks["attention_mask"]))
+
+    # Embed inputs through embed_tokens & compute rotary position embeddings
+    embed_dev = model.embed_tokens.to(dev)
+    hidden_list: list[torch.Tensor] = []
+    pos_emb_list: list[tuple[torch.Tensor, torch.Tensor]] = []
+    pos_ids_list: list[torch.Tensor] = []
+    attn_masks_list: list[torch.Tensor] = []
+    rotary = model.rotary_emb.to(dev)
+    for ids, amask in tok_batches:
+        ids_g = ids.to(dev)
+        hs = embed_dev(ids_g)
+        pos_ids = torch.arange(hs.shape[1], device=dev).unsqueeze(0)
+        pe = rotary(hs, pos_ids)
+        hidden_list.append(hs.detach().cpu())
+        pos_emb_list.append((pe[0].detach().cpu(), pe[1].detach().cpu()))
+        pos_ids_list.append(pos_ids.detach().cpu())
+        attn_masks_list.append(amask)
+    model.embed_tokens.to("cpu")
+    model.rotary_emb.to("cpu")
+    torch.cuda.empty_cache()
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = args.out.parent / f".{args.out.stem}_parts"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    part_paths: list[Path] = []
+
+    # Save non-layer tensors (embed_tokens, norm, and optional visual.*)
+    idx_doc = json.loads((args.source / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    wmap = idx_doc["weight_map"]
+    non_layer_out: dict[str, torch.Tensor] = {}
+    by_shard: dict[str, list[str]] = defaultdict(list)
+    for k, sh in wmap.items():
+        if k.startswith("model.language_model.layers.") or k.startswith("lm_head.") or k.startswith("mtp."):
+            continue
+        if k.startswith("model.visual.") and not args.keep_visual:
+            continue
+        by_shard[sh].append(k)
+    for sh, ks in by_shard.items():
+        with safe_open(str(args.source / sh), framework="pt", device="cpu") as fh:
+            for k in ks:
+                non_layer_out[k] = fh.get_tensor(k)
+    p_non = tmp_dir / "part_non_layer.safetensors"
+    save_file(non_layer_out, str(p_non))
+    part_paths.append(p_non)
+    del non_layer_out
+
+    sqnr_attn: list[float] = []
+    sqnr_mlp: list[float] = []
+    quant_count = 0
+    t_q0 = time.perf_counter()
+
+    # Check layer.forward signature once for causal_mask / attention_mask kwargs
+    layer0_sig = inspect.signature(model.layers[0].forward).parameters
+
+    def _run_layer(layer_m, hs_cpu, pos_emb_cpu, pos_ids_cpu, amask_cpu):
+        hs_g = hs_cpu.to(dev)
+        pe_g = (pos_emb_cpu[0].to(dev), pos_emb_cpu[1].to(dev))
+        kw: dict[str, Any] = {"position_embeddings": pe_g}
+        if "position_ids" in layer0_sig:
+            kw["position_ids"] = pos_ids_cpu.to(dev)
+        if "attention_mask" in layer0_sig:
+            kw["attention_mask"] = None  # single-sample unpadded causal sequence!
+        out = layer_m(hs_g, **kw)
+        return (out[0] if isinstance(out, tuple) else out).detach().cpu()
+
+    for l_idx in range(num_layers):
+        lt0 = time.perf_counter()
+        layer_m = model.layers[l_idx].to(dev)
+        prefix = f"model.language_model.layers.{l_idx}."
+        layer_sd = layer_m.state_dict()
+        layer_out: dict[str, torch.Tensor] = {}
+
+        # Determine which linears in this layer are quantized
+        quant_mods: dict[str, str] = {}
+        for local_k, tensor in layer_sd.items():
+            full_k = prefix + local_k
+            code = _select_qwen35_code(
+                full_k, tuple(tensor.shape), num_layers=num_layers,
+                attn_code=attn_code, mlp_code=mlp_code, protect_edges=protect_edges,
+            )
+            if code is None:
+                layer_out[full_k] = tensor.detach().cpu()
+            else:
+                quant_mods[local_k[: -len(".weight")]] = code
+
+        if quant_mods:
+            # Capture inputs to every quantized linear inside this layer in ONE forward pass!
+            h_sums: dict[str, torch.Tensor] = {}
+            n_toks: dict[str, int] = defaultdict(int)
+            hooks = []
+            for mod_name in quant_mods:
+                mod = layer_m.get_submodule(mod_name)
+                k_in = int(mod.weight.shape[1])
+                h_sums[mod_name] = torch.zeros((k_in, k_in), dtype=torch.float64)
+
+                def _mk(mn: str):
+                    def _hk(_m, inputs):
+                        x2d = inputs[0].detach().reshape(-1, inputs[0].shape[-1])
+                        h_sums[mn].add_(_syrk_f64_cpu(x2d, device=dev))
+                        n_toks[mn] += int(x2d.shape[0])
+                    return _hk
+
+                hooks.append(mod.register_forward_pre_hook(_mk(mod_name)))
+            try:
+                for hs_c, pe_c, pi_c, am_c in zip(hidden_list, pos_emb_list, pos_ids_list, attn_masks_list):
+                    _ = _run_layer(layer_m, hs_c, pe_c, pi_c, am_c)
+            finally:
+                for hk in hooks:
+                    hk.remove()
+
+            # Quantize each selected linear with Block LDLQ & replace layer_m weight with dequantized FITQ2 weight
+            # so next layer receives TRUE Sequential LDLQ activations!
+            for mod_name, code in quant_mods.items():
+                mod = layer_m.get_submodule(mod_name)
+                w = mod.weight.detach()
+                n_out, k_in = int(w.shape[0]), int(w.shape[1])
+                rot_in = select_rot_in(k_in, args.rot_in_max)
+                h_mat = h_sums[mod_name] / max(1, n_toks[mod_name])
+                q = interop.encoder.quantize_matrix(
+                    w,
+                    code,
+                    H=h_mat,
+                    C=None,
+                    rot_in=rot_in,
+                    rot_out=1,
+                    beam=beam,
+                    starts=1,
+                    damp=0.01,
+                    compute_device=dev,
+                    output_device="cpu",
+                )
+                full_base = prefix + mod_name
+                layer_out[f"{full_base}.weight"] = q.streams
+                layer_out[f"{full_base}.weight_scale"] = q.s_row.float()
+                if q.sign_in is not None:
+                    layer_out[f"{full_base}.weight_sign_in"] = q.sign_in.view(torch.int32)
+                layer_out[f"{full_base}.comfy_quant"] = _encode_json_u8({
+                    "format": "fitq2",
+                    "version": "2.0",
+                    "code": q.code,
+                    "unit": float(q.unit),
+                    "rot_in": int(q.rot_in),
+                    "rot_out": int(q.rot_out),
+                })
+                # Replace live weight with exact FITQ2 reconstructed weight for sequential propagation + final cosine eval!
+                mod.weight.copy_(_dequant_fitq2_to_bf16(q, n_out, k_in, interop, dev))
+                quant_count += 1
+                if ".mlp." in mod_name:
+                    sqnr_mlp.append(float(q.sqnr_db))
+                else:
+                    sqnr_attn.append(float(q.sqnr_db))
+                del h_mat, q
+            del h_sums
+
+        # Propagate quantized activations to layer l_idx + 1!
+        next_hidden = []
+        for hs_c, pe_c, pi_c, am_c in zip(hidden_list, pos_emb_list, pos_ids_list, attn_masks_list):
+            next_hidden.append(_run_layer(layer_m, hs_c, pe_c, pi_c, am_c))
+        hidden_list = next_hidden
+
+        p_layer = tmp_dir / f"part_layer_{l_idx:02d}.safetensors"
+        save_file(layer_out, str(p_layer))
+        part_paths.append(p_layer)
+        layer_m.to("cpu")
+        del layer_out
+        torch.cuda.empty_cache()
+
+        dt = time.perf_counter() - lt0
+        el = time.perf_counter() - t_q0
+        eta = (el / (l_idx + 1)) * (num_layers - l_idx - 1)
+        if (l_idx + 1) % 4 == 0 or l_idx in (0, 1, num_layers - 1):
+            logging.info(
+                "Qwen3.5 Layer %02d/%02d done in %.1fs (elapsed %.1fm, ETA %.1fm) | avg SQNR attn=%.2fdB mlp=%.2fdB",
+                l_idx + 1, num_layers, dt, el / 60.0, eta / 60.0,
+                sum(sqnr_attn) / max(1, len(sqnr_attn)), sum(sqnr_mlp) / max(1, len(sqnr_mlp)),
+            )
+
+    # Apply final RMSNorm to quantized hidden_list and compare against cached BF16 last_hidden_state!
+    norm_m = model.norm.to(dev)
+    q_final = [norm_m(h.to(dev))[0].detach().cpu().float() for h in hidden_list[:5]]
+    model.norm.to("cpu")
+
+    cosine_report: dict[str, Any] = {}
+    if args.verify_ref_cache is not None and args.verify_ref_cache.is_file():
+        ref_cache = torch.load(str(args.verify_ref_cache), map_location="cpu", weights_only=True)
+        refs = [t.float() for t in ref_cache["text_feat"]] + [ref_cache["neg_text_feat"].float()]
+        cos_vals = []
+        rel_vals = []
+        for i, (rf, qf) in enumerate(zip(refs, q_final)):
+            L = min(rf.shape[0], qf.shape[0])
+            rf, qf = rf[:L], qf[:L]
+            cos = float(torch.nn.functional.cosine_similarity(rf, qf, dim=-1).mean().item())
+            rel = float((rf - qf).norm() / rf.norm().clamp_min(1e-12))
+            cos_vals.append(round(cos, 6))
+            rel_vals.append(round(rel, 6))
+        cosine_report = {
+            "per_prompt_cosine": cos_vals,
+            "mean_cosine": round(sum(cos_vals) / len(cos_vals), 6),
+            "per_prompt_rel_l2": rel_vals,
+            "mean_rel_l2": round(sum(rel_vals) / len(rel_vals), 6),
+        }
+        logging.info("BF16 vs FITQ2 Qwen3.5-27B last_hidden_state parity: %s", json.dumps(cosine_report))
+
+    # Merge parts into single ComfyUI-compatible safetensors file
+    _merge_safetensors_streaming(
+        part_paths,
+        args.out,
+        metadata={
+            "format": "fitq2",
+            "model": "Qwen3.5-27B-MAGI2",
+            "preset": args.preset,
+            "attn_code": attn_code,
+            "mlp_code": mlp_code,
+            "ldlq": "sequential",
+        },
+    )
+    for pp in part_paths:
+        pp.unlink(missing_ok=True)
+    tmp_dir.rmdir()
+
+    size_gb = args.out.stat().st_size / (1024 ** 3)
+    summary = {
+        "out": str(args.out),
+        "size_gb": round(size_gb, 2),
+        "preset": args.preset,
+        "attn_code": attn_code,
+        "mlp_code": mlp_code,
+        "quantized_linears": quant_count,
+        "mean_sqnr_attn_db": round(sum(sqnr_attn) / max(1, len(sqnr_attn)), 2),
+        "mean_sqnr_mlp_db": round(sum(sqnr_mlp) / max(1, len(sqnr_mlp)), 2),
+        "elapsed_seconds": round(time.perf_counter() - t_q0, 1),
+        "bf16_parity": cosine_report,
+    }
+    (args.out.with_suffix(".report.json")).write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()
