@@ -1747,6 +1747,7 @@ def quantize_magi2_checkpoint(
                 del layer_core_out
 
                 # 5. Propagate quantized `y_q` (and TRUE BF16 `y_fp_true` when gptaq_alpha > 0) to layer `l_idx + 1`!
+                _move_layer_core_to_device(layer_mod, exec_dev)
                 comp_dtype = _infer_layer_dtype(layer_mod)
                 next_fp: list[Block0CalibrationSample] = []
                 next_q: list[Block0CalibrationSample] = []

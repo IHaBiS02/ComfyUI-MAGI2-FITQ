@@ -197,8 +197,8 @@ def main() -> None:
         sd = torch.load(str(wan_pth), map_location="cpu", weights_only=False)
         if isinstance(sd, dict) and "state_dict" in sd:
             sd = sd["state_dict"]
-        vae = WanVAE(z_dim=cfg.video_in_channels).to(device=dev, dtype=torch.bfloat16).eval()
-        vae.load_state_dict(sd, strict=False)
+        vae = WanVAE(z_dim=cfg.video_in_channels, temperal_downsample=[False, True, True]).to(device=dev, dtype=torch.bfloat16).eval()
+        vae.load_state_dict(sd, strict=True)
         mu = (v_lat_cpu * WAN22_LATENTS_STD + WAN22_LATENTS_MEAN).unsqueeze(0).to(device=dev, dtype=torch.bfloat16)
         rgb = vae.decode(mu)[0].detach().float().cpu().mul(0.5).add(0.5).clamp(0.0, 1.0)  # [3, T, H, W]
         frames_thwc = rgb.permute(1, 2, 3, 0).contiguous()

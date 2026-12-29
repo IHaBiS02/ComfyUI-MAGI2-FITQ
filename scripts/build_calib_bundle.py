@@ -262,8 +262,8 @@ def _encode_videos_wan22_or_fallback(
             sd = torch.load(str(vae_pth), map_location="cpu", weights_only=False)
             if isinstance(sd, dict) and "state_dict" in sd:
                 sd = sd["state_dict"]
-            vae = WanVAE(z_dim=z_dim).to(device=device, dtype=torch.bfloat16).eval()
-            vae.load_state_dict(sd, strict=False)
+            vae = WanVAE(z_dim=z_dim, temperal_downsample=[False, True, True]).to(device=device, dtype=torch.bfloat16).eval()
+            vae.load_state_dict(sd, strict=True)
             out_lat: list[torch.Tensor] = []
             for idx, vid in enumerate(videos_ncthw):
                 mu = vae.encode(vid.to(device=device, dtype=torch.bfloat16))[0].detach().float().cpu()
