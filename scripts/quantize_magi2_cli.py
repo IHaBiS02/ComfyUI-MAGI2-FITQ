@@ -237,6 +237,13 @@ class _IncrementalHFShardUploader:
         self._sentinel_sent = False
         self.uploaded_files: list[str] = []
         self.confirmed_remote_paths: set[str] = set()
+        # On --resume, pre-seed confirmed_remote_paths from existing HF repo files so already-uploaded shards skip re-upload!
+        if hasattr(api, "list_repo_files"):
+            try:
+                existing_files = api.list_repo_files(repo_id=repo_id, repo_type="model", revision=revision)
+                self.confirmed_remote_paths.update(str(p) for p in existing_files)
+            except Exception:
+                pass
         self.failed_items: list[tuple[int, str]] = []
         self.errors: list[str] = []
         self.fatal_error: Optional[BaseException] = None
@@ -248,6 +255,11 @@ class _IncrementalHFShardUploader:
     def enqueue_shard(self, layer_idx: int, shard_path: Path, filename: str) -> None:
         if self._abort.is_set():
             return
+        remote_path = _repo_join(self.subdir, filename)
+        with self._lock:
+            if remote_path in self.confirmed_remote_paths:
+                logging.info("HF stream resume: skipping already-uploaded shard %s", remote_path)
+                return
         self._q.put((int(layer_idx), Path(shard_path), str(filename)))
 
     def _commit_batch(self, batch: list[tuple[int, Path, str]]) -> None:
@@ -463,6 +475,10 @@ def main() -> None:
     ap.add_argument("--dry-run", action="store_true", help="Print plan without encoding weights")
     ap.add_argument("--probe-only", action="store_true",
                     help="Fast sensitivity probe only (routed top-expert/head + core linears, zero shard writes); requires --save-sensitivity")
+    ap.add_argument("--resume", action="store_true",
+                    help="Persist intermediate per-layer files and resume automatically if interrupted (uses <out>.resume or --resume-dir)")
+    ap.add_argument("--resume-dir", type=Path, default=None,
+                    help="Explicit directory for atomic per-layer intermediate checkpoints (implies --resume)")
     # Incremental HF streaming upload + unified single-file `.safetensors` export
     ap.add_argument("--hf-stream-repo", default=None,
                     help="Optional Hugging Face model repo ID to stream finished MoE shards to during quantization (reads HF_TOKEN from env)")
@@ -514,6 +530,14 @@ def main() -> None:
         ap.error("--out is required unless --dry-run or --probe-only is set")
 
     out_dir = args.out or (args.source.parent / f"{args.source.name}-fitq2")
+    resolved_resume_dir: Optional[Path] = None
+    if args.resume_dir is not None:
+        resolved_resume_dir = args.resume_dir
+    elif args.resume:
+        if args.probe_only and args.save_sensitivity is not None:
+            resolved_resume_dir = Path(str(args.save_sensitivity) + ".resume")
+        else:
+            resolved_resume_dir = Path(str(out_dir) + ".resume")
 
     # Validate code_map AND remote path collisions BEFORE creating any background uploader thread!
     loaded_code_map = load_code_map_json(args.code_map) if args.code_map is not None else None
@@ -581,6 +605,7 @@ def main() -> None:
             keep_backup=args.keep_backup,
             dry_run=args.dry_run,
             probe_only=args.probe_only,
+            resume_dir=resolved_resume_dir,
             on_moe_shard_written=(
                 None
                 if uploader is None

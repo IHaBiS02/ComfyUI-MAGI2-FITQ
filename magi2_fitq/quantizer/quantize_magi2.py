@@ -1248,6 +1248,181 @@ def _quantize_and_record_core_linear(
 
 
 @torch.no_grad()
+def _atomic_save_safetensors(tensors: dict[str, torch.Tensor], dst_path: Path) -> None:
+    tmp = dst_path.parent / f".{dst_path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+    try:
+        save_file(tensors, str(tmp))
+        os.replace(tmp, dst_path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _atomic_write_json(payload: dict[str, Any], dst_path: Path) -> None:
+    tmp = dst_path.parent / f".{dst_path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+    try:
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, dst_path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _atomic_torch_save(payload: Any, dst_path: Path) -> None:
+    tmp = dst_path.parent / f".{dst_path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+    try:
+        torch.save(payload, str(tmp))
+        os.replace(tmp, dst_path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _cleanup_stray_resume_temps(rdir: Path) -> None:
+    if not rdir.is_dir():
+        return
+    for child in rdir.iterdir():
+        if ".tmp-" in child.name and child.is_file() and not child.is_symlink():
+            child.unlink(missing_ok=True)
+
+
+def _validate_resume_dir(src: Path, dst: Optional[Path], rdir: Path) -> Path:
+    if rdir.is_symlink():
+        raise ValueError(f"Refusing to use symlink as resume_dir: {rdir}")
+    if rdir.exists() and not rdir.is_dir():
+        raise ValueError(f"resume_dir exists and is not a directory: {rdir}")
+    r_res = rdir.resolve()
+    src_res = src.resolve()
+    if r_res == src_res or src_res in r_res.parents or r_res in src_res.parents:
+        raise ValueError(f"resume_dir {r_res} must not overlap source_dir {src_res}")
+    if dst is not None:
+        dst_res = dst.resolve()
+        if r_res == dst_res or dst_res in r_res.parents or r_res in dst_res.parents:
+            raise ValueError(f"resume_dir {r_res} must not overlap output_dir {dst_res}")
+    return rdir
+
+
+def _compute_resume_fingerprint(
+    *,
+    config: Magi2Config,
+    preset: Magi2QuantPreset,
+    rot_in_max: int,
+    starts: int,
+    gptaq_alpha: float,
+    gptaq_w2: str,
+    min_tokens_shrink: float,
+    probe_only: bool,
+    resolved_code_map: Optional[dict[str, str]],
+    wmap: Mapping[str, Path],
+    calib_samples_path: str | Path | None,
+    calib_samples: Optional[list[Block0CalibrationSample]],
+) -> str:
+    h = hashlib.sha256()
+    meta = {
+        "variant": config.variant,
+        "num_layers": int(config.num_layers),
+        "preset": preset.name,
+        "core_code": preset.core_code,
+        "attn_code": preset.attn_code,
+        "expert_code": preset.expert_code,
+        "core_beam": int(preset.core_beam),
+        "expert_beam": int(preset.expert_beam),
+        "rot_in_max": int(rot_in_max),
+        "starts": int(starts),
+        "gptaq_alpha": float(gptaq_alpha),
+        "gptaq_w2": str(gptaq_w2),
+        "min_tokens_shrink": float(min_tokens_shrink),
+        "probe_only": bool(probe_only),
+        "code_map": resolved_code_map or {},
+        "source_keys": [[k, p.name] for k, p in sorted(wmap.items())],
+    }
+    if calib_samples_path is not None:
+        cp = Path(calib_samples_path)
+        st = cp.stat()
+        meta["calib_file"] = {"name": cp.name, "size": int(st.st_size), "sha256": sha256_file(cp)}
+    elif calib_samples is not None:
+        meta["calib_mem"] = [
+            [list(s.hidden.shape), float(s.sigma_video), float(s.sigma_audio)] for s in calib_samples
+        ]
+    else:
+        meta["calib"] = None
+    h.update(json.dumps(meta, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    return h.hexdigest()
+
+
+_RESUME_STATE_NAME = "resume_state.json"
+
+
+def _calib_hidden_filename(layer_idx: int) -> str:
+    return f".calib_hidden_after_layer_{int(layer_idx):02d}.pt"
+
+
+def _save_calib_hidden_state(
+    rdir: Path,
+    layer_idx: int,
+    samples_q: list[Block0CalibrationSample],
+    samples_fp: Optional[list[Block0CalibrationSample]],
+    *,
+    pure_ldlq: bool,
+) -> Path:
+    path = rdir / _calib_hidden_filename(layer_idx)
+    payload = {
+        "layer_idx": int(layer_idx),
+        "q_hiddens": [s.hidden.detach().cpu() for s in samples_q],
+        "fp_hiddens": None if (pure_ldlq or samples_fp is None) else [s.hidden.detach().cpu() for s in samples_fp],
+    }
+    _atomic_torch_save(payload, path)
+    return path
+
+
+def _restore_calib_hidden_state(
+    rdir: Path,
+    layer_idx: int,
+    base_samples_q: list[Block0CalibrationSample],
+    base_samples_fp: Optional[list[Block0CalibrationSample]],
+    *,
+    pure_ldlq: bool,
+) -> tuple[list[Block0CalibrationSample], Optional[list[Block0CalibrationSample]]]:
+    path = rdir / _calib_hidden_filename(layer_idx)
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing resume calibration activation snapshot: {path}")
+    data = torch.load(str(path), map_location="cpu", weights_only=True)
+    if int(data.get("layer_idx", -1)) != int(layer_idx):
+        raise ValueError(f"Resume calibration snapshot {path} has layer_idx={data.get('layer_idx')}, expected {layer_idx}")
+    q_hids = data["q_hiddens"]
+    if len(q_hids) != len(base_samples_q):
+        raise ValueError(f"Resume calibration snapshot sample count {len(q_hids)} != {len(base_samples_q)}")
+    restored_q = [
+        Block0CalibrationSample(
+            h_new,
+            s.rope,
+            s.modality,
+            s.valid,
+            s.sigma_video,
+            s.sigma_audio,
+            local_attn_spec=s.local_attn_spec,
+        )
+        for s, h_new in zip(base_samples_q, q_hids)
+    ]
+    if pure_ldlq:
+        return restored_q, list(restored_q)
+    if base_samples_fp is None:
+        return restored_q, None
+    fp_hids = data.get("fp_hiddens")
+    if fp_hids is None or len(fp_hids) != len(base_samples_fp):
+        raise ValueError(f"Resume calibration snapshot missing matching fp_hiddens for gptaq_alpha > 0")
+    restored_fp = [
+        Block0CalibrationSample(
+            h_new,
+            s.rope,
+            s.modality,
+            s.valid,
+            s.sigma_video,
+            s.sigma_audio,
+            local_attn_spec=s.local_attn_spec,
+        )
+        for s, h_new in zip(base_samples_fp, fp_hids)
+    ]
+    return restored_q, restored_fp
+
+
 def quantize_magi2_checkpoint(
     source_dir: str | Path,
     output_dir: str | Path | None = None,
@@ -1272,6 +1447,7 @@ def quantize_magi2_checkpoint(
     keep_backup: bool = False,
     dry_run: bool = False,
     probe_only: bool = False,
+    resume_dir: str | Path | None = None,
     on_moe_shard_written: Optional[Callable[[int, Path, dict[str, Any]], None]] = None,
     on_before_publish: Optional[Callable[[Path], None]] = None,
     on_abort: Optional[Callable[[], None]] = None,
@@ -1388,6 +1564,27 @@ def quantize_magi2_checkpoint(
     if probe_only:
         assert save_sensitivity_path is not None and sensitivity_stats is not None
         started_probe = time.perf_counter()
+        probe_rdir: Optional[Path] = None
+        probe_fp_sig: Optional[str] = None
+        probe_start_layer = 0
+        if resume_dir is not None:
+            probe_rdir = _validate_resume_dir(src, None, Path(resume_dir))
+            probe_rdir.mkdir(parents=True, exist_ok=True)
+            _cleanup_stray_resume_temps(probe_rdir)
+            probe_fp_sig = _compute_resume_fingerprint(
+                config=config,
+                preset=preset,
+                rot_in_max=rot_in_max,
+                starts=starts,
+                gptaq_alpha=gptaq_alpha,
+                gptaq_w2=gptaq_w2,
+                min_tokens_shrink=min_tokens_shrink,
+                probe_only=True,
+                resolved_code_map=resolved_code_map,
+                wmap=wmap,
+                calib_samples_path=calib_samples_path,
+                calib_samples=calib_samples,
+            )
         by_layer_p: dict[int, list[str]] = defaultdict(list)
         non_layer_keys_p: list[str] = []
         for k in sorted(wmap.keys()):
@@ -1421,6 +1618,29 @@ def quantize_magi2_checkpoint(
             )
 
         use_calib_p = samples_fp_p is not None and len(samples_fp_p) > 0
+        if probe_rdir is not None and (probe_rdir / _RESUME_STATE_NAME).is_file():
+            rstate_p = json.loads((probe_rdir / _RESUME_STATE_NAME).read_text(encoding="utf-8"))
+            if rstate_p.get("fingerprint") != probe_fp_sig:
+                raise ValueError(
+                    f"Probe resume_dir {probe_rdir} fingerprint mismatch; remove it or pass a new --resume-dir."
+                )
+            last_p = int(rstate_p.get("last_completed_layer", -1))
+            if 0 <= last_p < config.num_layers:
+                sensitivity_stats.update(rstate_p.get("sensitivity_stats", {}))
+                if use_calib_p and last_p + 1 < config.num_layers:
+                    assert samples_fp_p is not None
+                    samples_fp_p, _ = _restore_calib_hidden_state(
+                        probe_rdir, last_p, samples_fp_p, None, pure_ldlq=True
+                    )
+                probe_start_layer = last_p + 1
+                logging.info(
+                    "Resuming --probe-only from layer %02d/%02d (%d saved sensitivity entries) via %s",
+                    probe_start_layer + 1,
+                    config.num_layers,
+                    len(sensitivity_stats),
+                    probe_rdir,
+                )
+
         probe_mode = "probe_teacher_routed" if use_calib_p else "probe_rtn"
         probe_approx = "bf16_teacher_routed_top_expert" if use_calib_p else "unweighted_expert0_rtn"
         probe_dev = enc_dev or exec_dev
@@ -1428,7 +1648,7 @@ def quantize_magi2_checkpoint(
         if len(probe_cuda_workers) > 1:
             _prewarm_fitq_cuda_runtime(probe_cuda_workers, interop, beam=16)
 
-        for l_idx in range(config.num_layers):
+        for l_idx in range(probe_start_layer, config.num_layers):
             layer_t0 = time.perf_counter()
             l_keys = by_layer_p.get(l_idx, [])
             core_keys = [k for k in l_keys if not is_routed_expert_key(k)]
@@ -1802,6 +2022,19 @@ def quantize_magi2_checkpoint(
                     del sens_w13_w, sens_w2_w
 
             del canon_core, selected_p
+            if probe_rdir is not None and probe_fp_sig is not None:
+                if use_calib_p and samples_fp_p is not None and l_idx + 1 < config.num_layers:
+                    _save_calib_hidden_state(probe_rdir, l_idx, samples_fp_p, None, pure_ldlq=True)
+                _atomic_write_json(
+                    {
+                        "fingerprint": probe_fp_sig,
+                        "last_completed_layer": int(l_idx),
+                        "sensitivity_stats": sensitivity_stats,
+                    },
+                    probe_rdir / _RESUME_STATE_NAME,
+                )
+                if l_idx > 0:
+                    (probe_rdir / _calib_hidden_filename(l_idx - 1)).unlink(missing_ok=True)
             logging.info(
                 "Probe-only layer %02d/%02d done in %.1fs (total entries=%d)",
                 l_idx + 1,
@@ -1832,6 +2065,8 @@ def quantize_magi2_checkpoint(
             os.replace(sens_tmp, sens_out)
         finally:
             sens_tmp.unlink(missing_ok=True)
+        if probe_rdir is not None and probe_rdir.is_dir():
+            shutil.rmtree(probe_rdir, ignore_errors=True)
         logging.info(
             "Probe-only sensitivity finished in %.1fs (%d entries, mode=%s) -> %s",
             time.perf_counter() - started_probe,
@@ -1851,12 +2086,34 @@ def quantize_magi2_checkpoint(
     dst.parent.mkdir(parents=True, exist_ok=True)
     lock_fd, lock_path = _acquire_destination_lock(dst)
     staging_dir: Optional[Path] = None
+    preserve_staging_on_abort = False
+    resume_fp_sig: Optional[str] = None
     started = time.perf_counter()
 
     try:
         # Re-validate destination under the exclusive lock before creating staging dir.
         _validate_output_destination(src, dst, overwrite=overwrite)
-        staging_dir = Path(tempfile.mkdtemp(prefix=f".{dst.name}.staging-", dir=str(dst.parent)))
+        if resume_dir is not None:
+            staging_dir = _validate_resume_dir(src, dst, Path(resume_dir))
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            _cleanup_stray_resume_temps(staging_dir)
+            preserve_staging_on_abort = True
+            resume_fp_sig = _compute_resume_fingerprint(
+                config=config,
+                preset=preset,
+                rot_in_max=rot_in_max,
+                starts=starts,
+                gptaq_alpha=gptaq_alpha,
+                gptaq_w2=gptaq_w2,
+                min_tokens_shrink=min_tokens_shrink,
+                probe_only=False,
+                resolved_code_map=resolved_code_map,
+                wmap=wmap,
+                calib_samples_path=calib_samples_path,
+                calib_samples=calib_samples,
+            )
+        else:
+            staging_dir = Path(tempfile.mkdtemp(prefix=f".{dst.name}.staging-", dir=str(dst.parent)))
 
         by_layer: dict[int, list[str]] = defaultdict(list)
         non_layer_keys: list[str] = []
@@ -1897,10 +2154,6 @@ def quantize_magi2_checkpoint(
             )
 
         non_layer_part = staging_dir / ".core_part_non_layer.safetensors"
-        save_file(canon_non_layer, str(non_layer_part))
-        core_part_paths.append(non_layer_part)
-        del canon_non_layer
-
         use_gptaq = samples_fp is not None and samples_q is not None and len(samples_fp) > 0
         pure_ldlq = use_gptaq and (float(gptaq_alpha) == 0.0)
         moe_shards_meta: list[dict[str, Any]] = []
@@ -1909,8 +2162,101 @@ def quantize_magi2_checkpoint(
             "moe_layers": 0,
             "mode": ("ldlq" if pure_ldlq else "gptaq") if use_gptaq else "rtn",
         }
+        start_layer = 0
+        core_part_sizes: dict[str, int] = {}
 
-        for l_idx in range(config.num_layers):
+        if resume_dir is not None and (staging_dir / _RESUME_STATE_NAME).is_file():
+            rstate = json.loads((staging_dir / _RESUME_STATE_NAME).read_text(encoding="utf-8"))
+            if rstate.get("fingerprint") != resume_fp_sig:
+                raise ValueError(
+                    f"Resume directory {staging_dir} belongs to a different quantization config "
+                    f"(fingerprint mismatch). Delete it or pass a fresh --resume-dir."
+                )
+            last_done = int(rstate.get("last_completed_layer", -1))
+            if not (-1 <= last_done < config.num_layers):
+                raise ValueError(f"Corrupt resume state in {staging_dir}: invalid last_completed_layer={last_done}")
+            saved_sizes = rstate.get("core_part_sizes", {})
+            if not non_layer_part.is_file() or (
+                non_layer_part.name in saved_sizes and int(non_layer_part.stat().st_size) != int(saved_sizes[non_layer_part.name])
+            ):
+                raise FileNotFoundError(f"Resume state corrupt: missing or size-mismatched {non_layer_part}")
+            core_part_paths.append(non_layer_part)
+            core_part_sizes[non_layer_part.name] = int(non_layer_part.stat().st_size)
+
+            saved_moe_by_layer = {int(m["layer_idx"]): dict(m) for m in rstate.get("moe_shards_meta", [])}
+            for prev_l in range(last_done + 1):
+                lp = staging_dir / f".core_part_layer_{prev_l:02d}.safetensors"
+                if not lp.is_file() or (lp.name in saved_sizes and int(lp.stat().st_size) != int(saved_sizes[lp.name])):
+                    raise FileNotFoundError(f"Resume state corrupt: missing or size-mismatched {lp}")
+                core_part_paths.append(lp)
+                core_part_sizes[lp.name] = int(lp.stat().st_size)
+                if config.moe.enabled and prev_l in config.moe.moe_layers:
+                    if prev_l not in saved_moe_by_layer:
+                        raise ValueError(f"Resume state corrupt: missing MoE metadata for completed layer {prev_l}")
+                    sm = saved_moe_by_layer[prev_l]
+                    sp = staging_dir / str(sm["file"])
+                    if not sp.is_file() or int(sp.stat().st_size) != int(sm["bytes"]) or sha256_file(sp) != str(sm["sha256"]):
+                        raise ValueError(f"Resume state corrupt: MoE shard {sp} failed size/SHA-256 verification")
+                    moe_shards_meta.append(sm)
+                    if on_moe_shard_written is not None:
+                        on_moe_shard_written(prev_l, sp, dict(sm))
+
+            if isinstance(rstate.get("quant_layers_stats"), dict):
+                quant_layers_stats.update(rstate["quant_layers_stats"])
+            if sensitivity_stats is not None and isinstance(rstate.get("sensitivity_stats"), dict):
+                sensitivity_stats.update(rstate["sensitivity_stats"])
+            if use_gptaq and last_done >= 0 and last_done + 1 < config.num_layers:
+                assert samples_q is not None
+                samples_q, samples_fp = _restore_calib_hidden_state(
+                    staging_dir, last_done, samples_q, samples_fp, pure_ldlq=pure_ldlq
+                )
+            start_layer = last_done + 1
+            logging.info(
+                "Resuming quantization from layer %02d/%02d (%d completed layers verified in %s)",
+                start_layer + 1 if start_layer < config.num_layers else config.num_layers,
+                config.num_layers,
+                start_layer,
+                staging_dir,
+            )
+            del canon_non_layer
+        else:
+            _atomic_save_safetensors(canon_non_layer, non_layer_part)
+            core_part_paths.append(non_layer_part)
+            core_part_sizes[non_layer_part.name] = int(non_layer_part.stat().st_size)
+            del canon_non_layer
+            if resume_dir is not None and resume_fp_sig is not None:
+                _atomic_write_json(
+                    {
+                        "fingerprint": resume_fp_sig,
+                        "last_completed_layer": -1,
+                        "core_part_sizes": core_part_sizes,
+                        "moe_shards_meta": [],
+                        "quant_layers_stats": quant_layers_stats,
+                        "sensitivity_stats": sensitivity_stats if sensitivity_stats is not None else {},
+                    },
+                    staging_dir / _RESUME_STATE_NAME,
+                )
+
+        def _checkpoint_layer_progress(done_layer_idx: int) -> None:
+            if resume_dir is None or resume_fp_sig is None:
+                return
+            if use_gptaq and samples_q is not None and done_layer_idx + 1 < config.num_layers:
+                _save_calib_hidden_state(staging_dir, done_layer_idx, samples_q, samples_fp, pure_ldlq=pure_ldlq)
+            _atomic_write_json(
+                {
+                    "fingerprint": resume_fp_sig,
+                    "last_completed_layer": int(done_layer_idx),
+                    "core_part_sizes": core_part_sizes,
+                    "moe_shards_meta": moe_shards_meta,
+                    "quant_layers_stats": quant_layers_stats,
+                    "sensitivity_stats": sensitivity_stats if sensitivity_stats is not None else {},
+                },
+                staging_dir / _RESUME_STATE_NAME,
+            )
+            if done_layer_idx > 0:
+                (staging_dir / _calib_hidden_filename(done_layer_idx - 1)).unlink(missing_ok=True)
+
+        for l_idx in range(start_layer, config.num_layers):
             layer_t0 = time.perf_counter()
             l_keys = by_layer.get(l_idx, [])
             core_keys = [k for k in l_keys if not is_routed_expert_key(k)]
@@ -2250,10 +2596,11 @@ def quantize_magi2_checkpoint(
                         del down_in_list, h_mat, c_mat
                         quant_layers_stats["core_fitq2_linears"] += 1
 
-                # Incrementally flush this layer's core weights to staging disk immediately.
+                # Incrementally flush this layer's core weights to staging disk atomically.
                 layer_part = staging_dir / f".core_part_layer_{l_idx:02d}.safetensors"
-                save_file(layer_core_out, str(layer_part))
+                _atomic_save_safetensors(layer_core_out, layer_part)
                 core_part_paths.append(layer_part)
+                core_part_sizes[layer_part.name] = int(layer_part.stat().st_size)
                 del layer_core_out
 
                 # 5. Propagate quantized `y_q` (and TRUE BF16 `y_fp_true` when gptaq_alpha > 0) to layer `l_idx + 1`!
@@ -2309,6 +2656,7 @@ def quantize_magi2_checkpoint(
                 del post_attn_cache, cap_fp, y_fp_true, canon_core, selected, layer_mod
                 if exec_dev.type == "cuda":
                     torch.cuda.empty_cache()
+                _checkpoint_layer_progress(l_idx)
                 layer_dt = time.perf_counter() - layer_t0
                 total_dt = time.perf_counter() - started
                 eta_s = (total_dt / (l_idx + 1)) * (config.num_layers - l_idx - 1)
@@ -2359,8 +2707,9 @@ def quantize_magi2_checkpoint(
                 )
                 quant_layers_stats["core_fitq2_linears"] += 1
             layer_part = staging_dir / f".core_part_layer_{l_idx:02d}.safetensors"
-            save_file(layer_core_out, str(layer_part))
+            _atomic_save_safetensors(layer_core_out, layer_part)
             core_part_paths.append(layer_part)
+            core_part_sizes[layer_part.name] = int(layer_part.stat().st_size)
             del canon_core, layer_core_out
 
             if is_moe_layer:
@@ -2491,6 +2840,7 @@ def quantize_magi2_checkpoint(
                 del heads
                 if on_moe_shard_written is not None:
                     on_moe_shard_written(l_idx, staging_dir / shard_meta["file"], dict(shard_meta))
+                _checkpoint_layer_progress(l_idx)
                 layer_dt = time.perf_counter() - layer_t0
                 total_dt = time.perf_counter() - started
                 eta_s = (total_dt / (l_idx + 1)) * (config.num_layers - l_idx - 1)
@@ -2507,6 +2857,7 @@ def quantize_magi2_checkpoint(
                     sum(sq2_l) / max(1, len(sq2_l)),
                 )
             else:
+                _checkpoint_layer_progress(l_idx)
                 layer_dt = time.perf_counter() - layer_t0
                 total_dt = time.perf_counter() - started
                 eta_s = (total_dt / (l_idx + 1)) * (config.num_layers - l_idx - 1)
@@ -2528,6 +2879,13 @@ def quantize_magi2_checkpoint(
         )
         for part in core_part_paths:
             part.unlink(missing_ok=True)
+        # Clean up resume metadata & activation snapshots right before final manifest verification/rename
+        # so the published checkpoint directory contains ONLY canonical checkpoint artifacts.
+        if resume_dir is not None:
+            (staging_dir / _RESUME_STATE_NAME).unlink(missing_ok=True)
+            for cf in staging_dir.glob(".calib_hidden_after_layer_*.pt"):
+                cf.unlink(missing_ok=True)
+            _cleanup_stray_resume_temps(staging_dir)
 
         core_meta = {
             "file": CORE_SHARD_NAME,
@@ -2643,8 +3001,11 @@ def quantize_magi2_checkpoint(
                 on_abort()
             except Exception:
                 logging.warning("on_abort cleanup callback raised during quantization abort", exc_info=True)
-        if staging_dir is not None and staging_dir.exists():
+        if staging_dir is not None and staging_dir.exists() and not preserve_staging_on_abort:
             shutil.rmtree(staging_dir, ignore_errors=True)
+        elif staging_dir is not None and preserve_staging_on_abort:
+            _cleanup_stray_resume_temps(staging_dir)
+            logging.info("Preserved intermediate resume checkpoint at %s; re-run with --resume to continue.", staging_dir)
         raise
     finally:
         _release_destination_lock(lock_fd, lock_path)

@@ -196,6 +196,10 @@ def main() -> None:
     ap.add_argument("--verify-ref-cache", type=Path, default=None,
                     help="Optional qwen35_text_cache.pt to verify exact last_hidden_state cosine similarity vs BF16!")
     ap.add_argument("--overwrite", action="store_true", help="Allow overwriting an existing output .safetensors file")
+    ap.add_argument("--resume", action="store_true",
+                    help="Persist per-layer intermediate files and resume automatically if interrupted")
+    ap.add_argument("--resume-dir", type=Path, default=None,
+                    help="Explicit directory for per-layer intermediate checkpoints (implies --resume)")
     ap.add_argument("--device", default="cuda:0")
     args = ap.parse_args()
 
@@ -297,30 +301,86 @@ def main() -> None:
     target_m3_layer = num_layers - 3  # hidden_states[-3]: output of layer (num_layers - 3), e.g., layer 61 of 64!
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dir = Path(tempfile.mkdtemp(prefix=f".{args.out.stem}_parts_", dir=str(args.out.parent)))
-    part_paths: list[Path] = []
-    try:
-        # Save non-layer tensors (embed_tokens, norm, and optional visual.*)
-        non_layer_out: dict[str, torch.Tensor] = {}
-        by_shard: dict[str, list[str]] = defaultdict(list)
-        for k, sh in wmap.items():
-            if k.startswith(layer_prefix) or k.startswith("lm_head.") or k.startswith("mtp."):
-                continue
-            if k.startswith("model.visual.") and not args.keep_visual:
-                continue
-            by_shard[sh].append(k)
-        for sh, ks in by_shard.items():
-            with safe_open(str(args.source / sh), framework="pt", device="cpu") as fh:
-                for k in ks:
-                    non_layer_out[k] = fh.get_tensor(k)
-        p_non = tmp_dir / "part_non_layer.safetensors"
-        save_file(non_layer_out, str(p_non))
-        part_paths.append(p_non)
-        del non_layer_out
+    use_resume = bool(args.resume or args.resume_dir is not None)
+    if use_resume:
+        tmp_dir = Path(args.resume_dir) if args.resume_dir is not None else Path(str(args.out) + ".resume")
+        if tmp_dir.is_symlink():
+            raise ValueError(f"Refusing symlink resume_dir: {tmp_dir}")
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        for stale in tmp_dir.glob("*.tmp-*"):
+            stale.unlink(missing_ok=True)
+    else:
+        tmp_dir = Path(tempfile.mkdtemp(prefix=f".{args.out.stem}_parts_", dir=str(args.out.parent)))
 
+    resume_sig = json.dumps(
+        {
+            "source": str(args.source.resolve()),
+            "preset": args.preset,
+            "attn_code": attn_code,
+            "mlp_code": mlp_code,
+            "beam": beam,
+            "rot_in_max": int(args.rot_in_max),
+            "keep_visual": bool(args.keep_visual),
+            "num_layers": num_layers,
+            "num_prompts": len(tok_batches),
+        },
+        sort_keys=True,
+    )
+    resume_state_path = tmp_dir / "resume_state.json"
+    hidden_ckpt_path = tmp_dir / ".hidden_state_latest.pt"
+    part_paths: list[Path] = []
+    completed_ok = False
+    try:
+        p_non = tmp_dir / "part_non_layer.safetensors"
         sqnr_attn: list[float] = []
         sqnr_mlp: list[float] = []
         quant_count = 0
+        start_layer = 0
+
+        if use_resume and resume_state_path.is_file():
+            rstate = json.loads(resume_state_path.read_text(encoding="utf-8"))
+            if rstate.get("sig") != resume_sig:
+                raise ValueError(f"Qwen3.5 resume_dir {tmp_dir} config mismatch; remove it or pass a fresh --resume-dir.")
+            last_l = int(rstate.get("last_completed_layer", -1))
+            if not p_non.is_file():
+                raise FileNotFoundError(f"Missing {p_non} in resume_dir {tmp_dir}")
+            part_paths.append(p_non)
+            for prev_l in range(last_l + 1):
+                pl = tmp_dir / f"part_layer_{prev_l:02d}.safetensors"
+                if not pl.is_file():
+                    raise FileNotFoundError(f"Missing {pl} in resume_dir {tmp_dir}")
+                part_paths.append(pl)
+            sqnr_attn = [float(v) for v in rstate.get("sqnr_attn", [])]
+            sqnr_mlp = [float(v) for v in rstate.get("sqnr_mlp", [])]
+            quant_count = int(rstate.get("quant_count", 0))
+            if last_l >= 0 and hidden_ckpt_path.is_file():
+                hdata = torch.load(str(hidden_ckpt_path), map_location="cpu", weights_only=True)
+                hidden_list = list(hdata["hidden_list"])
+                ref_hidden_list = list(hdata["ref_hidden_list"])
+                bf16_hs_m3 = list(hdata.get("bf16_hs_m3", []))
+                quant_hs_m3 = list(hdata.get("quant_hs_m3", []))
+            start_layer = last_l + 1
+            logging.info("Resuming Qwen3.5-27B FITQ2 from layer %02d/%02d via %s", start_layer + 1, num_layers, tmp_dir)
+        else:
+            # Save non-layer tensors (embed_tokens, norm, and optional visual.*)
+            non_layer_out: dict[str, torch.Tensor] = {}
+            by_shard: dict[str, list[str]] = defaultdict(list)
+            for k, sh in wmap.items():
+                if k.startswith(layer_prefix) or k.startswith("lm_head.") or k.startswith("mtp."):
+                    continue
+                if k.startswith("model.visual.") and not args.keep_visual:
+                    continue
+                by_shard[sh].append(k)
+            for sh, ks in by_shard.items():
+                with safe_open(str(args.source / sh), framework="pt", device="cpu") as fh:
+                    for k in ks:
+                        non_layer_out[k] = fh.get_tensor(k)
+            p_non_tmp = tmp_dir / f".{p_non.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+            save_file(non_layer_out, str(p_non_tmp))
+            os.replace(p_non_tmp, p_non)
+            part_paths.append(p_non)
+            del non_layer_out
+
         t_q0 = time.perf_counter()
 
         # Check layer.forward signature once for causal_mask / attention_mask kwargs
@@ -337,7 +397,7 @@ def main() -> None:
             out = layer_m(hs_g, **kw)
             return (out[0] if isinstance(out, tuple) else out).detach().cpu()
 
-        for l_idx in range(num_layers):
+        for l_idx in range(start_layer, num_layers):
             lt0 = time.perf_counter()
             layer_m = model.layers[l_idx].to(dev)
             prefix = f"{layer_prefix}{l_idx}."
@@ -448,11 +508,41 @@ def main() -> None:
                 quant_hs_m3 = [h[0].detach().cpu().float() for h in hidden_list[:n_live_ref]]
 
             p_layer = tmp_dir / f"part_layer_{l_idx:02d}.safetensors"
-            save_file(layer_out, str(p_layer))
+            p_layer_tmp = tmp_dir / f".{p_layer.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+            save_file(layer_out, str(p_layer_tmp))
+            os.replace(p_layer_tmp, p_layer)
             part_paths.append(p_layer)
             layer_m.to("cpu")
             del layer_out
             torch.cuda.empty_cache()
+
+            if use_resume:
+                h_tmp = tmp_dir / f".hidden.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+                torch.save(
+                    {
+                        "hidden_list": hidden_list,
+                        "ref_hidden_list": ref_hidden_list,
+                        "bf16_hs_m3": bf16_hs_m3,
+                        "quant_hs_m3": quant_hs_m3,
+                    },
+                    str(h_tmp),
+                )
+                os.replace(h_tmp, hidden_ckpt_path)
+                rs_tmp = tmp_dir / f".resume_state.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+                rs_tmp.write_text(
+                    json.dumps(
+                        {
+                            "sig": resume_sig,
+                            "last_completed_layer": int(l_idx),
+                            "sqnr_attn": sqnr_attn,
+                            "sqnr_mlp": sqnr_mlp,
+                            "quant_count": quant_count,
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                os.replace(rs_tmp, resume_state_path)
 
             dt = time.perf_counter() - lt0
             el = time.perf_counter() - t_q0
@@ -530,8 +620,12 @@ def main() -> None:
                 "ldlq": "sequential",
             },
         )
+        completed_ok = True
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if completed_ok or not use_resume:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        else:
+            logging.info("Preserved Qwen3.5 intermediate resume directory at %s; re-run with --resume.", tmp_dir)
 
     size_gb = args.out.stat().st_size / (1024 ** 3)
     summary = {
