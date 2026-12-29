@@ -5,13 +5,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from contextlib import contextmanager
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import stat
-from typing import Any, Literal, Optional
+from typing import Any, Iterator, Literal, Optional
 import weakref
 
 from safetensors import safe_open
@@ -44,6 +45,12 @@ from .format import (
     verify_manifest,
 )
 from .key_mapper import is_protected_non_quant_key, parse_layer_key
+from .lora import (
+    Magi2LoRAStack,
+    _LoRAMagi2TransformerProxy,
+    activate_lora_stack,
+    get_active_lora_stack,
+)
 from .nvme_streamer import (
     LoadMode,
     Magi2MoELayerStreamer,
@@ -141,6 +148,7 @@ class Fitq2LinearModule(nn.Module):
         *,
         interop: FitqInterop,
         a8_block_size: Optional[int] = None,
+        lora_path: Optional[str] = None,
     ) -> None:
         super().__init__()
         self.register_buffer("weight_streams", streams)
@@ -159,6 +167,7 @@ class Fitq2LinearModule(nn.Module):
         self.rot_out = int(rot_out)
         self.a8_block_size = a8_block_size
         self._interop = interop
+        self._lora_path: Optional[str] = lora_path
 
     def _apply(self, fn, recurse=True):
         # Preserve normative FITQ 2.0 FP32 row scales across `.half()` / `.bfloat16()` casts
@@ -187,10 +196,11 @@ class Fitq2LinearModule(nn.Module):
         result.rot_out = self.rot_out
         result.a8_block_size = self.a8_block_size
         result._interop = self._interop
+        result._lora_path = self._lora_path
         return result
 
     def forward(self, x: torch.Tensor, sizes: Optional[list[int]] = None) -> torch.Tensor:
-        return self._interop.ops.fitq_linear(
+        out = self._interop.ops.fitq_linear(
             x,
             self.weight_streams,
             self.weight_scale,
@@ -202,6 +212,10 @@ class Fitq2LinearModule(nn.Module):
             self.weight_sign_out,
             a8_block_size=self.a8_block_size,
         )
+        stack = get_active_lora_stack()
+        if stack is not None and self._lora_path:
+            stack.apply_linear_inplace(out, x, self._lora_path)
+        return out
 
 
 def _try_make_fitq_quantized_tensor(
@@ -453,6 +467,7 @@ def _attach_fitq2_linear(
         None if sign_out is None else sign_out.to(device=dev),
         interop=interop,
         a8_block_size=a8_blk,
+        lora_path=getattr(target, "_lora_path", None) or module_path,
     )
     setattr(parent, attr_name, adapter)
 
@@ -648,9 +663,9 @@ def _resolve_constrained_plan(
 
 @dataclass
 class Magi2ModelHandle:
-    """Loaded MAGI-2 FITQ 2.0 handle returned by `MAGI2ModelLoader`."""
+    """Loaded MAGI-2 FITQ 2.0 handle returned by `MAGI2ModelLoader` and `MAGI2FITQLoRALoader`."""
 
-    model: Magi2Transformer
+    model: Any
     config: Magi2Config
     streamer: Optional[Magi2MoELayerStreamer]
     checkpoint_dir: Path
@@ -660,15 +675,59 @@ class Magi2ModelHandle:
     core_streaming: str = "resident"
     core_streamer: Optional[Magi2CoreLayerStreamer] = None
     resources: Optional[CheckpointResources] = field(default=None, repr=False)
+    lora_stack: Optional[Magi2LoRAStack] = field(default=None, repr=False)
+    _parent_handle: Optional["Magi2ModelHandle"] = field(default=None, repr=False)
+    _owns_resources: bool = field(default=True, repr=False)
     _finalizer: Optional[weakref.finalize] = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
+        if not self._owns_resources:
+            return
         if self.resources is not None:
             self._finalizer = weakref.finalize(self, _finalize_resources, self.resources)
         elif self.streamer is not None or self.core_streamer is not None:
             self._finalizer = weakref.finalize(self, _finalize_streamers, self.core_streamer, self.streamer)
 
+    @property
+    def base_model(self) -> Magi2Transformer:
+        if isinstance(self.model, _LoRAMagi2TransformerProxy):
+            return self.model.base_model
+        return self.model
+
+    @contextmanager
+    def active_loras(self) -> Iterator[None]:
+        """Activate this handle's runtime LoRA stack for direct submodule calls."""
+        with activate_lora_stack(self.lora_stack):
+            yield
+
+    def with_lora_stack(self, stack: Optional[Magi2LoRAStack]) -> "Magi2ModelHandle":
+        """Return a non-destructive shallow clone combining `self.lora_stack` and `stack`."""
+        combined = stack if self.lora_stack is None else self.lora_stack.merge(stack)
+        base = self.base_model
+        wrapped_model: Any = (
+            base
+            if (combined is None or combined.is_empty)
+            else _LoRAMagi2TransformerProxy(base, combined)
+        )
+        return Magi2ModelHandle(
+            model=wrapped_model,
+            config=self.config,
+            streamer=self.streamer,
+            checkpoint_dir=self.checkpoint_dir,
+            load_mode=self.load_mode,
+            core_offload=self.core_offload,
+            activation_offload=self.activation_offload,
+            core_streaming=self.core_streaming,
+            core_streamer=self.core_streamer,
+            resources=self.resources,
+            lora_stack=None if (combined is None or combined.is_empty) else combined,
+            _parent_handle=self,
+            _owns_resources=False,
+        )
+
     def close(self) -> None:
+        if not self._owns_resources:
+            return
         if self._finalizer is not None:
             self._finalizer.detach()
         if self.resources is not None:

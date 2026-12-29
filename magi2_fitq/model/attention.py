@@ -1033,6 +1033,11 @@ class Magi2Attention(nn.Module):
                 q_norm_w = self.q_norm.weight.detach().to(device=exec_device)
                 k_norm_w = self.k_norm.weight.detach().to(device=exec_device)
                 lin_g_w = self.linear_g.weight.detach().to(device=exec_device)
+                from ..loader.lora import get_active_lora_stack
+
+                lora_stack = get_active_lora_stack()
+                lin_g_lora_path = getattr(self.linear_g, "_lora_path", None)
+                qkv_lora_path = getattr(self.linear_qkv, "_lora_path", None)
 
                 def _run_qkv_range(
                     r0: int,
@@ -1040,6 +1045,8 @@ class Magi2Attention(nn.Module):
                     qkv_w_dev: Optional[torch.Tensor],
                     qkv_mod: Optional[nn.Module],
                     m_idx_single: Optional[int],
+                    staged_qkv_lora: Optional[tuple[Any, ...]] = None,
+                    staged_g_lora: Optional[tuple[Any, ...]] = None,
                 ) -> None:
                     blk_sizes = _slice_modality_sizes(ctx.sizes, r0, r1)
                     xb = x_cpu[r0:r1].to(device=exec_device)
@@ -1053,17 +1060,39 @@ class Magi2Attention(nn.Module):
                         out_dtype,
                         weight_bias=self.pre_norm.weight_bias,
                     )
+                    xn_g = xn.to(lin_g_w.dtype)
                     if self.linear_g.num_modality == 1:
-                        gb = F.linear(xn.to(lin_g_w.dtype), lin_g_w)
+                        gb = F.linear(xn_g, lin_g_w)
+                        if lora_stack is not None and staged_g_lora:
+                            lora_stack.apply_linear_inplace(gb, xn_g, lin_g_lora_path, staged_adapters=staged_g_lora)
                     else:
                         g_w3 = lin_g_w.view(self.linear_g.num_modality, self.linear_g.out_features, self.linear_g.in_features)
                         assert m_idx_single is not None
-                        gb = F.linear(xn.to(g_w3.dtype), g_w3[m_idx_single])
+                        gb = F.linear(xn_g, g_w3[m_idx_single])
+                        if lora_stack is not None and staged_g_lora:
+                            lora_stack.apply_linear_inplace(
+                                gb,
+                                xn_g,
+                                lin_g_lora_path,
+                                modality_idx=m_idx_single,
+                                num_modality=self.linear_g.num_modality,
+                                staged_adapters=staged_g_lora,
+                            )
+                    del xn_g
                     g_cpu[r0:r1].copy_(gb.float().to("cpu"))
                     del gb
 
                     if qkv_w_dev is not None:
                         qkv_b = F.linear(xn, qkv_w_dev)
+                        if lora_stack is not None and staged_qkv_lora:
+                            lora_stack.apply_linear_inplace(
+                                qkv_b,
+                                xn,
+                                qkv_lora_path,
+                                modality_idx=m_idx_single,
+                                num_modality=self.linear_qkv.num_modality if isinstance(self.linear_qkv, GroupedLinear) else 1,
+                                staged_adapters=staged_qkv_lora,
+                            )
                     else:
                         assert qkv_mod is not None
                         qkv_b = qkv_mod(xn)
@@ -1106,52 +1135,80 @@ class Magi2Attention(nn.Module):
                         del k_sel, v_sel
                     del qb, kb, vb, rope_b, qn, kn, q_rot, k_rot, v_blk
 
-                if is_mm:
-                    assert isinstance(self.linear_qkv, GroupedLinear)
-                    qkv_w3 = None if self.linear_qkv.modality_weights is not None else self.linear_qkv.weight.detach().view(
-                        self.linear_qkv.num_modality, self.linear_qkv.out_features, self.linear_qkv.in_features
-                    )
-                    cursor = 0
-                    for m_idx, m_sz in enumerate(ctx.sizes):
-                        if m_sz <= 0:
-                            continue
-                        w_m = None
+                staged_g_ctx = (
+                    lora_stack.stage_linear_on_device(lin_g_lora_path, exec_device)
+                    if (lora_stack is not None and lin_g_lora_path)
+                    else None
+                )
+                staged_g_lora = staged_g_ctx.__enter__() if staged_g_ctx is not None else None
+                try:
+                    if is_mm:
+                        assert isinstance(self.linear_qkv, GroupedLinear)
+                        qkv_w3 = None if self.linear_qkv.modality_weights is not None else self.linear_qkv.weight.detach().view(
+                            self.linear_qkv.num_modality, self.linear_qkv.out_features, self.linear_qkv.in_features
+                        )
+                        staged_qkv_ctx = (
+                            lora_stack.stage_linear_on_device(qkv_lora_path, exec_device)
+                            if (lora_stack is not None and qkv_lora_path)
+                            else None
+                        )
+                        staged_qkv_lora = staged_qkv_ctx.__enter__() if staged_qkv_ctx is not None else None
                         try:
-                            w_src = self.linear_qkv.modality_weights[m_idx] if self.linear_qkv.modality_weights is not None else qkv_w3[m_idx]
-                            w_m = w_src.detach().to(device=exec_device)
-                            for off in range(0, m_sz, proj_chunk_rows):
-                                r0 = cursor + off
-                                r1 = min(r0 + proj_chunk_rows, cursor + m_sz)
-                                _run_qkv_range(r0, r1, w_m, None, m_idx)
+                            cursor = 0
+                            for m_idx, m_sz in enumerate(ctx.sizes):
+                                if m_sz <= 0:
+                                    continue
+                                w_m = None
+                                try:
+                                    w_src = self.linear_qkv.modality_weights[m_idx] if self.linear_qkv.modality_weights is not None else qkv_w3[m_idx]
+                                    w_m = w_src.detach().to(device=exec_device)
+                                    for off in range(0, m_sz, proj_chunk_rows):
+                                        r0 = cursor + off
+                                        r1 = min(r0 + proj_chunk_rows, cursor + m_sz)
+                                        _run_qkv_range(r0, r1, w_m, None, m_idx, staged_qkv_lora, staged_g_lora)
+                                finally:
+                                    w_m = None
+                                cursor += m_sz
                         finally:
-                            w_m = None
-                        cursor += m_sz
-                elif isinstance(self.linear_qkv, (GroupedLinear, nn.Linear)) and not (
-                    hasattr(self.linear_qkv.weight, "_qdata") and hasattr(self.linear_qkv.weight, "_params")
-                ):
-                    qkv_w = None
-                    try:
-                        qkv_w = self.linear_qkv.weight.detach().to(device=exec_device)
-                        for r0 in range(0, rows, proj_chunk_rows):
-                            r1 = min(r0 + proj_chunk_rows, rows)
-                            _run_qkv_range(r0, r1, qkv_w, None, None)
-                    finally:
+                            if staged_qkv_ctx is not None:
+                                staged_qkv_ctx.__exit__(None, None, None)
+                    elif isinstance(self.linear_qkv, (GroupedLinear, nn.Linear)) and not (
+                        hasattr(self.linear_qkv.weight, "_qdata") and hasattr(self.linear_qkv.weight, "_params")
+                    ):
                         qkv_w = None
-                else:
-                    orig_qkv_dev = None
-                    try:
-                        for t in list(self.linear_qkv.parameters()) + list(self.linear_qkv.buffers()):
-                            if t is not None:
-                                orig_qkv_dev = t.device
-                                break
-                        if orig_qkv_dev is None or orig_qkv_dev != exec_device:
-                            self.linear_qkv.to(exec_device)
-                        for r0 in range(0, rows, proj_chunk_rows):
-                            r1 = min(r0 + proj_chunk_rows, rows)
-                            _run_qkv_range(r0, r1, None, self.linear_qkv, None)
-                    finally:
-                        if orig_qkv_dev is not None and orig_qkv_dev != exec_device:
-                            self.linear_qkv.to(orig_qkv_dev)
+                        staged_qkv_ctx = (
+                            lora_stack.stage_linear_on_device(qkv_lora_path, exec_device)
+                            if (lora_stack is not None and qkv_lora_path)
+                            else None
+                        )
+                        staged_qkv_lora = staged_qkv_ctx.__enter__() if staged_qkv_ctx is not None else None
+                        try:
+                            qkv_w = self.linear_qkv.weight.detach().to(device=exec_device)
+                            for r0 in range(0, rows, proj_chunk_rows):
+                                r1 = min(r0 + proj_chunk_rows, rows)
+                                _run_qkv_range(r0, r1, qkv_w, None, None, staged_qkv_lora, staged_g_lora)
+                        finally:
+                            qkv_w = None
+                            if staged_qkv_ctx is not None:
+                                staged_qkv_ctx.__exit__(None, None, None)
+                    else:
+                        orig_qkv_dev = None
+                        try:
+                            for t in list(self.linear_qkv.parameters()) + list(self.linear_qkv.buffers()):
+                                if t is not None:
+                                    orig_qkv_dev = t.device
+                                    break
+                            if orig_qkv_dev is None or orig_qkv_dev != exec_device:
+                                self.linear_qkv.to(exec_device)
+                            for r0 in range(0, rows, proj_chunk_rows):
+                                r1 = min(r0 + proj_chunk_rows, rows)
+                                _run_qkv_range(r0, r1, None, self.linear_qkv, None, None, staged_g_lora)
+                        finally:
+                            if orig_qkv_dev is not None and orig_qkv_dev != exec_device:
+                                self.linear_qkv.to(orig_qkv_dev)
+                finally:
+                    if staged_g_ctx is not None:
+                        staged_g_ctx.__exit__(None, None, None)
 
                 # Release Pass 1 weights immediately before Pass 2!
                 pre_norm_w = q_norm_w = k_norm_w = lin_g_w = None

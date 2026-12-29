@@ -12,6 +12,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from ..config import Magi2MHCConfig, SwigluLayout
+from ..loader.lora import get_active_lora_stack
 
 VIDEO, AUDIO, TEXT = 0, 1, 2
 NUM_MODALITY = 3
@@ -106,14 +107,19 @@ class GroupedLinear(nn.Module):
             nn.init.normal_(w, mean=0.0, std=0.02)
         self.weight = nn.Parameter(w)
         self.modality_weights: nn.ParameterList | None = None
+        self._lora_path: Optional[str] = None
 
     def set_quantized_weight(self, qweight: torch.Tensor) -> None:
         """Attach a `FITQLayout` `QuantizedTensor` (or dense tensor) cleanly."""
         self.weight = nn.Parameter(qweight, requires_grad=False)
 
     def forward(self, x: torch.Tensor, sizes: Optional[list[int]] = None) -> torch.Tensor:
+        stack = get_active_lora_stack()
         if self.num_modality == 1:
-            return F.linear(x, self.weight)
+            out = F.linear(x, self.weight)
+            if stack is not None and self._lora_path:
+                stack.apply_linear_inplace(out, x, self._lora_path)
+            return out
         if sizes is None:
             raise ValueError("GroupedLinear with num_modality > 1 requires modality slice sizes")
         if self.modality_weights is not None:
@@ -122,14 +128,18 @@ class GroupedLinear(nn.Module):
                 for i, rows in enumerate(x.split(sizes))
                 if rows.shape[0]
             ]
-            return torch.cat(chunks, dim=0) if chunks else x.new_empty(0, self.out_features)
-        weight = self.weight.view(self.num_modality, self.out_features, self.in_features)
-        chunks = [
-            F.linear(rows, weight[i])
-            for i, rows in enumerate(x.split(sizes))
-            if rows.shape[0]
-        ]
-        return torch.cat(chunks, dim=0) if chunks else x.new_empty(0, self.out_features)
+            out = torch.cat(chunks, dim=0) if chunks else x.new_empty(0, self.out_features)
+        else:
+            weight = self.weight.view(self.num_modality, self.out_features, self.in_features)
+            chunks = [
+                F.linear(rows, weight[i])
+                for i, rows in enumerate(x.split(sizes))
+                if rows.shape[0]
+            ]
+            out = torch.cat(chunks, dim=0) if chunks else x.new_empty(0, self.out_features)
+        if stack is not None and self._lora_path:
+            stack.apply_linear_inplace(out, x, self._lora_path, sizes=sizes, num_modality=self.num_modality)
+        return out
 
 
 def run_linear_chunked_offload(
@@ -164,6 +174,8 @@ def run_linear_chunked_offload(
     if rows == 0:
         return res
 
+    lora_stack = get_active_lora_stack()
+    lora_path = getattr(module, "_lora_path", None)
     with torch.inference_mode(False), torch.no_grad():
         if num_mod == 1:
             if isinstance(module, (GroupedLinear, nn.Linear)) and not (
@@ -175,12 +187,23 @@ def run_linear_chunked_offload(
                     w_dev = module.weight.detach().to(device=exec_device)
                     bias = getattr(module, "bias", None)
                     b_dev = None if bias is None else bias.detach().to(device=exec_device)
-                    for r0 in range(0, rows, chunk_rows):
-                        r1 = min(r0 + chunk_rows, rows)
-                        xb = x_cpu[r0:r1].to(device=exec_device)
-                        yb = F.linear(xb, w_dev, b_dev)
-                        res[r0:r1].copy_(yb.to(device="cpu", dtype=res.dtype))
-                        del xb, yb
+                    if lora_stack is not None and lora_path:
+                        with lora_stack.stage_linear_on_device(lora_path, exec_device) as staged_lora:
+                            for r0 in range(0, rows, chunk_rows):
+                                r1 = min(r0 + chunk_rows, rows)
+                                xb = x_cpu[r0:r1].to(device=exec_device)
+                                yb = F.linear(xb, w_dev, b_dev)
+                                if staged_lora:
+                                    lora_stack.apply_linear_inplace(yb, xb, lora_path, staged_adapters=staged_lora)
+                                res[r0:r1].copy_(yb.to(device="cpu", dtype=res.dtype))
+                                del xb, yb
+                    else:
+                        for r0 in range(0, rows, chunk_rows):
+                            r1 = min(r0 + chunk_rows, rows)
+                            xb = x_cpu[r0:r1].to(device=exec_device)
+                            yb = F.linear(xb, w_dev, b_dev)
+                            res[r0:r1].copy_(yb.to(device="cpu", dtype=res.dtype))
+                            del xb, yb
                 finally:
                     w_dev = None
                     b_dev = None
@@ -213,6 +236,7 @@ def run_linear_chunked_offload(
         weight_3d = None if module.modality_weights is not None else module.weight.detach().view(
             module.num_modality, module.out_features, module.in_features
         )
+        has_lora = lora_stack is not None and bool(lora_path) and bool(lora_stack.get_linear(lora_path))
         cursor = 0
         for m_idx, m_sz in enumerate(sizes):
             if m_sz <= 0:
@@ -221,13 +245,33 @@ def run_linear_chunked_offload(
             try:
                 w_src = module.modality_weights[m_idx] if module.modality_weights is not None else weight_3d[m_idx]
                 w_m = w_src.detach().to(device=exec_device)
-                for off in range(0, m_sz, chunk_rows):
-                    r0 = cursor + off
-                    r1 = min(r0 + chunk_rows, cursor + m_sz)
-                    xb = x_cpu[r0:r1].to(device=exec_device)
-                    yb = F.linear(xb, w_m)
-                    res[r0:r1].copy_(yb.to(device="cpu", dtype=res.dtype))
-                    del xb, yb
+                if has_lora:
+                    assert lora_stack is not None
+                    with lora_stack.stage_linear_on_device(lora_path, exec_device) as staged_lora:
+                        for off in range(0, m_sz, chunk_rows):
+                            r0 = cursor + off
+                            r1 = min(r0 + chunk_rows, cursor + m_sz)
+                            xb = x_cpu[r0:r1].to(device=exec_device)
+                            yb = F.linear(xb, w_m)
+                            if staged_lora:
+                                lora_stack.apply_linear_inplace(
+                                    yb,
+                                    xb,
+                                    lora_path,
+                                    modality_idx=m_idx,
+                                    num_modality=module.num_modality,
+                                    staged_adapters=staged_lora,
+                                )
+                            res[r0:r1].copy_(yb.to(device="cpu", dtype=res.dtype))
+                            del xb, yb
+                else:
+                    for off in range(0, m_sz, chunk_rows):
+                        r0 = cursor + off
+                        r1 = min(r0 + chunk_rows, cursor + m_sz)
+                        xb = x_cpu[r0:r1].to(device=exec_device)
+                        yb = F.linear(xb, w_m)
+                        res[r0:r1].copy_(yb.to(device="cpu", dtype=res.dtype))
+                        del xb, yb
             finally:
                 w_m = None
             cursor += m_sz

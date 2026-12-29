@@ -12,6 +12,7 @@ from torch import nn
 from ..config import Magi2Config
 from ..kernels.fitq2_moe_bank import FITQMHLMoEBank
 from ..kernels.triton_grouped_int8 import route_head_tokens
+from ..loader.lora import MoEHeadLoRAAdapter, get_active_lora_stack
 from .mhc import (
     NUM_MODALITY,
     ForwardContext,
@@ -96,6 +97,9 @@ class Magi2DenseMLP(nn.Module):
             return out_cpu
 
         is_mm = isinstance(self.gate_up_proj, GroupedLinear) and self.gate_up_proj.num_modality > 1
+        lora_stack = get_active_lora_stack()
+        gu_lora_path = getattr(self.gate_up_proj, "_lora_path", None)
+        dn_lora_path = getattr(self.down_proj, "_lora_path", None)
         with torch.inference_mode(False), torch.no_grad():
             pn_w = None
             try:
@@ -116,48 +120,84 @@ class Magi2DenseMLP(nn.Module):
                             self.down_proj.num_modality, self.down_proj.out_features, self.down_proj.in_features
                         )
                     )
-                    cursor = 0
-                    for m_idx, m_sz in enumerate(ctx.sizes):
-                        if m_sz <= 0:
-                            continue
-                        gu_m = None
-                        dn_m = None
-                        try:
-                            gu_src = self.gate_up_proj.modality_weights[m_idx] if self.gate_up_proj.modality_weights is not None else gu_w3[m_idx]
-                            dn_src = self.down_proj.modality_weights[m_idx] if self.down_proj.modality_weights is not None else dn_w3[m_idx]
-                            gu_m = gu_src.detach().to(device=exec_device)
-                            dn_m = dn_src.detach().to(device=exec_device)
-                            for off in range(0, m_sz, chunk_rows):
-                                r0 = cursor + off
-                                r1 = min(r0 + chunk_rows, cursor + m_sz)
-                                blk_sizes = _slice_modality_sizes(ctx.sizes, r0, r1)
-                                xb = x_cpu[r0:r1].to(device=exec_device)
-                                xn = rms_norm(
-                                    xb,
-                                    pn_w,
-                                    blk_sizes if self.pre_norm.num_modality > 1 else [r1 - r0],
-                                    self.pre_norm.eps,
-                                    out_dtype,
-                                    weight_bias=self.pre_norm.weight_bias,
-                                )
-                                gu = torch.nn.functional.linear(xn, gu_m)
-                                del xb, xn
-                                h = swiglu7(
-                                    gu,
-                                    layout=self.swiglu_layout,
-                                    alpha=self.swiglu_alpha,
-                                    limit=self.swiglu_limit,
-                                    bias=self.swiglu_bias,
-                                    out_dtype=out_dtype,
-                                )
-                                del gu
-                                yb = torch.nn.functional.linear(h, dn_m)
-                                out_cpu[r0:r1].copy_(yb.to("cpu"))
-                                del h, yb
-                        finally:
+                    gu_lctx = (
+                        lora_stack.stage_linear_on_device(gu_lora_path, exec_device)
+                        if (lora_stack is not None and gu_lora_path)
+                        else None
+                    )
+                    dn_lctx = (
+                        lora_stack.stage_linear_on_device(dn_lora_path, exec_device)
+                        if (lora_stack is not None and dn_lora_path)
+                        else None
+                    )
+                    staged_gu = gu_lctx.__enter__() if gu_lctx is not None else None
+                    staged_dn = dn_lctx.__enter__() if dn_lctx is not None else None
+                    try:
+                        cursor = 0
+                        for m_idx, m_sz in enumerate(ctx.sizes):
+                            if m_sz <= 0:
+                                continue
                             gu_m = None
                             dn_m = None
-                        cursor += m_sz
+                            try:
+                                gu_src = self.gate_up_proj.modality_weights[m_idx] if self.gate_up_proj.modality_weights is not None else gu_w3[m_idx]
+                                dn_src = self.down_proj.modality_weights[m_idx] if self.down_proj.modality_weights is not None else dn_w3[m_idx]
+                                gu_m = gu_src.detach().to(device=exec_device)
+                                dn_m = dn_src.detach().to(device=exec_device)
+                                for off in range(0, m_sz, chunk_rows):
+                                    r0 = cursor + off
+                                    r1 = min(r0 + chunk_rows, cursor + m_sz)
+                                    blk_sizes = _slice_modality_sizes(ctx.sizes, r0, r1)
+                                    xb = x_cpu[r0:r1].to(device=exec_device)
+                                    xn = rms_norm(
+                                        xb,
+                                        pn_w,
+                                        blk_sizes if self.pre_norm.num_modality > 1 else [r1 - r0],
+                                        self.pre_norm.eps,
+                                        out_dtype,
+                                        weight_bias=self.pre_norm.weight_bias,
+                                    )
+                                    gu = torch.nn.functional.linear(xn, gu_m)
+                                    if lora_stack is not None and staged_gu:
+                                        lora_stack.apply_linear_inplace(
+                                            gu,
+                                            xn,
+                                            gu_lora_path,
+                                            modality_idx=m_idx,
+                                            num_modality=self.gate_up_proj.num_modality,
+                                            staged_adapters=staged_gu,
+                                        )
+                                    del xb, xn
+                                    h = swiglu7(
+                                        gu,
+                                        layout=self.swiglu_layout,
+                                        alpha=self.swiglu_alpha,
+                                        limit=self.swiglu_limit,
+                                        bias=self.swiglu_bias,
+                                        out_dtype=out_dtype,
+                                    )
+                                    del gu
+                                    yb = torch.nn.functional.linear(h, dn_m)
+                                    if lora_stack is not None and staged_dn:
+                                        lora_stack.apply_linear_inplace(
+                                            yb,
+                                            h,
+                                            dn_lora_path,
+                                            modality_idx=m_idx,
+                                            num_modality=self.down_proj.num_modality,
+                                            staged_adapters=staged_dn,
+                                        )
+                                    out_cpu[r0:r1].copy_(yb.to("cpu"))
+                                    del h, yb
+                            finally:
+                                gu_m = None
+                                dn_m = None
+                            cursor += m_sz
+                    finally:
+                        if dn_lctx is not None:
+                            dn_lctx.__exit__(None, None, None)
+                        if gu_lctx is not None:
+                            gu_lctx.__exit__(None, None, None)
                 else:
                     # Single-modality dense layer (e.g. Refiner layers 2..27, possibly Fitq2LinearModule!)
                     gu_orig = dn_orig = None
@@ -280,7 +320,11 @@ class MultiHeadMoE(nn.Module):
         self.register_parameter("W_gate_up", None)
         self.register_parameter("W_down", None)
 
-    def _forward_dense(self, x_heads: torch.Tensor) -> torch.Tensor:
+    def _forward_dense(
+        self,
+        x_heads: torch.Tensor,
+        head_loras: Optional[dict[int, MoEHeadLoRAAdapter]] = None,
+    ) -> torch.Tensor:
         if self.W_gate_up is None or self.W_down is None:
             raise RuntimeError(
                 f"Layer {self.layer_idx} MultiHeadMoE has neither dense weights, FITQ2 bank, nor streamer attached"
@@ -293,6 +337,8 @@ class MultiHeadMoE(nn.Module):
 
         for h in range(h_cnt):
             x_h = x_heads[:, h]
+            hl = head_loras.get(h) if head_loras else None
+            hl_dev = hl.to(x_heads.device) if hl is not None else None
             gather_ids, probs_sorted, offsets = route_head_tokens(
                 x_h,
                 rw[h],
@@ -318,17 +364,38 @@ class MultiHeadMoE(nn.Module):
                 w13 = self.W_gate_up[base_e + e].to(device=x_heads.device, dtype=rows.dtype)
                 w2 = self.W_down[base_e + e].to(device=x_heads.device, dtype=rows.dtype)
                 gu = torch.matmul(rows, w13.t())
+                if hl_dev is not None and hl_dev.has_w13:
+                    for ba in hl_dev.w13_batched:
+                        from ..loader.lora import _add_single_2d_lora
+                        _add_single_2d_lora(gu, rows, ba.lora_a[e], ba.lora_b[e], ba.scale, ba.out_slice)
+                    sp13 = hl_dev.w13_sparse.get(e)
+                    if sp13:
+                        from ..loader.lora import _add_single_2d_lora
+                        for ad in sp13:
+                            _add_single_2d_lora(gu, rows, ad.lora_a, ad.lora_b, ad.scale, ad.out_slice)
                 g_part, u_part = gu.chunk(2, dim=-1)
                 act = swiglu7_pair(
                     g_part, u_part, alpha=self.swiglu_alpha, limit=self.swiglu_limit, bias=self.swiglu_bias
                 ).to(rows.dtype)
-                y_sorted[st:en] = torch.matmul(act, w2.t()).float()
+                ye = torch.matmul(act, w2.t()).float()
+                if hl_dev is not None and hl_dev.has_w2:
+                    for ba in hl_dev.w2_batched:
+                        from ..loader.lora import _add_single_2d_lora
+                        _add_single_2d_lora(ye, act, ba.lora_a[e], ba.lora_b[e], ba.scale, ba.out_slice)
+                    sp2 = hl_dev.w2_sparse.get(e)
+                    if sp2:
+                        from ..loader.lora import _add_single_2d_lora
+                        for ad in sp2:
+                            _add_single_2d_lora(ye, act, ad.lora_a, ad.lora_b, ad.scale, ad.out_slice)
+                y_sorted[st:en] = ye
             out[:, h].index_add_(0, gather_ids.long(), y_sorted * probs_sorted[:, None])
         return out.to(x_heads.dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         s_len = x.shape[0]
         x_heads = x.view(s_len, self.num_heads, self.d_head)
+        lora_stack = get_active_lora_stack()
+        head_loras = lora_stack.get_moe_layer(self.layer_idx) if lora_stack is not None else None
         if self._layer_streamer is not None:
             with self._layer_streamer.acquire_layer(self.layer_idx) as bank:
                 out = bank.forward(
@@ -343,6 +410,7 @@ class MultiHeadMoE(nn.Module):
                     swiglu_alpha=self.swiglu_alpha,
                     swiglu_limit=self.swiglu_limit,
                     swiglu_bias=self.swiglu_bias,
+                    head_loras=head_loras,
                 )
         elif self._fitq2_bank is not None:
             out = self._fitq2_bank.forward(
@@ -357,9 +425,10 @@ class MultiHeadMoE(nn.Module):
                 swiglu_alpha=self.swiglu_alpha,
                 swiglu_limit=self.swiglu_limit,
                 swiglu_bias=self.swiglu_bias,
+                head_loras=head_loras,
             )
         else:
-            out = self._forward_dense(x_heads)
+            out = self._forward_dense(x_heads, head_loras=head_loras)
         return out.reshape(s_len, self.num_heads * self.d_head)
 
     def forward_activation_offload_inplace(
@@ -374,6 +443,8 @@ class MultiHeadMoE(nn.Module):
         if s_len == 0:
             return x_moe_cpu
         x_heads_cpu = x_moe_cpu.view(s_len, self.num_heads, self.d_head)
+        lora_stack = get_active_lora_stack()
+        head_loras = lora_stack.get_moe_layer(self.layer_idx) if lora_stack is not None else None
         if self._layer_streamer is not None:
             with self._layer_streamer.acquire_layer(self.layer_idx) as bank:
                 bank.forward_cpu_io_inplace(
@@ -390,6 +461,7 @@ class MultiHeadMoE(nn.Module):
                     swiglu_limit=self.swiglu_limit,
                     swiglu_bias=self.swiglu_bias,
                     max_activation_bytes=max_activation_bytes,
+                    head_loras=head_loras,
                 )
         elif self._fitq2_bank is not None:
             self._fitq2_bank.forward_cpu_io_inplace(
@@ -406,6 +478,7 @@ class MultiHeadMoE(nn.Module):
                 swiglu_limit=self.swiglu_limit,
                 swiglu_bias=self.swiglu_bias,
                 max_activation_bytes=max_activation_bytes,
+                head_loras=head_loras,
             )
         else:
             # Dense BF16/FP32 reference fallback: process 1 head at a time on exec_device
@@ -419,8 +492,10 @@ class MultiHeadMoE(nn.Module):
             eb = self.router.expert_bias.detach().view(self.num_heads, e_cnt)
             with torch.inference_mode(False), torch.no_grad():
                 for h in range(self.num_heads):
-                    xh = rwh = ebh = yh = None
+                    xh = rwh = ebh = yh = hl_dev = None
                     try:
+                        hl = head_loras.get(h) if head_loras else None
+                        hl_dev = hl.to(exec_device) if hl is not None else None
                         xh = x_heads_cpu[:, h].contiguous().to(device=exec_device)
                         rwh = rw[h].to(device=exec_device)
                         ebh = eb[h].to(device=exec_device)
@@ -450,18 +525,35 @@ class MultiHeadMoE(nn.Module):
                             w13 = self.W_gate_up[base_e + e].to(device=exec_device, dtype=rows_e.dtype)
                             w2 = self.W_down[base_e + e].to(device=exec_device, dtype=rows_e.dtype)
                             gu = torch.matmul(rows_e, w13.t())
+                            if hl_dev is not None and hl_dev.has_w13:
+                                from ..loader.lora import _add_single_2d_lora
+                                for ba in hl_dev.w13_batched:
+                                    _add_single_2d_lora(gu, rows_e, ba.lora_a[e], ba.lora_b[e], ba.scale, ba.out_slice)
+                                sp13 = hl_dev.w13_sparse.get(e)
+                                if sp13:
+                                    for ad in sp13:
+                                        _add_single_2d_lora(gu, rows_e, ad.lora_a, ad.lora_b, ad.scale, ad.out_slice)
                             g_part, u_part = gu.chunk(2, dim=-1)
                             act = swiglu7_pair(
                                 g_part, u_part, alpha=self.swiglu_alpha, limit=self.swiglu_limit, bias=self.swiglu_bias
                             ).to(rows_e.dtype)
-                            y_sorted[st:en] = torch.matmul(act, w2.t()).float()
-                            del w13, w2, gu, g_part, u_part, act
+                            ye = torch.matmul(act, w2.t()).float()
+                            if hl_dev is not None and hl_dev.has_w2:
+                                from ..loader.lora import _add_single_2d_lora
+                                for ba in hl_dev.w2_batched:
+                                    _add_single_2d_lora(ye, act, ba.lora_a[e], ba.lora_b[e], ba.scale, ba.out_slice)
+                                sp2 = hl_dev.w2_sparse.get(e)
+                                if sp2:
+                                    for ad in sp2:
+                                        _add_single_2d_lora(ye, act, ad.lora_a, ad.lora_b, ad.scale, ad.out_slice)
+                            y_sorted[st:en] = ye
+                            del w13, w2, gu, g_part, u_part, act, ye
                         yh = torch.zeros((s_len, d), device=exec_device, dtype=torch.float32)
                         yh.index_add_(0, gather_ids.long(), y_sorted * probs_sorted[:, None])
                         x_heads_cpu[:, h].copy_(yh.to(device="cpu", dtype=x_heads_cpu.dtype))
                         del x_sorted, y_sorted, gather_ids, probs_sorted, offsets
                     finally:
-                        yh = xh = rwh = ebh = None
+                        yh = xh = rwh = ebh = hl_dev = None
         return x_moe_cpu
 
 

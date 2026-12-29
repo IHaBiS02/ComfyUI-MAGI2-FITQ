@@ -192,6 +192,7 @@ def execute_fitq2_head(
     interop: Optional[FitqInterop] = None,
     predecoded_w13: Optional[tuple[torch.Tensor, float, float]] = None,
     predecoded_w2: Optional[tuple[torch.Tensor, float, float]] = None,
+    head_lora: Optional[object] = None,
 ) -> torch.Tensor:
     """Run one routed MoE head (`x_h [S, D]` -> `[S, D]`) using FITQ 2.0 3D banks & head-shared `sign_in`.
 
@@ -264,8 +265,15 @@ def execute_fitq2_head(
         )
     token_chunk = max(1, budget // bytes_per_token)
     out = torch.empty((s_len, d_head), device=x_h.device, dtype=x_h.dtype)
+    hl_dev = None
+    has_lora_w13 = False
+    has_lora_w2 = False
 
     try:
+        if head_lora is not None and (getattr(head_lora, "has_w13", False) or getattr(head_lora, "has_w2", False)):
+            hl_dev = head_lora.to(x_h.device)
+            has_lora_w13 = bool(hl_dev.has_w13)
+            has_lora_w2 = bool(hl_dev.has_w2)
         for t0 in range(0, s_len, token_chunk):
             t1 = min(t0 + token_chunk, s_len)
             xc = x_h[t0:t1]
@@ -304,6 +312,10 @@ def execute_fitq2_head(
                 t_total=routed_total,
             )
             del a13_i8, x13_scale, sum_a13
+            off_list = offsets.tolist() if (has_lora_w13 or has_lora_w2) else None
+            if has_lora_w13:
+                assert hl_dev is not None and off_list is not None
+                hl_dev.apply_w13_inplace(gate_up, xc, gather_ids, off_list)
             g_part, u_part = gate_up.chunk(2, dim=-1)
             hidden = swiglu7_pair(
                 g_part, u_part, alpha=swiglu_alpha, limit=swiglu_limit, bias=swiglu_bias
@@ -313,7 +325,8 @@ def execute_fitq2_head(
             a2_i8, x2_scale, sum_a2 = _quantize_act_head(
                 hidden, head_weights.w2_sign_in, head_weights.rot_in_w2, interop
             )
-            del hidden
+            if not has_lora_w2:
+                del hidden
 
             y_sorted = grouped_int8_gemm(
                 a2_i8,
@@ -329,11 +342,16 @@ def execute_fitq2_head(
                 t_total=routed_total,
             )
             del a2_i8, x2_scale, sum_a2
+            if has_lora_w2:
+                assert hl_dev is not None and off_list is not None
+                hl_dev.apply_w2_inplace(y_sorted, hidden, off_list)
+                del hidden
             chunk_out = torch.zeros((c_len, d_head), device=x_h.device, dtype=torch.float32)
             chunk_out.index_add_(0, gather_ids.long(), y_sorted * probs_sorted[:, None])
             out[t0:t1] = chunk_out.to(x_h.dtype)
             del y_sorted, chunk_out, gather_ids, probs_sorted, offsets
     finally:
+        hl_dev = None
         del w13_s8, w2_s8
     return out
 
@@ -367,6 +385,7 @@ class FITQMHLMoEBank:
         swiglu_limit: float = 7.0,
         swiglu_bias: float = 1.0,
         max_activation_bytes: Optional[int] = None,
+        head_loras: Optional[dict[int, object]] = None,
     ) -> torch.Tensor:
         """Run all `H` independent routing heads (`x_heads [S, H, D]` -> `[S, H, D]`)."""
         s_len, num_heads, d_head = x_heads.shape
@@ -409,6 +428,7 @@ class FITQMHLMoEBank:
                         swiglu_bias=swiglu_bias,
                         max_activation_bytes=max_activation_bytes,
                         interop=self.interop,
+                        head_lora=None if head_loras is None else head_loras.get(h),
                     )
                 finally:
                     hw_dev = None
@@ -463,6 +483,7 @@ class FITQMHLMoEBank:
                         max_activation_bytes=max_activation_bytes,
                         interop=self.interop,
                         predecoded_w13=pre_w13,
+                        head_lora=None if head_loras is None else head_loras.get(h),
                     )
             finally:
                 if staged is not None:
@@ -486,6 +507,7 @@ class FITQMHLMoEBank:
         swiglu_limit: float = 7.0,
         swiglu_bias: float = 1.0,
         max_activation_bytes: int = 256 << 20,
+        head_loras: Optional[dict[int, object]] = None,
     ) -> torch.Tensor:
         """Ultra-low-VRAM synchronous 1-head-at-a-time execution overwriting CPU `x_heads_cpu [S, H, D]` in-place.
 
@@ -529,6 +551,7 @@ class FITQMHLMoEBank:
                         swiglu_bias=swiglu_bias,
                         max_activation_bytes=int(max_activation_bytes),
                         interop=self.interop,
+                        head_lora=None if head_loras is None else head_loras.get(h),
                     )
                     x_heads_cpu[:, h].copy_(yh_dev.to(device="cpu", dtype=x_heads_cpu.dtype))
                 finally:

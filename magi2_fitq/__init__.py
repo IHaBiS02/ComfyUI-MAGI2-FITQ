@@ -15,6 +15,12 @@ from .config import (
     magi2_refiner_config,
 )
 from .fitq_interop import FitqInterop, FitqInteropError, get_fitq_interop
+from .loader.lora import (
+    Magi2LoRAStack,
+    apply_lora_to_handle,
+    load_magi2_lora_file,
+    load_magi2_lora_state_dict,
+)
 
 __all__ = [
     "Magi2Config",
@@ -30,4 +36,8 @@ __all__ = [
     "FitqInterop",
     "FitqInteropError",
     "get_fitq_interop",
+    "Magi2LoRAStack",
+    "load_magi2_lora_state_dict",
+    "load_magi2_lora_file",
+    "apply_lora_to_handle",
 ]

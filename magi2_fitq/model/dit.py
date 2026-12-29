@@ -12,6 +12,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from ..config import Magi2Config
+from ..loader.lora import get_active_lora_stack
 from .attention import LocalAttnSpec, Magi2Attention, validate_local_attn_spec
 from .mhc import (
     AUDIO,
@@ -62,6 +63,9 @@ class Magi2PreAdapter(nn.Module):
         self.video_embedder = nn.Linear(config.video_in_channels, self.width, dtype=torch.float32)
         self.text_embedder = nn.Linear(config.text_in_channels, self.width, dtype=torch.float32)
         self.audio_embedder = nn.Linear(config.audio_in_channels, self.width, dtype=torch.float32)
+        self.video_embedder._lora_path = "pre_adapter.video_embedder"
+        self.text_embedder._lora_path = "pre_adapter.text_embedder"
+        self.audio_embedder._lora_path = "pre_adapter.audio_embedder"
         # Matches SandAI official PreAdapter across all 3 variants:
         # Preview 3072//24=128 (16 bands -> 96ch), Refiner 4096//32=128 (16 bands -> 96ch),
         # Flagship 6144//64=96 (12 bands -> 96ch, leaving head_dim channels 96..127 unrotated).
@@ -77,22 +81,33 @@ class Magi2PreAdapter(nn.Module):
         out_dtype: torch.dtype = torch.bfloat16,
     ) -> torch.Tensor:
         out = torch.zeros((x.shape[0], self.width), dtype=out_dtype, device=x.device)
+        lora_stack = get_active_lora_stack()
         text_rows = (modality == TEXT).nonzero(as_tuple=False).flatten()
         if text_rows.numel() > 0:
             t_w = self.text_embedder.weight.float()
             t_b = None if self.text_embedder.bias is None else self.text_embedder.bias.float()
+            t_lp = getattr(self.text_embedder, "_lora_path", None)
             for r0 in range(0, int(text_rows.numel()), _ADAPTER_TOKEN_CHUNK):
                 r1 = min(r0 + _ADAPTER_TOKEN_CHUNK, int(text_rows.numel()))
-                out[text_rows[r0:r1]] = F.linear(text[r0:r1].float(), t_w, t_b).to(out_dtype)
+                tx = text[r0:r1].float()
+                ty = F.linear(tx, t_w, t_b)
+                if lora_stack is not None and t_lp:
+                    lora_stack.apply_linear_inplace(ty, tx, t_lp)
+                out[text_rows[r0:r1]] = ty.to(out_dtype)
         for mod_id, linear in ((AUDIO, self.audio_embedder), (VIDEO, self.video_embedder)):
             rows = (modality == mod_id).nonzero(as_tuple=False).flatten()
             if rows.numel() > 0:
                 l_w = linear.weight.float()
                 l_b = None if linear.bias is None else linear.bias.float()
+                l_lp = getattr(linear, "_lora_path", None)
                 for r0 in range(0, int(rows.numel()), _ADAPTER_TOKEN_CHUNK):
                     r1 = min(r0 + _ADAPTER_TOKEN_CHUNK, int(rows.numel()))
                     r_idx = rows[r0:r1]
-                    out[r_idx] = F.linear(x[r_idx, : linear.in_features].float(), l_w, l_b).to(out_dtype)
+                    lx = x[r_idx, : linear.in_features].float()
+                    ly = F.linear(lx, l_w, l_b)
+                    if lora_stack is not None and l_lp:
+                        lora_stack.apply_linear_inplace(ly, lx, l_lp)
+                    out[r_idx] = ly.to(out_dtype)
         return out
 
     def forward_activation_offload(
@@ -120,6 +135,7 @@ class Magi2PreAdapter(nn.Module):
         inv_perm_c = ctx.inv_perm.detach().cpu()
         step = max(1, int(chunk_rows))
 
+        lora_stack = get_active_lora_stack()
         with torch.inference_mode(False), torch.no_grad():
             hidden_sorted_cpu = torch.zeros((int(x_c.shape[0]), self.width), dtype=out_dtype, device="cpu")
 
@@ -132,12 +148,16 @@ class Magi2PreAdapter(nn.Module):
                     if self.text_embedder.bias is None
                     else self.text_embedder.bias.detach().to(device="cpu", dtype=torch.float32)
                 )
+                t_lp = getattr(self.text_embedder, "_lora_path", None)
                 for r0 in range(0, int(text_rows.numel()), step):
                     r1 = min(r0 + step, int(text_rows.numel()))
                     dest_sorted = inv_perm_c[text_rows[r0:r1]]
-                    yb = F.linear(text_c[r0:r1].float(), t_w, t_b).to(out_dtype)
-                    hidden_sorted_cpu[dest_sorted] = yb
-                    del yb
+                    tx = text_c[r0:r1].float()
+                    yb = F.linear(tx, t_w, t_b)
+                    if lora_stack is not None and t_lp:
+                        lora_stack.apply_linear_inplace(yb, tx, t_lp)
+                    hidden_sorted_cpu[dest_sorted] = yb.to(out_dtype)
+                    del tx, yb
                 del t_w, t_b
 
             # AUDIO & VIDEO run in bounded FP32 chunks on exec_device with transactional staging.
@@ -147,6 +167,13 @@ class Magi2PreAdapter(nn.Module):
                     continue
                 l_w = None
                 l_b = None
+                l_lp = getattr(linear, "_lora_path", None)
+                l_ctx = (
+                    lora_stack.stage_linear_on_device(l_lp, exec_device)
+                    if (lora_stack is not None and l_lp)
+                    else None
+                )
+                staged_l = l_ctx.__enter__() if l_ctx is not None else None
                 try:
                     l_w = linear.weight.detach().to(device=exec_device, dtype=torch.float32)
                     l_b = (
@@ -158,13 +185,17 @@ class Magi2PreAdapter(nn.Module):
                         r1 = min(r0 + step, int(rows.numel()))
                         r_idx = rows[r0:r1]
                         xb = x_c[r_idx, : linear.in_features].to(device=exec_device, dtype=torch.float32)
-                        yb = F.linear(xb, l_w, l_b).to(device="cpu", dtype=out_dtype)
+                        yb = F.linear(xb, l_w, l_b)
+                        if lora_stack is not None and staged_l:
+                            lora_stack.apply_linear_inplace(yb, xb, l_lp, staged_adapters=staged_l)
                         dest_sorted = inv_perm_c[r_idx]
-                        hidden_sorted_cpu[dest_sorted] = yb
+                        hidden_sorted_cpu[dest_sorted] = yb.to(device="cpu", dtype=out_dtype)
                         del xb, yb
                 finally:
                     l_w = None
                     l_b = None
+                    if l_ctx is not None:
+                        l_ctx.__exit__(None, None, None)
 
             if time_features_cpu is not None and time_features_cpu.shape[-1] > 0:
                 tf_c = time_features_cpu.detach().cpu()
@@ -199,9 +230,12 @@ class Magi2PostAdapter(nn.Module):
             self.final_norm_audio = None
         self.final_linear_video = nn.Linear(width, config.video_in_channels, bias=False, dtype=torch.float32)
         self.final_linear_audio = nn.Linear(width, config.audio_in_channels, bias=False, dtype=torch.float32)
+        self.final_linear_video._lora_path = "post_adapter.final_linear_video"
+        self.final_linear_audio._lora_path = "post_adapter.final_linear_audio"
 
     def forward(self, x: torch.Tensor, modality: torch.Tensor) -> torch.Tensor:
         out = torch.zeros((x.shape[0], self.out_dim), dtype=torch.float32, device=x.device)
+        lora_stack = get_active_lora_stack()
         for mod_id, norm, linear in (
             (VIDEO, self.final_norm_video, self.final_linear_video),
             (AUDIO, self.final_norm_audio, self.final_linear_audio),
@@ -210,6 +244,7 @@ class Magi2PostAdapter(nn.Module):
             if rows.numel() == 0:
                 continue
             l_w = linear.weight.float()
+            l_lp = getattr(linear, "_lora_path", None)
             for r0 in range(0, int(rows.numel()), _ADAPTER_TOKEN_CHUNK):
                 r1 = min(r0 + _ADAPTER_TOKEN_CHUNK, int(rows.numel()))
                 r_idx = rows[r0:r1]
@@ -218,7 +253,11 @@ class Magi2PostAdapter(nn.Module):
                     h_norm = norm(h, [h.shape[0]])
                 else:
                     h_norm = rms_norm(h, None, [], 1e-6, torch.float32)
-                out[r_idx, : linear.out_features] = F.linear(h_norm.float(), l_w)
+                hf = h_norm.float()
+                yb = F.linear(hf, l_w)
+                if lora_stack is not None and l_lp:
+                    lora_stack.apply_linear_inplace(yb, hf, l_lp)
+                out[r_idx, : linear.out_features] = yb
         return out
 
     def forward_activation_offload(
@@ -242,6 +281,7 @@ class Magi2PostAdapter(nn.Module):
         inv_perm_c = ctx.inv_perm.detach().cpu()
         step = max(1, int(chunk_rows))
 
+        lora_stack = get_active_lora_stack()
         with torch.inference_mode(False), torch.no_grad():
             for mod_id, norm, linear in (
                 (VIDEO, self.final_norm_video, self.final_linear_video),
@@ -252,6 +292,13 @@ class Magi2PostAdapter(nn.Module):
                     continue
                 l_w = None
                 n_w = None
+                l_lp = getattr(linear, "_lora_path", None)
+                l_ctx = (
+                    lora_stack.stage_linear_on_device(l_lp, exec_device)
+                    if (lora_stack is not None and l_lp)
+                    else None
+                )
+                staged_l = l_ctx.__enter__() if l_ctx is not None else None
                 try:
                     l_w = linear.weight.detach().to(device=exec_device, dtype=torch.float32)
                     n_w = (
@@ -271,12 +318,17 @@ class Magi2PostAdapter(nn.Module):
                         else:
                             h_norm = rms_norm(hb, None, [], 1e-6, torch.float32)
                         del hb
-                        yb = F.linear(h_norm.float(), l_w)
+                        hf = h_norm.float()
+                        yb = F.linear(hf, l_w)
+                        if lora_stack is not None and staged_l:
+                            lora_stack.apply_linear_inplace(yb, hf, l_lp, staged_adapters=staged_l)
                         out_cpu[r_orig, : linear.out_features] = yb.to(device="cpu", dtype=torch.float32)
-                        del h_norm, yb
+                        del h_norm, hf, yb
                 finally:
                     l_w = None
                     n_w = None
+                    if l_ctx is not None:
+                        l_ctx.__exit__(None, None, None)
         return out_cpu
 
 
@@ -372,6 +424,27 @@ class Magi2TransformerLayer(nn.Module):
         else:
             self.mhc_attn = None
             self.mhc_mlp = None
+
+        lp = f"block.layers.{layer_idx}"
+        self.attention.linear_g._lora_path = f"{lp}.attention.linear_g"
+        self.attention.linear_qkv._lora_path = f"{lp}.attention.linear_qkv"
+        self.attention.linear_proj._lora_path = f"{lp}.attention.linear_proj"
+        if self.is_moe:
+            assert isinstance(self.mlp, Magi2MoELayer)
+            self.mlp.split_linear._lora_path = f"{lp}.mlp.split_linear"
+            self.mlp.merge_linear._lora_path = f"{lp}.mlp.merge_linear"
+            self.mlp.shared_gate_up_proj._lora_path = f"{lp}.mlp.shared_gate_up_proj"
+            self.mlp.shared_down_proj._lora_path = f"{lp}.mlp.shared_down_proj"
+            self.mlp.modality_gate_up_proj._lora_path = f"{lp}.mlp.modality_gate_up_proj"
+            self.mlp.modality_down_proj._lora_path = f"{lp}.mlp.modality_down_proj"
+        else:
+            assert isinstance(self.mlp, Magi2DenseMLP)
+            self.mlp.gate_up_proj._lora_path = f"{lp}.mlp.gate_up_proj"
+            self.mlp.down_proj._lora_path = f"{lp}.mlp.down_proj"
+        if self.mhc_attn is not None:
+            self.mhc_attn.proj._lora_path = f"{lp}.mhc_attn.proj"
+        if self.mhc_mlp is not None:
+            self.mhc_mlp.proj._lora_path = f"{lp}.mhc_mlp.proj"
 
     def mhc_pre_attn(
         self,
@@ -797,6 +870,7 @@ class Magi2Transformer(nn.Module):
                         None if p.sign_out is None else p.sign_out.detach().cpu().clone(),
                         interop=interop,
                         a8_block_size=getattr(p, "a8_block_size", None),
+                        lora_path=getattr(mod, "_lora_path", None) or mod_name,
                     ),
                 )
             )

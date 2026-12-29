@@ -19,6 +19,7 @@ from .config import (
     require_strict_int,
 )
 from .fitq_interop import get_fitq_interop
+from .loader.lora import apply_lora_to_handle
 from .loader.model_loader import Magi2ModelHandle, load_magi2_fitq2_checkpoint
 from .model.audio_vae import Magi2AudioVAE
 from .model.dit import estimate_activation_vram_bytes
@@ -167,6 +168,139 @@ class MAGI2ModelLoader:
             expected_sha256=exp_sha,
         )
         return (handle,)
+
+
+_CUSTOM_LORA_OPTION = "<custom path>"
+
+
+def _list_comfy_loras() -> list[str]:
+    options = [_CUSTOM_LORA_OPTION]
+    try:
+        import folder_paths  # type: ignore
+
+        names = folder_paths.get_filename_list("loras")
+        if names:
+            options.extend(str(n) for n in names)
+    except Exception:
+        pass
+    return options
+
+
+def _resolve_lora_path(lora_name: str, lora_path: str) -> str:
+    explicit = lora_path.strip()
+    if explicit:
+        return explicit
+    selected = lora_name.strip()
+    if not selected or selected == _CUSTOM_LORA_OPTION:
+        raise ValueError(
+            "MAGI2FITQLoRALoader requires either a LoRA selected in `lora_name` or an explicit `lora_path`."
+        )
+    try:
+        import folder_paths  # type: ignore
+
+        resolved = folder_paths.get_full_path("loras", selected)
+        if resolved:
+            return str(resolved)
+    except Exception:
+        pass
+    return selected
+
+
+class MAGI2FITQLoRALoader:
+    """Attach a PEFT/Kohya/ComfyUI LoRA at runtime to a MAGI-2 FITQ 2.0 model without dequantizing base weights."""
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "magi2_model": ("MAGI2_MODEL",),
+                "lora_name": (
+                    _list_comfy_loras(),
+                    {
+                        "default": _CUSTOM_LORA_OPTION,
+                        "tooltip": "Select a .safetensors LoRA from ComfyUI's models/loras folder, or leave '<custom path>' and specify lora_path below.",
+                    },
+                ),
+                "strength_model": (
+                    "FLOAT",
+                    {
+                        "default": 1.0,
+                        "min": -10.0,
+                        "max": 10.0,
+                        "step": 0.05,
+                        "tooltip": "LoRA strength multiplier for core transformer linears (attention, dense MLP, MoE split/merge/shared/modality, adapters).",
+                    },
+                ),
+            },
+            "optional": {
+                "strength_moe": (
+                    "FLOAT",
+                    {
+                        "default": 1.0,
+                        "min": -10.0,
+                        "max": 10.0,
+                        "step": 0.05,
+                        "tooltip": "Separate LoRA strength multiplier for routed MoE expert weights (W_gate_up / W_down).",
+                    },
+                ),
+                "lora_path": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": "Optional explicit path to a .safetensors LoRA file (overrides lora_name when non-empty).",
+                    },
+                ),
+                "strict_keys": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Raise an error if the LoRA checkpoint contains unrecognized module keys.",
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("MAGI2_MODEL",)
+    RETURN_NAMES = ("magi2_model",)
+    FUNCTION = "load_lora"
+    CATEGORY = "MAGI2-FITQ"
+
+    def load_lora(
+        self,
+        magi2_model: Magi2ModelHandle,
+        lora_name: str,
+        strength_model: float,
+        strength_moe: float = 1.0,
+        lora_path: str = "",
+        strict_keys: bool = False,
+    ) -> tuple[Magi2ModelHandle]:
+        sm = float(strength_model)
+        smoe = float(strength_moe)
+        if not math.isfinite(sm) or not math.isfinite(smoe):
+            raise ValueError(
+                f"MAGI2FITQLoRALoader strengths must be finite floats, got strength_model={sm}, strength_moe={smoe}"
+            )
+        if sm == 0.0 and smoe == 0.0:
+            return (magi2_model,)
+        resolved_path = _resolve_lora_path(lora_name, lora_path)
+        patched = apply_lora_to_handle(
+            magi2_model,
+            resolved_path,
+            strength_model=sm,
+            strength_moe=smoe,
+            strict_keys=bool(strict_keys),
+        )
+        if patched.lora_stack is not None:
+            summary = patched.lora_stack.summary()
+            logging.info(
+                "MAGI2FITQLoRALoader applied %s (linear_targets=%d, moe_head_targets=%d, total_mb=%.3f)",
+                resolved_path,
+                summary["linear_targets"],
+                summary["moe_head_targets"],
+                summary["total_mb"],
+            )
+        return (patched,)
 
 
 class MAGI2VideoVAELoader:
@@ -800,6 +934,7 @@ class MAGI2AVDecode:
 NODE_CLASS_MAPPINGS = {
     "MAGI2PlanInfo": MAGI2PlanInfo,
     "MAGI2ModelLoader": MAGI2ModelLoader,
+    "MAGI2FITQLoRALoader": MAGI2FITQLoRALoader,
     "MAGI2VideoVAELoader": MAGI2VideoVAELoader,
     "MAGI2AudioVAELoader": MAGI2AudioVAELoader,
     "MAGI2EmptyAVLatent": MAGI2EmptyAVLatent,
@@ -813,6 +948,7 @@ NODE_CLASS_MAPPINGS = {
 NODE_DISPLAY_NAME_MAPPINGS = {
     "MAGI2PlanInfo": "MAGI-2 FITQ2 Plan & Sizing Info",
     "MAGI2ModelLoader": "MAGI-2 FITQ2 Model Loader (Resident / NVMe)",
+    "MAGI2FITQLoRALoader": "MAGI-2 FITQ2 LoRA Loader (Runtime Bypass)",
     "MAGI2VideoVAELoader": "MAGI-2 Video VAE Loader (Wan2.2 / TurboVAED)",
     "MAGI2AudioVAELoader": "MAGI-2 Audio VAE Loader (StableAudio / EAR-VAE)",
     "MAGI2EmptyAVLatent": "MAGI-2 Empty Audio+Video Latent",
