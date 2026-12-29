@@ -155,6 +155,333 @@ def resolve_encoder_device(
     return dev
 
 
+def _batched_diag_block_inv(u_panel: torch.Tensor, b: int = 16) -> torch.Tensor:
+    """Batched inverses of `b x b` upper-triangular diagonal blocks of `[B, P, P]` -> `[B, P//b, b, b]`."""
+    bsz, p, p2 = u_panel.shape
+    if p != p2 or (p % b) != 0:
+        raise ValueError(f"Panel shape {tuple(u_panel.shape)} must be square and divisible by {b}")
+    nb = p // b
+    ub = u_panel.view(bsz, nb, b, nb, b).diagonal(dim1=1, dim2=3).permute(0, 3, 1, 2).contiguous()
+    eye = torch.eye(b, device=u_panel.device, dtype=u_panel.dtype).expand_as(ub).contiguous()
+    return torch.linalg.solve_triangular(ub, eye, upper=True)
+
+
+@torch.no_grad()
+def _batched_rotated_reverse_cholesky(
+    h_list: list[torch.Tensor],
+    *,
+    damp: float,
+    rot_in: int,
+    sign_in_gpu: Optional[torch.Tensor],
+    gpu: torch.device,
+    interop: FitqInterop,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute `(U_batch [B, K, K], dead_batch [B, K])` on GPU matching `fitq_comfy.quantizer.ldlq.reverse_cholesky`."""
+    bsz = len(h_list)
+    k = int(h_list[0].shape[0])
+    is_fast_fp64 = getattr(interop.ldlq, "_is_fast_fp64_gpu", lambda _d: False)(gpu)
+    use_fp32 = (not is_fast_fp64) and float(damp) >= 1e-3
+    solve_dtype = torch.float32 if use_fp32 else torch.float64
+
+    try:
+        hc = torch.empty((bsz, k, k), dtype=torch.float64, device=gpu)
+        for i, h_mat in enumerate(h_list):
+            hc[i].copy_(h_mat)
+        if not torch.isfinite(hc).all():
+            raise ValueError("Batch Hessian contains non-finite values")
+        hc = (hc + hc.transpose(-1, -2)).mul_(0.5)
+        diag = hc.diagonal(dim1=-2, dim2=-1)
+        dead = diag <= 0
+        live = ~dead
+        if bool(dead.all(dim=1).any()):
+            raise ValueError("Hessian has zero activation energy across all channels")
+        if bool(dead.any()):
+            hc.masked_fill_(dead.unsqueeze(1) | dead.unsqueeze(2), 0.0)
+        mean_live = torch.where(live, diag, 0.0).sum(dim=1) / live.sum(dim=1).clamp_min(1)
+        diag.add_((float(damp) * mean_live).unsqueeze(1))
+        if bool(dead.any()):
+            diag.masked_fill_(dead, 1.0)
+        h_work = hc.to(dtype=solve_dtype) if solve_dtype != torch.float64 else hc
+        del hc
+
+        ctx = interop.ldlq._no_tf32_ctx() if (solve_dtype == torch.float32 and hasattr(interop.ldlq, "_no_tf32_ctx")) else None
+        if ctx is not None:
+            ctx.__enter__()
+        try:
+            if rot_in > 1:
+                h_work = interop.hadamard.rotate_in(h_work.reshape(bsz * k, k), sign_in_gpu, rot_in, dtype=solve_dtype)
+                h_work = h_work.reshape(bsz, k, k).transpose(-1, -2).contiguous()
+                h_work = interop.hadamard.rotate_in(h_work.reshape(bsz * k, k), sign_in_gpu, rot_in, dtype=solve_dtype)
+                h_work = h_work.reshape(bsz, k, k).transpose(-1, -2).contiguous()
+            h_flip = h_work.flip(-2, -1)
+            del h_work
+            chol, info = torch.linalg.cholesky_ex(h_flip, check_errors=False)
+            if bool((info != 0).any()):
+                raise torch.linalg.LinAlgError("Batched Cholesky failed on one or more experts")
+            if solve_dtype == torch.float32:
+                diag_min = float(chol.diagonal(dim1=-2, dim2=-1).abs().min().item())
+                if not math.isfinite(diag_min) or diag_min < 1e-6:
+                    raise torch.linalg.LinAlgError("FP32 Cholesky diagonal near-singular")
+                gen = torch.Generator(device=gpu).manual_seed(0)
+                v_probe = torch.randn((bsz, k, 4), dtype=solve_dtype, device=gpu, generator=gen)
+                lhs = torch.bmm(chol, torch.bmm(chol.transpose(-1, -2), v_probe))
+                rhs = torch.bmm(h_flip, v_probe)
+                rel = (lhs - rhs).flatten(1).norm(dim=1) / rhs.flatten(1).norm(dim=1).clamp_min(1e-12)
+                del lhs, rhs
+                if not bool(torch.isfinite(rel).all()) or float(rel.max().item()) > 1e-3:
+                    raise torch.linalg.LinAlgError(f"FP32 Cholesky residual too high ({float(rel.max().item()):.2e})")
+            else:
+                v_probe = None
+            del h_flip
+            eye = torch.eye(k, dtype=solve_dtype, device=gpu).expand_as(chol)
+            inv = torch.linalg.solve_triangular(chol, eye, upper=False)
+            del eye
+            if solve_dtype == torch.float32 and v_probe is not None:
+                inv_res = (
+                    (torch.bmm(chol, torch.bmm(inv, v_probe)) - v_probe).flatten(1).norm(dim=1)
+                    / v_probe.flatten(1).norm(dim=1).clamp_min(1e-12)
+                )
+                del v_probe
+                if not bool(torch.isfinite(inv_res).all()) or float(inv_res.max().item()) > 1e-3:
+                    raise torch.linalg.LinAlgError(f"FP32 inverse residual too high ({float(inv_res.max().item()):.2e})")
+            del chol
+            u_batch = inv.flip(-2, -1)
+            del inv
+            if not bool(torch.isfinite(u_batch).all()):
+                raise torch.linalg.LinAlgError("Batched reverse_cholesky produced non-finite values")
+            return u_batch.to(torch.float32), dead
+        finally:
+            if ctx is not None:
+                ctx.__exit__(None, None, None)
+    except (torch.cuda.OutOfMemoryError, torch.linalg.LinAlgError, RuntimeError):
+        torch.cuda.empty_cache()
+        u_list: list[torch.Tensor] = []
+        d_list: list[torch.Tensor] = []
+        sign_cpu = None if sign_in_gpu is None else sign_in_gpu.detach().cpu()
+        for h_mat in h_list:
+            u_e, dead_e = interop.ldlq.reverse_cholesky(
+                h_mat, damp, device=gpu, rot_in=rot_in, sign_in=sign_cpu, cholesky_dtype="auto"
+            )
+            if bool(dead_e.all()):
+                raise ValueError("Hessian has zero activation energy across all channels")
+            u_list.append(u_e.to(device=gpu, dtype=torch.float32))
+            d_list.append(dead_e.to(device=gpu))
+        return torch.stack(u_list, dim=0), torch.stack(d_list, dim=0)
+
+
+@torch.no_grad()
+def _quantize_head_bank_batched_cuda(
+    weights_3d: torch.Tensor,
+    *,
+    code: str,
+    rot_in: int,
+    sign_u8: Optional[torch.Tensor],
+    beam: int,
+    starts: int,
+    h_3d: Optional[torch.Tensor],
+    c_3d: Optional[torch.Tensor],
+    hc_provider: Optional[Callable[[int], tuple[Optional[torch.Tensor], Optional[torch.Tensor]]]],
+    gptaq_alpha: float,
+    damp: float,
+    gptaq_damp: float,
+    gptaq_max_rel_shift: float,
+    gpu: torch.device,
+    interop: FitqInterop,
+) -> tuple[torch.Tensor, torch.Tensor, float, float]:
+    """High-throughput batched CUDA encoder for `[E, N, K]` expert banks (both `H=None` and Block LDLQ)."""
+    spec, unit, beam_v, starts_v = interop.encoder._settings(code, None, beam, starts)
+    e_cnt, n_out, k_in = weights_3d.shape
+    streams = torch.empty((e_cnt, n_out // 16, (k_in // 16) * spec.W), dtype=torch.int32)
+    s_row = torch.empty((e_cnt, n_out), dtype=torch.float32)
+
+    has_hessian = hc_provider is not None or h_3d is not None
+    if not has_hessian:
+        # Bit-exact batched H=None path: reshape [B, N, K] -> [B*N, K] into quantize_matrix.
+        bytes_per_exp = max(1, n_out * k_in * 4)
+        batch_e = max(1, min(e_cnt, (128 << 20) // bytes_per_exp))
+        sqnr_sum = 0.0
+        for e0 in range(0, e_cnt, batch_e):
+            e1 = min(e0 + batch_e, e_cnt)
+            bsz = e1 - e0
+            w_flat = weights_3d[e0:e1].reshape(bsz * n_out, k_in).contiguous()
+            q = interop.encoder.quantize_matrix(
+                w_flat,
+                code,
+                H=None,
+                C=None,
+                rot_in=rot_in,
+                rot_out=1,
+                sign_in=sign_u8,
+                beam=beam_v,
+                starts=starts_v,
+                compute_device=gpu,
+                output_device="cpu",
+            )
+            streams[e0:e1] = q.streams.reshape(bsz, n_out // 16, (k_in // 16) * spec.W)
+            s_row[e0:e1] = q.s_row.float().reshape(bsz, n_out)
+            if math.isfinite(q.sqnr_db):
+                sqnr_sum += q.sqnr_db * bsz
+            del w_flat, q
+        return streams, s_row, float(unit), sqnr_sum / max(1, e_cnt)
+
+    # Batched Block LDLQ across `batch_e` experts simultaneously (saturates all SMs on 128-170 SM GPUs!).
+    sign_in_gpu = None if sign_u8 is None else sign_u8.to(device=gpu, non_blocking=False)
+    s_row_min = float(torch.finfo(torch.float32).tiny)
+    s_row_max = float(torch.finfo(torch.float32).max)
+    free_bytes, _ = torch.cuda.mem_get_info(gpu)
+    budget_bytes = min(512 << 20, max(64 << 20, int(free_bytes * 0.35)))
+    # Working matrix [B, N, K] fp32 + U [B, K, K] fp64/fp32 + panel scratch
+    per_exp_bytes = max(1, (n_out * k_in * 8) + (k_in * k_in * 16) + (n_out * 128 * 4))
+    batch_e = max(1, min(e_cnt, 64, budget_bytes // per_exp_bytes))
+
+    sqnr_sum = 0.0
+    panel_size = 128
+    max_tiles_launch = 32768
+
+    for e0 in range(0, e_cnt, batch_e):
+        e1 = min(e0 + batch_e, e_cnt)
+        bsz = e1 - e0
+        h_list: list[Optional[torch.Tensor]] = []
+        c_list: list[Optional[torch.Tensor]] = []
+        for e in range(e0, e1):
+            if hc_provider is not None:
+                h_e, c_e = hc_provider(e)
+            else:
+                h_e = None if h_3d is None else h_3d[e]
+                c_e = None if c_3d is None else c_3d[e]
+            h_list.append(h_e)
+            c_list.append(c_e)
+
+        # If any expert in this slice has H=None (mixed provider), fall back cleanly to per-expert loop.
+        if any(h_e is None for h_e in h_list):
+            for idx_local, e in enumerate(range(e0, e1)):
+                q = interop.encoder.quantize_matrix(
+                    weights_3d[e],
+                    code,
+                    H=h_list[idx_local],
+                    C=c_list[idx_local],
+                    rot_in=rot_in,
+                    rot_out=1,
+                    sign_in=sign_u8,
+                    beam=beam_v,
+                    starts=starts_v,
+                    damp=damp,
+                    gptaq_alpha=gptaq_alpha,
+                    gptaq_damp=gptaq_damp,
+                    gptaq_max_rel_shift=gptaq_max_rel_shift,
+                    compute_device=gpu,
+                    output_device="cpu",
+                )
+                streams[e] = q.streams
+                s_row[e] = q.s_row.float()
+                if math.isfinite(q.sqnr_db):
+                    sqnr_sum += q.sqnr_db
+            del h_list, c_list
+            continue
+
+        # Optional GPTAQ asymmetric shift when alpha > 0 and C is provided (skipped for pure LDLQ alpha == 0).
+        w_src_batch = torch.empty((bsz, n_out, k_in), dtype=torch.float32, device=gpu)
+        for i in range(bsz):
+            c_i = c_list[i]
+            if c_i is not None and gptaq_alpha > 0.0:
+                w_shifted = interop.ldlq.asymmetric_target_shift(
+                    weights_3d[e0 + i],
+                    h_list[i],
+                    c_i,
+                    damp=damp if gptaq_damp is None else gptaq_damp,
+                    alpha=gptaq_alpha,
+                    max_rel_shift=gptaq_max_rel_shift,
+                    device=gpu,
+                )
+                w_src_batch[i].copy_(w_shifted.to(device=gpu, dtype=torch.float32))
+                del w_shifted
+            else:
+                w_src_batch[i].copy_(weights_3d[e0 + i].to(device=gpu, dtype=torch.float32))
+
+        u_batch, dead_batch = _batched_rotated_reverse_cholesky(
+            [h_e for h_e in h_list if h_e is not None],
+            damp=damp,
+            rot_in=rot_in,
+            sign_in_gpu=sign_in_gpu,
+            gpu=gpu,
+            interop=interop,
+        )
+        del h_list, c_list
+
+        # Mask dead channels & apply head-shared input Hadamard rotation in one batched call.
+        if bool(dead_batch.any()):
+            work_in = w_src_batch.masked_fill(dead_batch[:, None, :], 0.0)
+        else:
+            work_in = w_src_batch
+        work = interop.hadamard.rotate_weight(
+            work_in.reshape(bsz * n_out, k_in), sign_in_gpu, rot_in, None, 1
+        ).reshape(bsz, n_out, k_in)
+        if not bool(torch.isfinite(work).all()):
+            raise ValueError("W must produce finite rotated weights")
+        # Save unmasked rotated reference energy for SQNR reporting (matches encoder.py).
+        if bool(dead_batch.any()):
+            ref_rot = interop.hadamard.rotate_weight(
+                w_src_batch.reshape(bsz * n_out, k_in), sign_in_gpu, rot_in, None, 1
+            ).reshape(bsz, n_out, k_in)
+        else:
+            ref_rot = work.clone()
+        del w_src_batch, work_in, dead_batch
+
+        rms = torch.linalg.vector_norm(work, dim=2) / math.sqrt(k_in)
+        s_row_gpu = rms.clamp(s_row_min, s_row_max)  # [B, N] fp32
+        s_row_col = s_row_gpu.unsqueeze(2)           # [B, N, 1]
+        packed_gpu = torch.empty((bsz, n_out // 16, k_in // 16, spec.W), device=gpu, dtype=torch.int32)
+        sig_e = ref_rot.double().square().sum(dim=(1, 2))
+        err_e = torch.zeros((bsz,), device=gpu, dtype=torch.float64)
+
+        for first in range(0, k_in, panel_size):
+            end = min(first + panel_size, k_in)
+            p_len = end - first
+            coeffs = u_batch[:, first:end, first:end].contiguous()
+            diag_inv = _batched_diag_block_inv(coeffs, 16)
+            errors = torch.empty((bsz, n_out, p_len), device=gpu, dtype=torch.float32)
+
+            for b_idx, col in enumerate(range(first, end, 16)):
+                j = col - first
+                block = work[:, :, col : col + 16]
+                norm_tiles = (block / s_row_col).reshape(bsz * (n_out // 16), 256).contiguous()
+                n_tiles = norm_tiles.shape[0]
+                if n_tiles <= max_tiles_launch:
+                    st_b, q_b = interop.encoder.encode_tiles(spec, norm_tiles, unit, beam_v, starts=starts_v)
+                else:
+                    st_b = torch.empty((n_tiles, spec.W), device=gpu, dtype=torch.int32)
+                    q_b = torch.empty((n_tiles, 256), device=gpu, dtype=torch.uint8)
+                    for t0 in range(0, n_tiles, max_tiles_launch):
+                        t1 = min(t0 + max_tiles_launch, n_tiles)
+                        st_b[t0:t1], q_b[t0:t1] = interop.encoder.encode_tiles(
+                            spec, norm_tiles[t0:t1], unit, beam_v, starts=starts_v
+                        )
+                packed_gpu[:, :, col // 16, :] = st_b.reshape(bsz, n_out // 16, spec.W)
+                q_block = (q_b.reshape(bsz, n_out, 16).float() - spec.centre) * unit * s_row_col
+                err_e.add_((ref_rot[:, :, col : col + 16] - q_block).double().square().sum(dim=(1, 2)))
+                residual = block - q_block
+                error = torch.bmm(residual, diag_inv[:, b_idx])
+                errors[:, :, j : j + 16] = error
+                if col + 16 < end:
+                    work[:, :, col + 16 : end].baddbmm_(error, coeffs[:, j : j + 16, j + 16 :], alpha=-1.0)
+                del norm_tiles, st_b, q_b, q_block, residual, error
+
+            if end < k_in:
+                work[:, :, end:].baddbmm_(errors, u_batch[:, first:end, end:], alpha=-1.0)
+            del coeffs, diag_inv, errors
+
+        streams[e0:e1] = packed_gpu.flatten(2).to("cpu")
+        s_row[e0:e1] = s_row_gpu.to("cpu")
+        sig_cpu = sig_e.cpu().tolist()
+        err_cpu = err_e.cpu().tolist()
+        for sv, ev in zip(sig_cpu, err_cpu):
+            if sv > 0.0 and ev > 0.0:
+                sqnr_sum += -10.0 * math.log10(ev / sv)
+        del work, ref_rot, u_batch, s_row_gpu, s_row_col, packed_gpu, sig_e, err_e
+
+    return streams, s_row, float(unit), sqnr_sum / max(1, e_cnt)
+
+
 @torch.no_grad()
 def quantize_head_projection_bank(
     weights_3d: torch.Tensor,
@@ -175,12 +502,15 @@ def quantize_head_projection_bank(
     gptaq_max_rel_shift: float = 0.35,
     compute_device: Optional[torch.device | str] = None,
     allow_cpu_encoder: bool = False,
+    use_batched_cuda: bool = True,
     interop: Optional[FitqInterop] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], float, int, float]:
     """Quantize one 3D expert bank (`w13` or `w2`, shape `[E, N, K]`) with head-shared `sign_in`.
 
     Supports either precomputed 3D `(h_3d, c_3d)` or a streaming per-expert callback
     `hc_provider(e) -> (H_e, C_e)` so peak Hessian RAM is O(K^2) (~64 MiB) instead of O(E*K^2) (32 GiB).
+    When running on SM80+ CUDA with `e_cnt > 1` and `use_batched_cuda=True`, uses GPU-batched
+    multi-expert encoding (both `H=None` and exact panel Block LDLQ) to saturate wide GPUs.
     """
     interop = interop or get_fitq_interop()
     if not interop.spec.is_v2_code(code):
@@ -193,6 +523,43 @@ def quantize_head_projection_bank(
     sign_u8 = None if sign_in is None else sign_in.view(torch.uint8)
 
     spec = interop.spec._spec(code)
+
+    # Fast batched GPU path when running real CUDA FITQ 2.0 encoder on multiple experts.
+    gpu_target: Optional[torch.device] = None
+    if use_batched_cuda and not allow_cpu_encoder and e_cnt > 1:
+        if enc_dev is not None and enc_dev.type == "cuda":
+            gpu_target = enc_dev
+        elif enc_dev is None and torch.cuda.is_available():
+            gpu_target = torch.device("cuda", torch.cuda.current_device())
+        if (
+            gpu_target is not None
+            and hasattr(interop, "cuda_rt")
+            and hasattr(interop.cuda_rt, "is_v2_encoder_runtime_available")
+            and interop.cuda_rt.is_v2_encoder_runtime_available(gpu_target)
+            and hasattr(interop.encoder, "_settings")
+            and hasattr(interop.encoder, "encode_tiles")
+            and hasattr(interop, "hadamard")
+            and hasattr(interop, "ldlq")
+        ):
+            streams, s_row, unit_final, mean_sqnr = _quantize_head_bank_batched_cuda(
+                weights_3d,
+                code=code,
+                rot_in=rot_in,
+                sign_u8=sign_u8,
+                beam=beam,
+                starts=starts,
+                h_3d=h_3d,
+                c_3d=c_3d,
+                hc_provider=hc_provider,
+                gptaq_alpha=gptaq_alpha,
+                damp=damp,
+                gptaq_damp=gptaq_damp,
+                gptaq_max_rel_shift=gptaq_max_rel_shift,
+                gpu=gpu_target,
+                interop=interop,
+            )
+            return streams, s_row, sign_in, unit_final, rot_in, mean_sqnr
+
     streams = torch.empty((e_cnt, n_out // 16, (k_in // 16) * spec.W), dtype=torch.int32)
     s_row = torch.empty((e_cnt, n_out), dtype=torch.float32)
 

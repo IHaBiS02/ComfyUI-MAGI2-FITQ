@@ -342,6 +342,33 @@ def capture_layer_inputs(
     return captured, y_out_list, moe_in_list, merge_in_list
 
 
+def compute_linear_hessian_only(
+    q_inputs: list[torch.Tensor],
+    *,
+    row_chunk: int = 4096,
+) -> torch.Tensor:
+    """Compute normalized `H = (1/N) X_q^T X_q` (FP64) for pure Block LDLQ (`gptaq_alpha == 0`)."""
+    if not q_inputs:
+        raise ValueError("Empty input list for compute_linear_hessian_only")
+    k = int(q_inputs[0].shape[-1])
+    h_sum = torch.zeros((k, k), dtype=torch.float64)
+    n_tok = 0
+    step = max(1, int(row_chunk))
+    for xq in q_inputs:
+        rows = int(xq.shape[0])
+        if rows == 0:
+            continue
+        for r0 in range(0, rows, step):
+            r1 = min(r0 + step, rows)
+            xq_d = xq[r0:r1].double()
+            h_sum.add_(xq_d.t() @ xq_d)
+            del xq_d
+        n_tok += rows
+    if n_tok <= 0:
+        return torch.eye(k, dtype=torch.float64)
+    return h_sum * (1.0 / float(n_tok))
+
+
 def compute_linear_stats_from_pairs(
     fp_inputs: list[torch.Tensor],
     q_inputs: list[torch.Tensor],
@@ -608,6 +635,73 @@ def replay_causal_w2_head_hessian_only(
                 h_head_w2.add_((act_q_d.t() @ act_q_d).cpu())
                 del xq_rows, act_q, act_q_d
     return h_head_w2
+
+
+@torch.no_grad()
+def compute_causal_w2_expert_h_only_streamed(
+    moe_in_q_list: list[torch.Tensor],
+    routed_indices: list[tuple[torch.Tensor, torch.Tensor]],
+    *,
+    head_idx: int,
+    expert_idx: int,
+    num_heads: int,
+    d_head: int,
+    d_expert: int,
+    w13_s8_e: torch.Tensor,
+    eff13_e: torch.Tensor,
+    raw_eff13_e: torch.Tensor,
+    rc13: float,
+    sign13_dev: Optional[torch.Tensor],
+    w13_rot_in: int,
+    h_head_w2_norm: torch.Tensor,
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+    swiglu_bias: float = 1.0,
+    replay_dtype: torch.dtype = torch.bfloat16,
+    min_tokens_shrink: float = 64.0,
+    max_activation_bytes: int = 128 << 20,
+    device: torch.device | str = "cpu",
+    interop: Optional[FitqInterop] = None,
+) -> torch.Tensor:
+    """Pure-LDLQ (`gptaq_alpha == 0`) causal `H_w2` for ONE expert without BF16 teacher W13 replay."""
+    interop = interop or get_fitq_interop()
+    dev = torch.device(device)
+    bytes_per_row = max(1, (8 * d_expert * 4) + (d_expert * 8))
+    row_chunk = max(1, min(4096, int(max_activation_bytes) // bytes_per_row))
+    h_sum = torch.zeros((d_expert, d_expert), dtype=torch.float64)
+    n_e = 0
+    for mi_q, (gather_c, offsets_c) in zip(moe_in_q_list, routed_indices):
+        st = int(offsets_c[expert_idx].item())
+        en = int(offsets_c[expert_idx + 1].item())
+        if en <= st:
+            continue
+        xq_h = mi_q.view(-1, num_heads, d_head)[:, head_idx]
+        for r0 in range(st, en, row_chunk):
+            r1 = min(r0 + row_chunk, en)
+            idx = gather_c[r0:r1].long()
+            xq_rows = xq_h.index_select(0, idx).to(device=dev)
+            act_q = _replay_student_w13_expert_rows(
+                xq_rows,
+                w13_s8_e=w13_s8_e,
+                eff13_e=eff13_e,
+                raw_eff13_e=raw_eff13_e,
+                rc13=rc13,
+                sign13_dev=sign13_dev,
+                w13_rot_in=w13_rot_in,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_limit=swiglu_limit,
+                swiglu_bias=swiglu_bias,
+                replay_dtype=replay_dtype,
+                interop=interop,
+            )
+            act_q_d = act_q.double()
+            h_sum.add_((act_q_d.t() @ act_q_d).cpu())
+            n_e += r1 - r0
+            del xq_rows, act_q, act_q_d
+    h_eff, _ = shrink_single_expert_hessian(
+        h_sum, None, float(n_e), h_head_w2_norm, min_tokens=min_tokens_shrink
+    )
+    return h_eff
 
 
 @torch.no_grad()
@@ -975,6 +1069,8 @@ def quantize_moe_layer_sequential_gptaq(
     precomputed_moe_in_q_list: Optional[list[torch.Tensor]] = None,
     propagate_samples: bool = True,
     quant_head_fn: Optional[Callable[..., tuple[Fitq2HeadWeights, dict[str, float]]]] = None,
+    sensitivity_collector: Optional[dict[str, dict]] = None,
+    sensitivity_beam: int = 16,
     interop: Optional[FitqInterop] = None,
 ) -> tuple[list[Fitq2HeadWeights], list[Block0CalibrationSample], list[Block0CalibrationSample], dict[str, float]]:
     """Run one MoE layer of Block-Wise Sequential GPTAQ streaming ONE head and ONE expert Hessian at a time.
@@ -1001,7 +1097,11 @@ def quantize_moe_layer_sequential_gptaq(
     d_head = moe.d_head
     d_expert = moe.d_expert
 
-    if precomputed_y_fp_list is not None and precomputed_moe_in_fp_list is not None:
+    pure_ldlq = (float(gptaq_alpha) == 0.0) and (quant_head_fn is None)
+    if pure_ldlq:
+        y_fp_list = []
+        moe_in_fp_list = []
+    elif precomputed_y_fp_list is not None and precomputed_moe_in_fp_list is not None:
         y_fp_list = precomputed_y_fp_list
         moe_in_fp_list = precomputed_moe_in_fp_list
     else:
@@ -1022,6 +1122,10 @@ def quantize_moe_layer_sequential_gptaq(
     sqnr13_vals: list[float] = []
     sqnr2_vals: list[float] = []
     dead_experts_total = 0
+    sens_w13_weights: list[torch.Tensor] = []
+    sens_w13_hessians: list[Optional[torch.Tensor]] = []
+    sens_w2_weights: list[torch.Tensor] = []
+    sens_w2_hessians: list[Optional[torch.Tensor]] = []
 
     for h in range(h_cnt):
         if head_loader_fn is not None:
@@ -1121,30 +1225,45 @@ def quantize_moe_layer_sequential_gptaq(
             continue
 
         # Production causal expert-streamed path: O(K^2) RAM per expert, ZERO retained W2 activations!
-        def _w13_hc_provider(e_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        def _w13_hc_provider(e_idx: int) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
             h_sum = torch.zeros((d_head, d_head), dtype=torch.float64)
-            c_sum = torch.zeros((d_head, d_head), dtype=torch.float64)
+            c_sum = None if pure_ldlq else torch.zeros((d_head, d_head), dtype=torch.float64)
             n_e = 0
-            for mi_fp, mi_q, (gather_c, offsets_c) in zip(moe_in_fp_list, moe_in_q_list, routed):
-                st_i = int(offsets_c[e_idx].item())
-                en_i = int(offsets_c[e_idx + 1].item())
-                if en_i <= st_i:
-                    continue
-                xf_h = mi_fp.view(-1, h_cnt, d_head)[:, h]
-                xq_h = mi_q.view(-1, h_cnt, d_head)[:, h]
-                for r0 in range(st_i, en_i, 4096):
-                    r1 = min(r0 + 4096, en_i)
-                    idx = gather_c[r0:r1].long()
-                    xq_e = xq_h.index_select(0, idx).double()
-                    xf_e = xf_h.index_select(0, idx).double()
-                    h_sum.add_(xq_e.t() @ xq_e)
-                    c_sum.add_((xf_e - xq_e).t() @ xq_e)
-                    del xq_e, xf_e
-                n_e += en_i - st_i
+            if pure_ldlq:
+                for mi_q, (gather_c, offsets_c) in zip(moe_in_q_list, routed):
+                    st_i = int(offsets_c[e_idx].item())
+                    en_i = int(offsets_c[e_idx + 1].item())
+                    if en_i <= st_i:
+                        continue
+                    xq_h = mi_q.view(-1, h_cnt, d_head)[:, h]
+                    for r0 in range(st_i, en_i, 4096):
+                        r1 = min(r0 + 4096, en_i)
+                        idx = gather_c[r0:r1].long()
+                        xq_e = xq_h.index_select(0, idx).double()
+                        h_sum.add_(xq_e.t() @ xq_e)
+                        del xq_e
+                    n_e += en_i - st_i
+            else:
+                assert c_sum is not None
+                for mi_fp, mi_q, (gather_c, offsets_c) in zip(moe_in_fp_list, moe_in_q_list, routed):
+                    st_i = int(offsets_c[e_idx].item())
+                    en_i = int(offsets_c[e_idx + 1].item())
+                    if en_i <= st_i:
+                        continue
+                    xf_h = mi_fp.view(-1, h_cnt, d_head)[:, h]
+                    xq_h = mi_q.view(-1, h_cnt, d_head)[:, h]
+                    for r0 in range(st_i, en_i, 4096):
+                        r1 = min(r0 + 4096, en_i)
+                        idx = gather_c[r0:r1].long()
+                        xq_e = xq_h.index_select(0, idx).double()
+                        xf_e = xf_h.index_select(0, idx).double()
+                        h_sum.add_(xq_e.t() @ xq_e)
+                        c_sum.add_((xf_e - xq_e).t() @ xq_e)
+                        del xq_e, xf_e
+                    n_e += en_i - st_i
             he, ce = shrink_single_expert_hessian(
                 h_sum, c_sum, float(n_e), h_head_13_norm, min_tokens=min_tokens_shrink
             )
-            assert ce is not None
             return he, ce
 
         # Step 1: Quantize W13 first!
@@ -1201,8 +1320,33 @@ def quantize_moe_layer_sequential_gptaq(
                 )
                 h_head_w2_norm = _normalize_head_hessian(h_head_w2, float(counts.sum().item()))
 
-                def _w2_hc_provider(e_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+                def _w2_hc_provider(e_idx: int) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
                     assert w13_s8 is not None
+                    if pure_ldlq:
+                        he2 = compute_causal_w2_expert_h_only_streamed(
+                            moe_in_q_list,
+                            routed,
+                            head_idx=h,
+                            expert_idx=e_idx,
+                            num_heads=h_cnt,
+                            d_head=d_head,
+                            d_expert=d_expert,
+                            w13_s8_e=w13_s8[e_idx],
+                            eff13_e=eff13[e_idx],
+                            raw_eff13_e=raw_eff13[e_idx],
+                            rc13=rc13,
+                            sign13_dev=sign13_dev,
+                            w13_rot_in=rot13,
+                            h_head_w2_norm=h_head_w2_norm,
+                            swiglu_alpha=moe.swiglu_alpha,
+                            swiglu_limit=moe.swiglu_limit,
+                            swiglu_bias=moe.swiglu_bias,
+                            replay_dtype=comp_dtype,
+                            min_tokens_shrink=min_tokens_shrink,
+                            device=dev,
+                            interop=interop,
+                        )
+                        return he2, None
                     return compute_causal_w2_expert_hc_streamed(
                         moe_in_fp_list,
                         moe_in_q_list,
@@ -1249,6 +1393,18 @@ def quantize_moe_layer_sequential_gptaq(
                 allow_cpu_encoder=allow_cpu_encoder,
                 interop=interop,
             )
+            if sensitivity_collector is not None:
+                # Pick highest-traffic expert in this head for exact H-weighted 2-point sensitivity probing.
+                top_e = int(torch.argmax(counts).item()) if int(counts.sum().item()) > 0 else 0
+                h13_probe, _ = _w13_hc_provider(top_e)
+                sens_w13_weights.append(w13_h[top_e].detach().cpu())
+                sens_w13_hessians.append(h13_probe.detach().cpu())
+                sens_w2_weights.append(w2_h[top_e].detach().cpu())
+                if w2_provider is not None:
+                    h2_probe, _ = w2_provider(top_e)
+                    sens_w2_hessians.append(None if h2_probe is None else h2_probe.detach().cpu())
+                else:
+                    sens_w2_hessians.append(None)
         finally:
             if w13_s8 is not None:
                 del w13_s8
@@ -1271,13 +1427,43 @@ def quantize_moe_layer_sequential_gptaq(
         sqnr2_vals.append(sq2)
         del routed, w13_h, w2_h
 
+    if sensitivity_collector is not None and sens_w13_weights:
+        from .sensitivity_bpw import moe_bank_code_key, probe_moe_bank_sensitivity
+
+        probe_dev = enc_dev if enc_dev is not None else dev
+        sensitivity_collector[moe_bank_code_key(layer.layer_idx, "w13")] = probe_moe_bank_sensitivity(
+            sens_w13_weights,
+            sens_w13_hessians,
+            total_heads=h_cnt,
+            total_experts=e_cnt,
+            n_out=2 * d_expert,
+            k_in=d_head,
+            rot_in_max=rot_in_max,
+            beam=sensitivity_beam,
+            device=probe_dev,
+            interop=interop,
+        )
+        sensitivity_collector[moe_bank_code_key(layer.layer_idx, "w2")] = probe_moe_bank_sensitivity(
+            sens_w2_weights,
+            sens_w2_hessians,
+            total_heads=h_cnt,
+            total_experts=e_cnt,
+            n_out=d_head,
+            k_in=d_expert,
+            rot_in_max=rot_in_max,
+            beam=sensitivity_beam,
+            device=probe_dev,
+            interop=interop,
+        )
+        del sens_w13_weights, sens_w13_hessians, sens_w2_weights, sens_w2_hessians
+
     bank = FITQMHLMoEBank(heads_out, head_buffer_slots=1, interop=interop)
     moe.attach_fitq2_bank(bank)
 
     next_fp: list[Block0CalibrationSample] = []
     next_q: list[Block0CalibrationSample] = []
     if propagate_samples:
-        for s_fp, s_q, y_fp in zip(samples_fp, samples_q, y_fp_list):
+        for idx_s, s_q in enumerate(samples_q):
             ctx_q = s_q.make_ctx(dev)
             y_q = layer(
                 s_q.hidden.to(device=dev, dtype=comp_dtype),
@@ -1285,17 +1471,6 @@ def quantize_moe_layer_sequential_gptaq(
                 ctx_q,
                 local_attn_spec=s_q.local_attn_spec,
             ).detach().cpu()
-            next_fp.append(
-                Block0CalibrationSample(
-                    y_fp,
-                    s_fp.rope,
-                    s_fp.modality,
-                    s_fp.valid,
-                    s_fp.sigma_video,
-                    s_fp.sigma_audio,
-                    local_attn_spec=s_fp.local_attn_spec,
-                )
-            )
             next_q.append(
                 Block0CalibrationSample(
                     y_q,
@@ -1307,6 +1482,20 @@ def quantize_moe_layer_sequential_gptaq(
                     local_attn_spec=s_q.local_attn_spec,
                 )
             )
+            if not pure_ldlq:
+                s_fp = samples_fp[idx_s]
+                y_fp = y_fp_list[idx_s]
+                next_fp.append(
+                    Block0CalibrationSample(
+                        y_fp,
+                        s_fp.rope,
+                        s_fp.modality,
+                        s_fp.valid,
+                        s_fp.sigma_video,
+                        s_fp.sigma_audio,
+                        local_attn_spec=s_fp.local_attn_spec,
+                    )
+                )
 
     metrics = {
         "layer_idx": float(layer.layer_idx),

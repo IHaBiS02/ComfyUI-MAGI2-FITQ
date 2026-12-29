@@ -199,6 +199,71 @@ class TestQuantizerAndNodes(unittest.TestCase):
         self.assertTrue(torch.isfinite(sampled["video"]).all())
         self.assertTrue(torch.isfinite(sampled["audio"]).all())
 
+    def test_batched_diag_block_inv_and_fitq2_target_bpw_solver_cpu(self):
+        from magi2_fitq.fitq_interop import get_fitq_interop
+        from magi2_fitq.quantizer.head_ldlq import _batched_diag_block_inv
+        from magi2_fitq.quantizer.sensitivity_bpw import (
+            ZERO_CENTRE_V2_BUDGET_CODES,
+            moe_bank_code_key,
+            solve_magi2_fitq2_code_map,
+        )
+
+        # 1. Verify batched 16x16 upper-triangular block inverse matches comfyui-fitq scalar helper exactly.
+        torch.manual_seed(7)
+        interop = get_fitq_interop()
+        bsz, p = 4, 64
+        u_batch = torch.triu(torch.randn(bsz, p, p, dtype=torch.float32) * 0.1) + torch.eye(p).unsqueeze(0)
+        got = _batched_diag_block_inv(u_batch, 16)
+        for i in range(bsz):
+            ref = interop.ldlq._diag_block_inv(u_batch[i], 16)
+            self.assertTrue(torch.allclose(got[i], ref, atol=1e-5, rtol=1e-5))
+
+        # 2. Verify FITQ 2.0 2.25 bpw solver hits exact byte budget and uses zero-centre codes.
+        stats = {}
+        for l_idx in range(2, 10):
+            # Core linears (small param count, higher sensitivity)
+            stats[f"block.layers.{l_idx}.attention.linear_qkv.weight"] = {
+                "numel": 9216 * 3072,
+                "shape": [9216, 3072],
+                "rot_in": 1024,
+                "rot_out": 1,
+                "err_low": 0.08 + 0.01 * l_idx,
+                "err_high": 0.002,
+                "sensitivity": 0.078 + 0.01 * l_idx,
+                "low_code": "fq1p75",
+                "high_code": "fq4p5",
+            }
+            # MoE banks (exact full-layer scaled rows)
+            stats[moe_bank_code_key(l_idx, "w13")] = {
+                "numel": 12 * 256 * 2560 * 256,
+                "shape": [12 * 256 * 2560, 256],
+                "rot_in": 256,
+                "rot_out": 1,
+                "err_low": 0.05 + 0.004 * (9 - l_idx),
+                "err_high": 0.004,
+                "sensitivity": 0.046 + 0.004 * (9 - l_idx),
+                "low_code": "fq1p75",
+                "high_code": "fq4",
+            }
+            stats[moe_bank_code_key(l_idx, "w2")] = {
+                "numel": 12 * 256 * 256 * 1280,
+                "shape": [12 * 256 * 256, 1280],
+                "rot_in": 256,
+                "rot_out": 1,
+                "err_low": 0.07 + 0.005 * (9 - l_idx),
+                "err_high": 0.004,
+                "sensitivity": 0.066 + 0.005 * (9 - l_idx),
+                "low_code": "fq1p75",
+                "high_code": "fq4",
+            }
+        code_map, summary = solve_magi2_fitq2_code_map(stats, target_bpw=2.25)
+        self.assertEqual(set(code_map.keys()), set(stats.keys()))
+        for k_name, code in code_map.items():
+            self.assertIn(code, ZERO_CENTRE_V2_BUDGET_CODES)
+            self.assertTrue(interop.is_zero_centre_v2_code(code), f"{k_name} got non-zero-centre {code}")
+        self.assertLessEqual(float(summary["achieved_bpw"]), 2.25 + 1e-4)
+        self.assertGreater(float(summary["achieved_bpw"]), 2.15)
+
 
 if __name__ == "__main__":
     unittest.main()

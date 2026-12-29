@@ -21,6 +21,7 @@ from magi2_fitq.quantizer.quantize_magi2 import (
     estimate_quantized_plan,
     quantize_magi2_checkpoint,
 )
+from magi2_fitq.quantizer.sensitivity_bpw import load_code_map_json
 
 
 def main() -> None:
@@ -32,6 +33,12 @@ def main() -> None:
                     help="Variant for zero-download --plan-only estimation")
     ap.add_argument("--preset", choices=tuple(QUANT_PRESETS.keys()), default="balanced")
     ap.add_argument("--expert-code", default=None, help="Override routed expert FITQ 2.0 code (e.g., fq2p5, fq3)")
+    ap.add_argument("--code-map", type=Path, default=None,
+                    help="Optional JSON mapping core linear / MoE bank keys to per-layer FITQ 2.0 codes (e.g., from solve_magi2_bpw.py)")
+    ap.add_argument("--save-sensitivity", type=Path, default=None,
+                    help="Save measured FITQ 2.0 2-point sensitivity stats JSON during quantization")
+    ap.add_argument("--core-beam", type=int, default=None, help="Optional override for core linear Viterbi beam width")
+    ap.add_argument("--expert-beam", type=int, default=None, help="Optional override for MoE expert Viterbi beam width")
     ap.add_argument("--rot-in-max", type=int, default=1024)
     ap.add_argument("--starts", type=int, choices=(1, 2, 4), default=1)
     ap.add_argument("--calib-samples", type=Path, default=None,
@@ -72,11 +79,16 @@ def main() -> None:
     if not args.dry_run and args.out is None:
         ap.error("--out is required unless --dry-run is set")
 
+    loaded_code_map = load_code_map_json(args.code_map) if args.code_map is not None else None
     result = quantize_magi2_checkpoint(
         args.source,
         args.out or (args.source.parent / f"{args.source.name}-fitq2"),
         preset_name=args.preset,
         expert_code=args.expert_code,
+        code_map=loaded_code_map,
+        save_sensitivity_path=args.save_sensitivity,
+        core_beam=args.core_beam,
+        expert_beam=args.expert_beam,
         rot_in_max=args.rot_in_max,
         starts=args.starts,
         compute_device=args.device,

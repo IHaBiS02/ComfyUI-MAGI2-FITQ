@@ -58,11 +58,18 @@ from .gptaq_driver import (
     _infer_layer_dtype,
     _move_layer_core_to_device,
     capture_layer_inputs,
+    compute_linear_hessian_only,
     compute_linear_stats_from_pairs,
     extract_moe_inputs_for_samples,
     quantize_moe_layer_sequential_gptaq,
 )
 from .head_ldlq import quantize_head_expert_bank, resolve_encoder_device, select_rot_in
+from .sensitivity_bpw import (
+    load_code_map_json,
+    moe_bank_code_key,
+    probe_core_linear_sensitivity,
+    probe_moe_bank_sensitivity,
+)
 
 PresetName = Literal["quality", "balanced", "compact", "ultra"]
 
@@ -91,6 +98,8 @@ def select_core_linear_code(
     shape: tuple[int, ...],
     config: Magi2Config,
     preset: Magi2QuantPreset,
+    *,
+    code_map: Optional[Mapping[str, str]] = None,
 ) -> Optional[str]:
     """Return FITQ 2.0 code for a 2D core linear, or None to preserve exact BF16/FP32."""
     if is_protected_non_quant_key(canon_key):
@@ -108,6 +117,8 @@ def select_core_linear_code(
         return None
     if layer_idx in config.mm_layers or local.startswith("mlp.modality_"):
         return None
+    if code_map is not None and canon_key in code_map:
+        return str(code_map[canon_key])
     if local.startswith("attention."):
         return preset.attn_code
     return preset.core_code
@@ -1166,6 +1177,8 @@ def _load_calibration_bundle(
         t_list = list(payload["text_feat"])
         fps = payload.get("fps")
         audio_latent_fps = payload.get("audio_latent_fps")
+        if payload.get("sigmas") is not None:
+            sigmas = tuple(float(x) for x in payload["sigmas"])
 
     holder = _PreAdapterHolder(config, non_layer_sd, dtype=torch.bfloat16)
     return build_flow_matching_block0_samples(
@@ -1272,6 +1285,10 @@ def quantize_magi2_checkpoint(
     *,
     preset_name: PresetName = "balanced",
     expert_code: Optional[str] = None,
+    code_map: Optional[Mapping[str, str]] = None,
+    save_sensitivity_path: str | Path | None = None,
+    core_beam: Optional[int] = None,
+    expert_beam: Optional[int] = None,
     rot_in_max: int = 1024,
     starts: int = 1,
     compute_device: Optional[torch.device | str] = None,
@@ -1341,19 +1358,22 @@ def quantize_magi2_checkpoint(
     exec_dev = enc_dev if enc_dev is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     base_preset = QUANT_PRESETS[preset_name]
-    preset = (
-        Magi2QuantPreset(
-            base_preset.name,
-            base_preset.protect_edge_dense,
-            base_preset.core_code,
-            base_preset.attn_code,
-            expert_code,
-            base_preset.core_beam,
-            base_preset.expert_beam,
-        )
-        if expert_code
-        else base_preset
+    preset = Magi2QuantPreset(
+        base_preset.name,
+        base_preset.protect_edge_dense,
+        base_preset.core_code,
+        base_preset.attn_code,
+        expert_code or base_preset.expert_code,
+        int(core_beam) if core_beam is not None else base_preset.core_beam,
+        int(expert_beam) if expert_beam is not None else base_preset.expert_beam,
     )
+    resolved_code_map: Optional[dict[str, str]] = None
+    if code_map is not None:
+        resolved_code_map = {str(k): str(v) for k, v in code_map.items()}
+        for k_cm, c_cm in resolved_code_map.items():
+            if not interop.spec.is_v2_code(c_cm):
+                raise ValueError(f"code_map[{k_cm!r}] must be a FITQ 2.0 code, got {c_cm!r}")
+    sensitivity_stats: Optional[dict[str, dict[str, Any]]] = {} if save_sensitivity_path is not None else None
     if not interop.is_zero_centre_v2_code(preset.expert_code):
         logging.warning(
             "Expert code %s is not zero-centre (rem_centre != 0); zero-centre codes (fq2..fq4p5, fq6) are faster.",
@@ -1426,20 +1446,32 @@ def quantize_magi2_checkpoint(
         del canon_non_layer
 
         use_gptaq = samples_fp is not None and samples_q is not None and len(samples_fp) > 0
+        pure_ldlq = use_gptaq and (float(gptaq_alpha) == 0.0)
         moe_shards_meta: list[dict[str, Any]] = []
         quant_layers_stats: dict[str, Any] = {
             "core_fitq2_linears": 0,
             "moe_layers": 0,
-            "mode": "gptaq" if use_gptaq else "rtn",
+            "mode": ("ldlq" if pure_ldlq else "gptaq") if use_gptaq else "rtn",
         }
 
         for l_idx in range(config.num_layers):
+            layer_t0 = time.perf_counter()
             l_keys = by_layer.get(l_idx, [])
             core_keys = [k for k in l_keys if not is_routed_expert_key(k)]
             exp_keys = [k for k in l_keys if is_routed_expert_key(k)]
             is_moe_layer = bool(config.moe.enabled and l_idx in config.moe.moe_layers)
             if is_moe_layer and not exp_keys:
                 raise ValueError(f"MoE layer {l_idx} has no routed expert keys in source index")
+            layer_code_w13 = (
+                resolved_code_map.get(moe_bank_code_key(l_idx, "w13"), preset.expert_code)
+                if resolved_code_map is not None
+                else preset.expert_code
+            )
+            layer_code_w2 = (
+                resolved_code_map.get(moe_bank_code_key(l_idx, "w2"), preset.expert_code)
+                if resolved_code_map is not None
+                else preset.expert_code
+            )
 
             raw_core = _load_keys_subset(wmap, core_keys)
             canon_core = canonicalize_core_layer_state_dict(raw_core, config.variant)
@@ -1453,7 +1485,7 @@ def quantize_magi2_checkpoint(
 
                 selected: dict[str, tuple[str, torch.Tensor, str]] = {}
                 for ck, tensor in canon_core.items():
-                    sel = select_core_linear_code(ck, tuple(tensor.shape), config, preset)
+                    sel = select_core_linear_code(ck, tuple(tensor.shape), config, preset, code_map=resolved_code_map)
                     if sel is None:
                         layer_core_out[ck] = tensor
                     else:
@@ -1466,10 +1498,18 @@ def quantize_magi2_checkpoint(
                     else None
                 )
 
-                # 1. Capture TRUE unquantized BF16 teacher trajectory & inputs BEFORE mutating `layer_mod`!
-                cap_fp, y_fp_true, moe_in_fp_list, merge_in_fp_list = capture_layer_inputs(
-                    layer_mod, samples_fp, set(selected.keys()), device=exec_dev, head_loader_fn=head_loader
-                )
+                # 1. Capture TRUE unquantized BF16 teacher trajectory ONLY when gptaq_alpha > 0!
+                # When gptaq_alpha == 0.0 (pure Sequential Block LDLQ), C is identically zero so we skip
+                # the dense BF16 expert teacher pass entirely (0 extra BF16 expert passes, half RAM!).
+                if pure_ldlq:
+                    cap_fp: dict[str, list[torch.Tensor]] = {}
+                    y_fp_true: list[torch.Tensor] = []
+                    moe_in_fp_list: list[torch.Tensor] = []
+                    merge_in_fp_list: list[torch.Tensor] = []
+                else:
+                    cap_fp, y_fp_true, moe_in_fp_list, merge_in_fp_list = capture_layer_inputs(
+                        layer_mod, samples_fp, set(selected.keys()), device=exec_dev, head_loader_fn=head_loader
+                    )
 
                 # 2. Causal stage-1: attention.linear_qkv -> attention.linear_proj (0 MoE reads)
                 for local_mod in ("attention.linear_qkv", "attention.linear_proj"):
@@ -1477,8 +1517,17 @@ def quantize_magi2_checkpoint(
                         continue
                     cap_q_attn = _capture_attention_inputs(layer_mod, samples_q, {local_mod}, exec_dev)
                     ck, tensor, code = selected[local_mod]
-                    st = compute_linear_stats_from_pairs(cap_fp.pop(local_mod), cap_q_attn[local_mod])
-                    h_mat, c_mat = st.normalized()
+                    if pure_ldlq:
+                        h_mat = compute_linear_hessian_only(cap_q_attn[local_mod])
+                        c_mat = None
+                    else:
+                        st = compute_linear_stats_from_pairs(cap_fp.pop(local_mod), cap_q_attn[local_mod])
+                        h_mat, c_mat = st.normalized()
+                        del st
+                    if sensitivity_stats is not None:
+                        sensitivity_stats[ck] = probe_core_linear_sensitivity(
+                            tensor, h_mat, rot_in_max=rot_in_max, device=enc_dev or exec_dev, interop=interop
+                        )
                     _quantize_and_record_core_linear(
                         layer_core_out,
                         layer_mod,
@@ -1496,7 +1545,7 @@ def quantize_magi2_checkpoint(
                         exec_dev=exec_dev,
                         interop=interop,
                     )
-                    del cap_q_attn, st, h_mat, c_mat
+                    del cap_q_attn, h_mat, c_mat
                     quant_layers_stats["core_fitq2_linears"] += 1
 
                 # 3. Causal stage-2: MLP pre-MoE (`split_linear`, `shared_gate_up_proj`, or dense `gate_up_proj`)
@@ -1506,8 +1555,17 @@ def quantize_magi2_checkpoint(
                     cap_q_mid = _capture_mlp_pre_inputs(layer_mod, samples_q, mid_names, exec_dev)
                     for local_mod in sorted(mid_names):
                         ck, tensor, code = selected[local_mod]
-                        st = compute_linear_stats_from_pairs(cap_fp.pop(local_mod), cap_q_mid[local_mod])
-                        h_mat, c_mat = st.normalized()
+                        if pure_ldlq:
+                            h_mat = compute_linear_hessian_only(cap_q_mid[local_mod])
+                            c_mat = None
+                        else:
+                            st = compute_linear_stats_from_pairs(cap_fp.pop(local_mod), cap_q_mid[local_mod])
+                            h_mat, c_mat = st.normalized()
+                            del st
+                        if sensitivity_stats is not None:
+                            sensitivity_stats[ck] = probe_core_linear_sensitivity(
+                                tensor, h_mat, rot_in_max=rot_in_max, device=enc_dev or exec_dev, interop=interop
+                            )
                         _quantize_and_record_core_linear(
                             layer_core_out,
                             layer_mod,
@@ -1525,20 +1583,21 @@ def quantize_magi2_checkpoint(
                             exec_dev=exec_dev,
                             interop=interop,
                         )
-                        del st, h_mat, c_mat
+                        del h_mat, c_mat
                         quant_layers_stats["core_fitq2_linears"] += 1
                     del cap_q_mid
 
                 # 4. Causal stage-3: MoE routed experts (1 head + 1 expert at a time, streamed causal W13 -> W2!)
+                layer_moe_metrics: dict[str, float] = {}
                 if is_moe_layer:
                     assert head_loader is not None
                     moe_in_q_list = extract_moe_inputs_for_samples(layer_mod, samples_q, device=exec_dev)
-                    heads, _, _, _ = quantize_moe_layer_sequential_gptaq(
+                    heads, _, _, layer_moe_metrics = quantize_moe_layer_sequential_gptaq(
                         layer_mod,
                         samples_fp,
                         samples_q,
-                        code_w13=preset.expert_code,
-                        code_w2=preset.expert_code,
+                        code_w13=layer_code_w13,
+                        code_w2=layer_code_w2,
                         rot_in_max=rot_in_max,
                         beam=preset.expert_beam,
                         starts=starts,
@@ -1549,10 +1608,11 @@ def quantize_magi2_checkpoint(
                         encoder_device=enc_dev,
                         allow_cpu_encoder=_allow_cpu_encoder,
                         head_loader_fn=head_loader,
-                        precomputed_y_fp_list=y_fp_true,
-                        precomputed_moe_in_fp_list=moe_in_fp_list,
+                        precomputed_y_fp_list=None if pure_ldlq else y_fp_true,
+                        precomputed_moe_in_fp_list=None if pure_ldlq else moe_in_fp_list,
                         precomputed_moe_in_q_list=moe_in_q_list,
                         propagate_samples=False,
+                        sensitivity_collector=sensitivity_stats,
                         interop=interop,
                     )
                     del moe_in_fp_list
@@ -1571,10 +1631,19 @@ def quantize_magi2_checkpoint(
                     if "mlp.shared_down_proj" in selected:
                         cap_q_sd = _capture_mlp_pre_inputs(layer_mod, samples_q, {"mlp.shared_down_proj"}, exec_dev)
                         ck, tensor, code = selected["mlp.shared_down_proj"]
-                        st = compute_linear_stats_from_pairs(
-                            cap_fp.pop("mlp.shared_down_proj"), cap_q_sd["mlp.shared_down_proj"]
-                        )
-                        h_mat, c_mat = st.normalized()
+                        if pure_ldlq:
+                            h_mat = compute_linear_hessian_only(cap_q_sd["mlp.shared_down_proj"])
+                            c_mat = None
+                        else:
+                            st = compute_linear_stats_from_pairs(
+                                cap_fp.pop("mlp.shared_down_proj"), cap_q_sd["mlp.shared_down_proj"]
+                            )
+                            h_mat, c_mat = st.normalized()
+                            del st
+                        if sensitivity_stats is not None:
+                            sensitivity_stats[ck] = probe_core_linear_sensitivity(
+                                tensor, h_mat, rot_in_max=rot_in_max, device=enc_dev or exec_dev, interop=interop
+                            )
                         _quantize_and_record_core_linear(
                             layer_core_out,
                             layer_mod,
@@ -1592,7 +1661,7 @@ def quantize_magi2_checkpoint(
                             exec_dev=exec_dev,
                             interop=interop,
                         )
-                        del cap_q_sd, st, h_mat, c_mat
+                        del cap_q_sd, h_mat, c_mat
                         quant_layers_stats["core_fitq2_linears"] += 1
 
                     if "mlp.merge_linear" in selected:
@@ -1602,8 +1671,17 @@ def quantize_magi2_checkpoint(
                             for mi in moe_in_q_list
                         ]
                         ck, tensor, code = selected["mlp.merge_linear"]
-                        st = compute_linear_stats_from_pairs(merge_in_fp_list, merge_in_q_list)
-                        h_mat, c_mat = st.normalized()
+                        if pure_ldlq:
+                            h_mat = compute_linear_hessian_only(merge_in_q_list)
+                            c_mat = None
+                        else:
+                            st = compute_linear_stats_from_pairs(merge_in_fp_list, merge_in_q_list)
+                            h_mat, c_mat = st.normalized()
+                            del st
+                        if sensitivity_stats is not None:
+                            sensitivity_stats[ck] = probe_core_linear_sensitivity(
+                                tensor, h_mat, rot_in_max=rot_in_max, device=enc_dev or exec_dev, interop=interop
+                            )
                         _quantize_and_record_core_linear(
                             layer_core_out,
                             layer_mod,
@@ -1621,7 +1699,7 @@ def quantize_magi2_checkpoint(
                             exec_dev=exec_dev,
                             interop=interop,
                         )
-                        del merge_in_q_list, st, h_mat, c_mat
+                        del merge_in_q_list, h_mat, c_mat
                         quant_layers_stats["core_fitq2_linears"] += 1
                     del moe_in_q_list, merge_in_fp_list
                 else:
@@ -1631,8 +1709,17 @@ def quantize_magi2_checkpoint(
                             layer_mod, samples_q, {"mlp.down_proj"}, device=exec_dev
                         )
                         ck, tensor, code = selected["mlp.down_proj"]
-                        st = compute_linear_stats_from_pairs(cap_fp.pop("mlp.down_proj"), cap_q_down["mlp.down_proj"])
-                        h_mat, c_mat = st.normalized()
+                        if pure_ldlq:
+                            h_mat = compute_linear_hessian_only(cap_q_down["mlp.down_proj"])
+                            c_mat = None
+                        else:
+                            st = compute_linear_stats_from_pairs(cap_fp.pop("mlp.down_proj"), cap_q_down["mlp.down_proj"])
+                            h_mat, c_mat = st.normalized()
+                            del st
+                        if sensitivity_stats is not None:
+                            sensitivity_stats[ck] = probe_core_linear_sensitivity(
+                                tensor, h_mat, rot_in_max=rot_in_max, device=enc_dev or exec_dev, interop=interop
+                            )
                         _quantize_and_record_core_linear(
                             layer_core_out,
                             layer_mod,
@@ -1650,7 +1737,7 @@ def quantize_magi2_checkpoint(
                             exec_dev=exec_dev,
                             interop=interop,
                         )
-                        del cap_q_down, st, h_mat, c_mat
+                        del cap_q_down, h_mat, c_mat
                         quant_layers_stats["core_fitq2_linears"] += 1
 
                 # Incrementally flush this layer's core weights to staging disk immediately.
@@ -1659,49 +1746,75 @@ def quantize_magi2_checkpoint(
                 core_part_paths.append(layer_part)
                 del layer_core_out
 
-                # 5. Propagate TRUE BF16 `y_fp_true` and fully-quantized `y_q` to layer `l_idx + 1`!
+                # 5. Propagate quantized `y_q` (and TRUE BF16 `y_fp_true` when gptaq_alpha > 0) to layer `l_idx + 1`!
                 comp_dtype = _infer_layer_dtype(layer_mod)
                 next_fp: list[Block0CalibrationSample] = []
                 next_q: list[Block0CalibrationSample] = []
-                for s_fp, s_q, y_fp in zip(samples_fp, samples_q, y_fp_true):
+                for idx_s, s_q in enumerate(samples_q):
                     y_q = layer_mod(
                         s_q.hidden.to(device=exec_dev, dtype=comp_dtype),
                         s_q.rope.to(exec_dev),
                         s_q.make_ctx(exec_dev),
                         local_attn_spec=s_q.local_attn_spec,
                     ).detach().cpu()
-                    next_fp.append(
-                        Block0CalibrationSample(
-                            y_fp,
-                            s_fp.rope,
-                            s_fp.modality,
-                            s_fp.valid,
-                            s_fp.sigma_video,
-                            s_fp.sigma_audio,
-                            local_attn_spec=s_fp.local_attn_spec,
-                        )
+                    q_next = Block0CalibrationSample(
+                        y_q,
+                        s_q.rope,
+                        s_q.modality,
+                        s_q.valid,
+                        s_q.sigma_video,
+                        s_q.sigma_audio,
+                        local_attn_spec=s_q.local_attn_spec,
                     )
-                    next_q.append(
-                        Block0CalibrationSample(
-                            y_q,
-                            s_q.rope,
-                            s_q.modality,
-                            s_q.valid,
-                            s_q.sigma_video,
-                            s_q.sigma_audio,
-                            local_attn_spec=s_q.local_attn_spec,
+                    next_q.append(q_next)
+                    if pure_ldlq:
+                        next_fp.append(q_next)
+                    else:
+                        s_fp = samples_fp[idx_s]
+                        y_fp = y_fp_true[idx_s]
+                        next_fp.append(
+                            Block0CalibrationSample(
+                                y_fp,
+                                s_fp.rope,
+                                s_fp.modality,
+                                s_fp.valid,
+                                s_fp.sigma_video,
+                                s_fp.sigma_audio,
+                                local_attn_spec=s_fp.local_attn_spec,
+                            )
                         )
-                    )
                 samples_fp, samples_q = next_fp, next_q
                 del cap_fp, y_fp_true, canon_core, selected, layer_mod
+                layer_dt = time.perf_counter() - layer_t0
+                total_dt = time.perf_counter() - started
+                eta_s = (total_dt / (l_idx + 1)) * (config.num_layers - l_idx - 1)
+                moe_note = (
+                    f" codes={layer_code_w13}/{layer_code_w2} "
+                    f"sqnr={layer_moe_metrics.get('mean_sqnr_w13_db', 0.0):.2f}/{layer_moe_metrics.get('mean_sqnr_w2_db', 0.0):.2f}dB"
+                    if is_moe_layer
+                    else " (dense)"
+                )
+                logging.info(
+                    "Layer %02d/%02d done in %.1fs (elapsed %.1fm, ETA %.1fm)%s",
+                    l_idx + 1,
+                    config.num_layers,
+                    layer_dt,
+                    total_dt / 60.0,
+                    eta_s / 60.0,
+                    moe_note,
+                )
                 continue
 
             # Streaming RTN path (preflighted header shapes + incremental core part + 1 head sliced at a time!)
             for ck, tensor in canon_core.items():
-                sel = select_core_linear_code(ck, tuple(tensor.shape), config, preset)
+                sel = select_core_linear_code(ck, tuple(tensor.shape), config, preset, code_map=resolved_code_map)
                 if sel is None:
                     layer_core_out[ck] = tensor
                     continue
+                if sensitivity_stats is not None:
+                    sensitivity_stats[ck] = probe_core_linear_sensitivity(
+                        tensor, None, rot_in_max=rot_in_max, device=enc_dev or exec_dev, interop=interop
+                    )
                 local_mod = ck[len(f"block.layers.{l_idx}.") : -len(".weight")]
                 _quantize_and_record_core_linear(
                     layer_core_out,
@@ -1728,15 +1841,22 @@ def quantize_magi2_checkpoint(
 
             if is_moe_layer:
                 heads = []
+                sq13_l: list[float] = []
+                sq2_l: list[float] = []
+                sens_w13_w: list[torch.Tensor] = []
+                sens_w2_w: list[torch.Tensor] = []
                 for h_idx in range(config.moe.num_heads):
                     w13, w2 = extract_canonical_head_experts_from_weight_map(wmap, l_idx, h_idx, config)
-                    hw, _ = quantize_head_expert_bank(
+                    if sensitivity_stats is not None:
+                        sens_w13_w.append(w13[0].detach().cpu())
+                        sens_w2_w.append(w2[0].detach().cpu())
+                    hw, hm = quantize_head_expert_bank(
                         w13,
                         w2,
                         layer_idx=l_idx,
                         head_idx=h_idx,
-                        code_w13=preset.expert_code,
-                        code_w2=preset.expert_code,
+                        code_w13=layer_code_w13,
+                        code_w2=layer_code_w2,
                         rot_in_max=rot_in_max,
                         beam=preset.expert_beam,
                         starts=starts,
@@ -1745,7 +1865,32 @@ def quantize_magi2_checkpoint(
                         interop=interop,
                     )
                     heads.append(hw)
+                    sq13_l.append(float(hm.get("mean_sqnr_w13_db", 0.0)))
+                    sq2_l.append(float(hm.get("mean_sqnr_w2_db", 0.0)))
                     del w13, w2
+                if sensitivity_stats is not None and sens_w13_w:
+                    sensitivity_stats[moe_bank_code_key(l_idx, "w13")] = probe_moe_bank_sensitivity(
+                        sens_w13_w,
+                        None,
+                        total_heads=config.moe.num_heads,
+                        total_experts=config.moe.num_experts,
+                        n_out=2 * config.moe.expert_intermediate_size,
+                        k_in=config.moe_d_head,
+                        rot_in_max=rot_in_max,
+                        device=enc_dev or exec_dev,
+                        interop=interop,
+                    )
+                    sensitivity_stats[moe_bank_code_key(l_idx, "w2")] = probe_moe_bank_sensitivity(
+                        sens_w2_w,
+                        None,
+                        total_heads=config.moe.num_heads,
+                        total_experts=config.moe.num_experts,
+                        n_out=config.moe_d_head,
+                        k_in=config.moe.expert_intermediate_size,
+                        rot_in_max=rot_in_max,
+                        device=enc_dev or exec_dev,
+                        interop=interop,
+                    )
                 shard_meta = write_moe_layer_shard(
                     staging_dir,
                     l_idx,
@@ -1757,6 +1902,33 @@ def quantize_magi2_checkpoint(
                 moe_shards_meta.append(shard_meta)
                 quant_layers_stats["moe_layers"] += 1
                 del heads
+                layer_dt = time.perf_counter() - layer_t0
+                total_dt = time.perf_counter() - started
+                eta_s = (total_dt / (l_idx + 1)) * (config.num_layers - l_idx - 1)
+                logging.info(
+                    "Layer %02d/%02d RTN done in %.1fs (elapsed %.1fm, ETA %.1fm) codes=%s/%s sqnr=%.2f/%.2fdB",
+                    l_idx + 1,
+                    config.num_layers,
+                    layer_dt,
+                    total_dt / 60.0,
+                    eta_s / 60.0,
+                    layer_code_w13,
+                    layer_code_w2,
+                    sum(sq13_l) / max(1, len(sq13_l)),
+                    sum(sq2_l) / max(1, len(sq2_l)),
+                )
+            else:
+                layer_dt = time.perf_counter() - layer_t0
+                total_dt = time.perf_counter() - started
+                eta_s = (total_dt / (l_idx + 1)) * (config.num_layers - l_idx - 1)
+                logging.info(
+                    "Layer %02d/%02d RTN done in %.1fs (elapsed %.1fm, ETA %.1fm) (dense)",
+                    l_idx + 1,
+                    config.num_layers,
+                    layer_dt,
+                    total_dt / 60.0,
+                    eta_s / 60.0,
+                )
 
         # Assemble single `core.safetensors` from per-layer part files using O(1) RAM streaming I/O.
         core_path = staging_dir / CORE_SHARD_NAME
@@ -1776,6 +1948,26 @@ def quantize_magi2_checkpoint(
         elapsed = time.perf_counter() - started
         quant_layers_stats["elapsed_seconds"] = round(elapsed, 2)
         quant_layers_stats["preset"] = preset.name
+        quant_layers_stats["gptaq_alpha"] = float(gptaq_alpha)
+        quant_layers_stats["gptaq_w2"] = str(gptaq_w2)
+        quant_layers_stats["code_map_entries"] = len(resolved_code_map) if resolved_code_map else 0
+        if sensitivity_stats is not None and save_sensitivity_path is not None:
+            sens_out = Path(save_sensitivity_path)
+            sens_out.parent.mkdir(parents=True, exist_ok=True)
+            sens_out.write_text(
+                json.dumps(
+                    {
+                        "variant": config.variant,
+                        "mode": quant_layers_stats["mode"],
+                        "gptaq_alpha": float(gptaq_alpha),
+                        "layer_stats": sensitivity_stats,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                ),
+                encoding="utf-8",
+            )
+            logging.info("Saved FITQ 2.0 2-point sensitivity map (%d entries) to %s", len(sensitivity_stats), sens_out)
         write_manifest(staging_dir, config, core_meta, moe_shards_meta, quant_summary=quant_layers_stats)
 
         # Verify complete staged checkpoint (canonical names, sizes, SHA-256 + full meta-model schema) before publishing!
