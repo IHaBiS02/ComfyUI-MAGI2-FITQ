@@ -1511,17 +1511,20 @@ def quantize_magi2_checkpoint(
                         layer_mod, samples_fp, set(selected.keys()), device=exec_dev, head_loader_fn=head_loader
                     )
 
-                # 2. Causal stage-1: attention.linear_qkv -> attention.linear_proj (0 MoE reads)
-                for local_mod in ("attention.linear_qkv", "attention.linear_proj"):
-                    if local_mod not in selected:
-                        continue
-                    cap_q_attn = _capture_attention_inputs(layer_mod, samples_q, {local_mod}, exec_dev)
-                    ck, tensor, code = selected[local_mod]
+                # 2. Causal stage-1: attention.linear_qkv (0 SDPA) -> attention.linear_proj (1 single SDPA!)
+                #    Then compute & cache post-attention residual ONCE for all subsequent MLP/MoE/propagation stages!
+                post_attn_cache: Optional[
+                    list[tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor, torch.Tensor]]
+                ] = None
+
+                if "attention.linear_qkv" in selected:
+                    qkv_in_list = _capture_qkv_inputs(layer_mod, samples_q, exec_dev)
+                    ck, tensor, code = selected["attention.linear_qkv"]
                     if pure_ldlq:
-                        h_mat = compute_linear_hessian_only(cap_q_attn[local_mod], device=exec_dev)
+                        h_mat = compute_linear_hessian_only(qkv_in_list, device=exec_dev)
                         c_mat = None
                     else:
-                        st = compute_linear_stats_from_pairs(cap_fp.pop(local_mod), cap_q_attn[local_mod])
+                        st = compute_linear_stats_from_pairs(cap_fp.pop("attention.linear_qkv"), qkv_in_list)
                         h_mat, c_mat = st.normalized()
                         del st
                     if sensitivity_stats is not None:
@@ -1532,7 +1535,7 @@ def quantize_magi2_checkpoint(
                         layer_core_out,
                         layer_mod,
                         ck,
-                        local_mod,
+                        "attention.linear_qkv",
                         tensor,
                         code,
                         h_mat=h_mat,
@@ -1545,21 +1548,62 @@ def quantize_magi2_checkpoint(
                         exec_dev=exec_dev,
                         interop=interop,
                     )
-                    del cap_q_attn, h_mat, c_mat
+                    del qkv_in_list, h_mat, c_mat
                     quant_layers_stats["core_fitq2_linears"] += 1
+
+                if "attention.linear_proj" in selected:
+                    proj_in_list, attn_mhc_cache = _capture_proj_inputs_and_attn_state(layer_mod, samples_q, exec_dev)
+                    ck, tensor, code = selected["attention.linear_proj"]
+                    if pure_ldlq:
+                        h_mat = compute_linear_hessian_only(proj_in_list, device=exec_dev)
+                        c_mat = None
+                    else:
+                        st = compute_linear_stats_from_pairs(cap_fp.pop("attention.linear_proj"), proj_in_list)
+                        h_mat, c_mat = st.normalized()
+                        del st
+                    if sensitivity_stats is not None:
+                        sensitivity_stats[ck] = probe_core_linear_sensitivity(
+                            tensor, h_mat, rot_in_max=rot_in_max, device=enc_dev or exec_dev, interop=interop
+                        )
+                    _quantize_and_record_core_linear(
+                        layer_core_out,
+                        layer_mod,
+                        ck,
+                        "attention.linear_proj",
+                        tensor,
+                        code,
+                        h_mat=h_mat,
+                        c_mat=c_mat,
+                        rot_in_max=rot_in_max,
+                        beam=preset.core_beam,
+                        starts=starts,
+                        gptaq_alpha=gptaq_alpha,
+                        enc_dev=enc_dev,
+                        exec_dev=exec_dev,
+                        interop=interop,
+                    )
+                    del h_mat, c_mat
+                    quant_layers_stats["core_fitq2_linears"] += 1
+                    post_attn_cache = _build_post_attn_cache_from_proj_inputs(
+                        layer_mod, samples_q, proj_in_list, attn_mhc_cache, exec_dev
+                    )
+                    del proj_in_list, attn_mhc_cache
+                elif selected or is_moe_layer:
+                    post_attn_cache = _build_post_attn_cache_direct(layer_mod, samples_q, exec_dev)
 
                 # 3. Causal stage-2: MLP pre-MoE (`split_linear`, `shared_gate_up_proj`, or dense `gate_up_proj`)
                 post_stage_names = {"mlp.merge_linear", "mlp.shared_down_proj", "mlp.down_proj"}
                 mid_names = {n for n in selected if not n.startswith("attention.") and n not in post_stage_names}
                 if mid_names:
-                    cap_q_mid = _capture_mlp_pre_inputs(layer_mod, samples_q, mid_names, exec_dev)
+                    assert post_attn_cache is not None
+                    x_norm_list = [entry[4] for entry in post_attn_cache]
                     for local_mod in sorted(mid_names):
                         ck, tensor, code = selected[local_mod]
                         if pure_ldlq:
-                            h_mat = compute_linear_hessian_only(cap_q_mid[local_mod], device=exec_dev)
+                            h_mat = compute_linear_hessian_only(x_norm_list, device=exec_dev)
                             c_mat = None
                         else:
-                            st = compute_linear_stats_from_pairs(cap_fp.pop(local_mod), cap_q_mid[local_mod])
+                            st = compute_linear_stats_from_pairs(cap_fp.pop(local_mod), x_norm_list)
                             h_mat, c_mat = st.normalized()
                             del st
                         if sensitivity_stats is not None:
@@ -1585,13 +1629,18 @@ def quantize_magi2_checkpoint(
                         )
                         del h_mat, c_mat
                         quant_layers_stats["core_fitq2_linears"] += 1
-                    del cap_q_mid
+                    del x_norm_list
 
                 # 4. Causal stage-3: MoE routed experts (1 head + 1 expert at a time, streamed causal W13 -> W2!)
                 layer_moe_metrics: dict[str, float] = {}
                 if is_moe_layer:
-                    assert head_loader is not None
-                    moe_in_q_list = extract_moe_inputs_for_samples(layer_mod, samples_q, device=exec_dev)
+                    assert head_loader is not None and post_attn_cache is not None
+                    _move_layer_core_to_device(layer_mod, exec_dev)
+                    comp_dtype = _infer_layer_dtype(layer_mod)
+                    moe_in_q_list = [
+                        layer_mod.mlp.split_linear(entry[4].to(device=exec_dev, dtype=comp_dtype)).detach().cpu()
+                        for entry in post_attn_cache
+                    ]
                     heads, _, _, layer_moe_metrics = quantize_moe_layer_sequential_gptaq(
                         layer_mod,
                         samples_fp,
@@ -1629,14 +1678,14 @@ def quantize_magi2_checkpoint(
                     del heads
 
                     if "mlp.shared_down_proj" in selected:
-                        cap_q_sd = _capture_mlp_pre_inputs(layer_mod, samples_q, {"mlp.shared_down_proj"}, exec_dev)
+                        sd_in_list = _capture_shared_down_inputs_from_cache(layer_mod, post_attn_cache, exec_dev)
                         ck, tensor, code = selected["mlp.shared_down_proj"]
                         if pure_ldlq:
-                            h_mat = compute_linear_hessian_only(cap_q_sd["mlp.shared_down_proj"], device=exec_dev)
+                            h_mat = compute_linear_hessian_only(sd_in_list, device=exec_dev)
                             c_mat = None
                         else:
                             st = compute_linear_stats_from_pairs(
-                                cap_fp.pop("mlp.shared_down_proj"), cap_q_sd["mlp.shared_down_proj"]
+                                cap_fp.pop("mlp.shared_down_proj"), sd_in_list
                             )
                             h_mat, c_mat = st.normalized()
                             del st
@@ -1661,10 +1710,11 @@ def quantize_magi2_checkpoint(
                             exec_dev=exec_dev,
                             interop=interop,
                         )
-                        del cap_q_sd, h_mat, c_mat
+                        del sd_in_list, h_mat, c_mat
                         quant_layers_stats["core_fitq2_linears"] += 1
 
                     if "mlp.merge_linear" in selected:
+                        _move_layer_core_to_device(layer_mod, exec_dev)
                         comp_dtype = _infer_layer_dtype(layer_mod)
                         merge_in_q_list = [
                             layer_mod.mlp.moe_mlp(mi.to(device=exec_dev, dtype=comp_dtype)).detach().cpu()
@@ -1705,15 +1755,16 @@ def quantize_magi2_checkpoint(
                 else:
                     del moe_in_fp_list, merge_in_fp_list
                     if "mlp.down_proj" in selected:
-                        cap_q_down, _, _, _ = capture_layer_inputs(
-                            layer_mod, samples_q, {"mlp.down_proj"}, device=exec_dev
+                        assert post_attn_cache is not None
+                        down_in_list = _capture_dense_down_inputs_from_cache(
+                            layer_mod, samples_q, post_attn_cache, exec_dev
                         )
                         ck, tensor, code = selected["mlp.down_proj"]
                         if pure_ldlq:
-                            h_mat = compute_linear_hessian_only(cap_q_down["mlp.down_proj"], device=exec_dev)
+                            h_mat = compute_linear_hessian_only(down_in_list, device=exec_dev)
                             c_mat = None
                         else:
-                            st = compute_linear_stats_from_pairs(cap_fp.pop("mlp.down_proj"), cap_q_down["mlp.down_proj"])
+                            st = compute_linear_stats_from_pairs(cap_fp.pop("mlp.down_proj"), down_in_list)
                             h_mat, c_mat = st.normalized()
                             del st
                         if sensitivity_stats is not None:
@@ -1737,7 +1788,7 @@ def quantize_magi2_checkpoint(
                             exec_dev=exec_dev,
                             interop=interop,
                         )
-                        del cap_q_down, h_mat, c_mat
+                        del down_in_list, h_mat, c_mat
                         quant_layers_stats["core_fitq2_linears"] += 1
 
                 # Incrementally flush this layer's core weights to staging disk immediately.
@@ -1747,17 +1798,28 @@ def quantize_magi2_checkpoint(
                 del layer_core_out
 
                 # 5. Propagate quantized `y_q` (and TRUE BF16 `y_fp_true` when gptaq_alpha > 0) to layer `l_idx + 1`!
+                #    Reuses `post_attn_cache` (0 extra SDPA passes!) whenever attention was already evaluated.
                 _move_layer_core_to_device(layer_mod, exec_dev)
                 comp_dtype = _infer_layer_dtype(layer_mod)
                 next_fp: list[Block0CalibrationSample] = []
                 next_q: list[Block0CalibrationSample] = []
                 for idx_s, s_q in enumerate(samples_q):
-                    y_q = layer_mod(
-                        s_q.hidden.to(device=exec_dev, dtype=comp_dtype),
-                        s_q.rope.to(exec_dev),
-                        s_q.make_ctx(exec_dev),
-                        local_attn_spec=s_q.local_attn_spec,
-                    ).detach().cpu()
+                    if post_attn_cache is not None:
+                        st_cpu, hp_cpu, hr_cpu, mlp_in_cpu, _ = post_attn_cache[idx_s]
+                        y_q = layer_mod.forward_mlp_from_residual(
+                            st_cpu.to(exec_dev),
+                            None if hp_cpu is None else hp_cpu.to(exec_dev),
+                            None if hr_cpu is None else hr_cpu.to(exec_dev),
+                            mlp_in_cpu.to(exec_dev),
+                            s_q.make_ctx(exec_dev),
+                        ).detach().cpu()
+                    else:
+                        y_q = layer_mod(
+                            s_q.hidden.to(device=exec_dev, dtype=comp_dtype),
+                            s_q.rope.to(exec_dev),
+                            s_q.make_ctx(exec_dev),
+                            local_attn_spec=s_q.local_attn_spec,
+                        ).detach().cpu()
                     q_next = Block0CalibrationSample(
                         y_q,
                         s_q.rope,
@@ -1785,7 +1847,7 @@ def quantize_magi2_checkpoint(
                             )
                         )
                 samples_fp, samples_q = next_fp, next_q
-                del cap_fp, y_fp_true, canon_core, selected, layer_mod
+                del post_attn_cache, cap_fp, y_fp_true, canon_core, selected, layer_mod
                 layer_dt = time.perf_counter() - layer_t0
                 total_dt = time.perf_counter() - started
                 eta_s = (total_dt / (l_idx + 1)) * (config.num_layers - l_idx - 1)
@@ -2053,6 +2115,179 @@ def quantize_magi2_checkpoint(
         "plan": plan,
         "stats": quant_layers_stats,
     }
+
+
+@torch.no_grad()
+def _capture_qkv_inputs(
+    layer_mod: Magi2TransformerLayer,
+    samples: list[Block0CalibrationSample],
+    dev: torch.device,
+) -> list[torch.Tensor]:
+    """Capture exact `attention.linear_qkv` inputs (`pre_norm(inp_a)`) with ZERO SDPA execution."""
+    _move_layer_core_to_device(layer_mod, dev)
+    comp_dtype = _infer_layer_dtype(layer_mod)
+    out: list[torch.Tensor] = []
+    for s_item in samples:
+        x = s_item.hidden.to(device=dev, dtype=comp_dtype)
+        ctx = s_item.make_ctx(dev)
+        if not layer_mod.mhc_enabled:
+            attn_in = x
+        else:
+            s = x.view(x.shape[0], layer_mod.num_stream, -1)
+            _, _, attn_in = layer_mod.mhc_pre_attn(s, ctx)
+        out.append(layer_mod.attention.pre_norm(attn_in, ctx.sizes).detach().cpu())
+    return out
+
+
+@torch.no_grad()
+def _capture_proj_inputs_and_attn_state(
+    layer_mod: Magi2TransformerLayer,
+    samples: list[Block0CalibrationSample],
+    dev: torch.device,
+) -> tuple[list[torch.Tensor], list[tuple[Optional[torch.Tensor], Optional[torch.Tensor]]]]:
+    """Run attention ONCE per sample to capture `attention.linear_proj` inputs and mHC post/res weights."""
+    _move_layer_core_to_device(layer_mod, dev)
+    comp_dtype = _infer_layer_dtype(layer_mod)
+    proj_inputs: list[torch.Tensor] = []
+    mhc_states: list[tuple[Optional[torch.Tensor], Optional[torch.Tensor]]] = []
+    for s_item in samples:
+        x = s_item.hidden.to(device=dev, dtype=comp_dtype)
+        rope = s_item.rope.to(dev)
+        ctx = s_item.make_ctx(dev)
+        if not layer_mod.mhc_enabled:
+            proj_in = layer_mod.attention.forward_before_proj(
+                x, rope, ctx, local_attn_spec=s_item.local_attn_spec
+            )
+            mhc_states.append((None, None))
+        else:
+            s = x.view(x.shape[0], layer_mod.num_stream, -1)
+            h_post_a, h_res_a, attn_in = layer_mod.mhc_pre_attn(s, ctx)
+            proj_in = layer_mod.attention.forward_before_proj(
+                attn_in, rope, ctx, local_attn_spec=s_item.local_attn_spec
+            )
+            mhc_states.append((h_post_a.detach().cpu(), h_res_a.detach().cpu()))
+        proj_inputs.append(proj_in.detach().cpu())
+    return proj_inputs, mhc_states
+
+
+@torch.no_grad()
+def _build_post_attn_cache_from_proj_inputs(
+    layer_mod: Magi2TransformerLayer,
+    samples: list[Block0CalibrationSample],
+    proj_in_list: list[torch.Tensor],
+    attn_mhc_cache: list[tuple[Optional[torch.Tensor], Optional[torch.Tensor]]],
+    dev: torch.device,
+) -> list[tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor, torch.Tensor]]:
+    """Apply quantized `linear_proj` + residual/mHC + `mlp.pre_norm` ONCE with ZERO extra SDPA passes."""
+    _move_layer_core_to_device(layer_mod, dev)
+    comp_dtype = _infer_layer_dtype(layer_mod)
+    cache: list[tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor, torch.Tensor]] = []
+    for s_item, proj_in_cpu, (hp_a, hr_a) in zip(samples, proj_in_list, attn_mhc_cache):
+        x = s_item.hidden.to(device=dev, dtype=comp_dtype)
+        ctx = s_item.make_ctx(dev)
+        attn_out = layer_mod.attention.linear_proj(proj_in_cpu.to(device=dev, dtype=comp_dtype), ctx.sizes)
+        state, h_post_m, h_res_m, mlp_in = layer_mod.finish_attention_residual(
+            x,
+            attn_out,
+            None if hp_a is None else hp_a.to(dev),
+            None if hr_a is None else hr_a.to(dev),
+            ctx,
+        )
+        x_norm = layer_mod.mlp.pre_norm(mlp_in, ctx.sizes)
+        cache.append(
+            (
+                state.detach().cpu(),
+                None if h_post_m is None else h_post_m.detach().cpu(),
+                None if h_res_m is None else h_res_m.detach().cpu(),
+                mlp_in.detach().cpu(),
+                x_norm.detach().cpu(),
+            )
+        )
+    return cache
+
+
+@torch.no_grad()
+def _build_post_attn_cache_direct(
+    layer_mod: Magi2TransformerLayer,
+    samples: list[Block0CalibrationSample],
+    dev: torch.device,
+) -> list[tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor, torch.Tensor]]:
+    """Compute `(state, h_post_m, h_res_m, mlp_in, x_norm)` once when `attention.linear_proj` was not quantized."""
+    _move_layer_core_to_device(layer_mod, dev)
+    comp_dtype = _infer_layer_dtype(layer_mod)
+    cache: list[tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor, torch.Tensor]] = []
+    for s_item in samples:
+        x = s_item.hidden.to(device=dev, dtype=comp_dtype)
+        rope = s_item.rope.to(dev)
+        ctx = s_item.make_ctx(dev)
+        state, h_post_m, h_res_m, mlp_in = layer_mod.forward_attention_residual(
+            x, rope, ctx, local_attn_spec=s_item.local_attn_spec
+        )
+        x_norm = layer_mod.mlp.pre_norm(mlp_in, ctx.sizes)
+        cache.append(
+            (
+                state.detach().cpu(),
+                None if h_post_m is None else h_post_m.detach().cpu(),
+                None if h_res_m is None else h_res_m.detach().cpu(),
+                mlp_in.detach().cpu(),
+                x_norm.detach().cpu(),
+            )
+        )
+    return cache
+
+
+@torch.no_grad()
+def _capture_shared_down_inputs_from_cache(
+    layer_mod: Magi2TransformerLayer,
+    post_attn_cache: list[tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor, torch.Tensor]],
+    dev: torch.device,
+) -> list[torch.Tensor]:
+    """Compute `mlp.shared_down_proj` inputs directly from cached `x_norm` with ZERO SDPA."""
+    from ..model.mhc import swiglu7
+
+    _move_layer_core_to_device(layer_mod, dev)
+    comp_dtype = _infer_layer_dtype(layer_mod)
+    out: list[torch.Tensor] = []
+    for _, _, _, mlp_in_cpu, x_norm_cpu in post_attn_cache:
+        x_norm = x_norm_cpu.to(device=dev, dtype=comp_dtype)
+        shared_act = swiglu7(
+            layer_mod.mlp.shared_gate_up_proj(x_norm),
+            layout=layer_mod.mlp.swiglu_layout,
+            alpha=layer_mod.mlp.swiglu_alpha,
+            limit=layer_mod.mlp.swiglu_limit,
+            bias=layer_mod.mlp.swiglu_bias,
+            out_dtype=mlp_in_cpu.dtype,
+        )
+        out.append(shared_act.detach().cpu())
+    return out
+
+
+@torch.no_grad()
+def _capture_dense_down_inputs_from_cache(
+    layer_mod: Magi2TransformerLayer,
+    samples: list[Block0CalibrationSample],
+    post_attn_cache: list[tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor, torch.Tensor]],
+    dev: torch.device,
+) -> list[torch.Tensor]:
+    """Compute dense `mlp.down_proj` inputs directly from cached `x_norm` with ZERO SDPA."""
+    from ..model.mhc import swiglu7
+
+    _move_layer_core_to_device(layer_mod, dev)
+    comp_dtype = _infer_layer_dtype(layer_mod)
+    out: list[torch.Tensor] = []
+    for s_item, (_, _, _, mlp_in_cpu, x_norm_cpu) in zip(samples, post_attn_cache):
+        ctx = s_item.make_ctx(dev)
+        x_norm = x_norm_cpu.to(device=dev, dtype=comp_dtype)
+        h = swiglu7(
+            layer_mod.mlp.gate_up_proj(x_norm, ctx.sizes),
+            layout=layer_mod.mlp.swiglu_layout,
+            alpha=layer_mod.mlp.swiglu_alpha,
+            limit=layer_mod.mlp.swiglu_limit,
+            bias=layer_mod.mlp.swiglu_bias,
+            out_dtype=mlp_in_cpu.dtype,
+        )
+        out.append(h.detach().cpu())
+    return out
 
 
 @torch.no_grad()

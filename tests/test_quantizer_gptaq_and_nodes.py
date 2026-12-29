@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import unittest
 
 import torch
@@ -264,6 +265,98 @@ class TestQuantizerAndNodes(unittest.TestCase):
                 self.assertTrue(interop.is_zero_centre_v2_code(code), f"{k_name} got non-zero-centre {code}")
         self.assertLessEqual(float(summary["achieved_bpw"]), 2.25 + 1e-4)
         self.assertGreater(float(summary["achieved_bpw"]), 2.15)
+
+    def test_single_pass_attention_cache_and_native_sink_flash_parity(self) -> None:
+        from magi2_fitq.model.attention import _chunked_attention_with_sinks, attention_with_sinks
+        from magi2_fitq.quantizer.quantize_magi2 import (
+            _build_post_attn_cache_from_proj_inputs,
+            _capture_attention_inputs,
+            _capture_proj_inputs_and_attn_state,
+            _capture_qkv_inputs,
+        )
+
+        torch.manual_seed(123)
+        cfg = Magi2Config(
+            variant="preview",
+            num_layers=3,
+            hidden_size=32,
+            head_dim=16,
+            num_heads_q=2,
+            num_heads_kv=2,
+            video_in_channels=8,
+            audio_in_channels=8,
+            text_in_channels=16,
+            intermediate_size=32,
+            mm_layers=(0, 2),
+            use_multimodal_rope=False,
+            use_attn_sinks=True,
+            swiglu_layout="interleaved",
+            has_post_final_norm=True,
+            mhc=Magi2MHCConfig(enabled=True, style="preview", num_stream=4),
+            moe=Magi2MoEConfig(
+                enabled=True,
+                num_experts=4,
+                top_k=2,
+                route_scale=2.0,
+                num_heads=2,
+                moe_layers=(1,),
+                expert_intermediate_size=16,
+                shared_expert_intermediate_size=16,
+                modality_specific_expert_intermediate_size=16,
+                split_merge_intermediate_size=None,
+            ),
+            sampling=Magi2SamplingConfig(vae_stride=(4, 4, 4), z_dim=8, time_channel_dim=16, audio_latent_fps=25.0),
+        )
+        model = Magi2Transformer(cfg, allocate_dense_experts=True, dtype=torch.float32).eval()
+        for p in model.parameters():
+            torch.nn.init.normal_(p, std=0.02)
+        samples = build_flow_matching_block0_samples(
+            model,
+            video_z0_list=[torch.randn(8, 2, 2, 2)],
+            audio_z0_list=[torch.randn(3, 8)],
+            text_feat_list=[torch.randn(4, 16)],
+            sigmas=(0.5,),
+            device="cpu",
+        )
+        sample = samples[0]
+        layer = model.block.layers[1]
+        ctx = sample.make_ctx(torch.device("cpu"))
+
+        # 1. Exact 0-SDPA qkv input capture parity
+        qkv_fast = _capture_qkv_inputs(layer, [sample], torch.device("cpu"))[0]
+        qkv_ref = _capture_attention_inputs(layer, [sample], {"attention.linear_qkv"}, torch.device("cpu"))[
+            "attention.linear_qkv"
+        ][0]
+        self.assertEqual(float((qkv_fast - qkv_ref).abs().max().item()), 0.0)
+
+        # 2. Exact 1-SDPA post-attention cache + MLP residual parity
+        proj_in_list, mhc_cache = _capture_proj_inputs_and_attn_state(layer, [sample], torch.device("cpu"))
+        proj_ref = _capture_attention_inputs(layer, [sample], {"attention.linear_proj"}, torch.device("cpu"))[
+            "attention.linear_proj"
+        ][0]
+        self.assertEqual(float((proj_in_list[0] - proj_ref).abs().max().item()), 0.0)
+
+        post_cache = _build_post_attn_cache_from_proj_inputs(
+            layer, [sample], proj_in_list, mhc_cache, torch.device("cpu")
+        )
+        st, hp, hr, mlp_in, _ = post_cache[0]
+        y_cached = layer.forward_mlp_from_residual(st, hp, hr, mlp_in, ctx)
+        y_full = layer(sample.hidden, sample.rope, ctx)
+        self.assertLessEqual(float((y_cached - y_full).abs().max().item()), 1e-6)
+
+        # 3. CUDA native PyTorch FlashAttention-2 with sinks parity (MHA + GQA + odd valid + padding)
+        if torch.cuda.is_available() and os.environ.get("MAGI2_RUN_CUDA_TESTS") == "1":
+            dev = torch.device("cuda")
+            for h_q, h_kv, seq_len, valid in ((8, 8, 64, 53), (16, 4, 128, 128)):
+                q = torch.randn(seq_len, h_q, 128, device=dev, dtype=torch.bfloat16)
+                k = torch.randn(seq_len, h_kv, 128, device=dev, dtype=torch.bfloat16)
+                v = torch.randn(seq_len, h_kv, 128, device=dev, dtype=torch.bfloat16)
+                sinks = torch.randn(h_q, device=dev, dtype=torch.float32) * 1.5
+                ref = _chunked_attention_with_sinks(q, k, v, sinks, valid)
+                got = attention_with_sinks(q, k, v, sinks, valid)
+                self.assertLess(float((ref.float() - got.float()).abs().max().item()), 0.02)
+                if valid < seq_len:
+                    self.assertEqual(float(got[valid:].abs().max().item()), 0.0)
 
 
 if __name__ == "__main__":

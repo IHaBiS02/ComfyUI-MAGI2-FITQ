@@ -403,6 +403,37 @@ def attention_with_sinks(
             return out_valid
         return torch.cat([out_valid, out_valid.new_zeros(seq_len - valid, h_q, head_dim)], dim=0)
 
+    if (
+        sinks is not None
+        and q.is_cuda
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and valid > 0
+        and head_dim <= 256
+        and torch.cuda.get_device_capability(q.device)[0] >= 8
+        and hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention")
+    ):
+        try:
+            q_b = q[:valid].transpose(0, 1).unsqueeze(0).contiguous()
+            k_b = k[:valid].transpose(0, 1).unsqueeze(0)
+            v_b = v[:valid].transpose(0, 1).unsqueeze(0)
+            group = h_q // k.shape[1]
+            if group > 1:
+                k_b = k_b.repeat_interleave(group, dim=1)
+                v_b = v_b.repeat_interleave(group, dim=1)
+            k_b = k_b.contiguous()
+            v_b = v_b.contiguous()
+            fa_res = torch.ops.aten._scaled_dot_product_flash_attention(
+                q_b, k_b, v_b, 0.0, False, False, scale=head_dim ** -0.5
+            )
+            out_f, lse = fa_res[0], fa_res[1]
+            weight = torch.sigmoid(lse[0, :, :valid].float().transpose(0, 1) - sinks.float().reshape(1, h_q))
+            out_valid = (out_f[0].transpose(0, 1).float() * weight.unsqueeze(-1)).to(q.dtype)
+            if valid == seq_len:
+                return out_valid
+            return torch.cat([out_valid, out_valid.new_zeros(seq_len - valid, h_q, head_dim)], dim=0)
+        except (RuntimeError, NotImplementedError, AttributeError):
+            pass
+
     if sinks is None and valid > 0:
         qv = q[:valid].transpose(0, 1).unsqueeze(0)
         kv = k[:valid].transpose(0, 1).unsqueeze(0)
@@ -453,7 +484,7 @@ class Magi2Attention(nn.Module):
         self.q_norm = ModalityRMSNorm(d, num_modality, out_dtype=torch.float32, weight_bias=wb)
         self.k_norm = ModalityRMSNorm(d, num_modality, out_dtype=torch.float32, weight_bias=wb)
 
-    def forward(
+    def forward_before_proj(
         self,
         x: torch.Tensor,
         rope: torch.Tensor,
@@ -462,6 +493,7 @@ class Magi2Attention(nn.Module):
         local_attn_spec: Optional[LocalAttnSpec] = None,
         allow_unmasked_local: bool = False,
     ) -> torch.Tensor:
+        """Compute attention output right before `self.linear_proj` (exact pre-projection activations)."""
         rows = x.shape[0]
         h_q, h_kv, d = self.num_heads_q, self.num_heads_kv, self.head_dim
         x_norm = self.pre_norm(x, ctx.sizes)
@@ -486,5 +518,18 @@ class Magi2Attention(nn.Module):
             spec = None
         out = attention_with_sinks(q, k, v, self.sinks, ctx.valid, local_attn_spec=spec)
         gate = torch.sigmoid(g.float()).view(rows, h_q, 1)
-        out = (out[ctx.perm].float() * gate).reshape(rows, self.q_size).to(x.dtype)
-        return self.linear_proj(out, ctx.sizes)
+        return (out[ctx.perm].float() * gate).reshape(rows, self.q_size).to(x.dtype)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        rope: torch.Tensor,
+        ctx: ForwardContext,
+        *,
+        local_attn_spec: Optional[LocalAttnSpec] = None,
+        allow_unmasked_local: bool = False,
+    ) -> torch.Tensor:
+        proj_in = self.forward_before_proj(
+            x, rope, ctx, local_attn_spec=local_attn_spec, allow_unmasked_local=allow_unmasked_local
+        )
+        return self.linear_proj(proj_in, ctx.sizes)

@@ -653,6 +653,42 @@ def replay_causal_w2_head_hessian_only(
 
 
 @torch.no_grad()
+def _collect_head_w13_hessians_fast_ldlq(
+    xq_head_dev: list[torch.Tensor],
+    routed_indices: list[tuple[torch.Tensor, torch.Tensor]],
+    *,
+    num_experts: int,
+    d_head: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Fast GPU-resident `H_w13` accumulation for pure LDLQ (`gptaq_alpha == 0`) with 1 CPU copy per head."""
+    h_w13_sum = torch.zeros((num_experts, d_head, d_head), dtype=torch.float32, device=device)
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32 if device.type == "cuda" else False
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        for xq_g, (gather_c, offsets_c) in zip(xq_head_dev, routed_indices):
+            total_routed = int(offsets_c[-1].item())
+            if total_routed == 0:
+                continue
+            g_gpu = gather_c.to(device=device, dtype=torch.long)
+            off_list = offsets_c.tolist()
+            for e in range(num_experts):
+                st_i, en_i = off_list[e], off_list[e + 1]
+                if en_i <= st_i:
+                    continue
+                for r0 in range(st_i, en_i, 8192):
+                    r1 = min(r0 + 8192, en_i)
+                    xe = xq_g.index_select(0, g_gpu[r0:r1]).float()
+                    h_w13_sum[e].add_(xe.t() @ xe)
+            del g_gpu
+    finally:
+        if device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+    return h_w13_sum.cpu()
+
+
+@torch.no_grad()
 def _collect_head_w2_hessians_fast_ldlq(
     xq_head_dev: list[torch.Tensor],
     routed_indices: list[tuple[torch.Tensor, torch.Tensor]],
@@ -1359,15 +1395,36 @@ def quantize_moe_layer_sequential_gptaq(
             del st, h_eff_13, c_norm_13, h_eff_2, c_norm_2, w13_h, w2_h, routed
             continue
 
-        # Pre-stage this head's compact [S, D] activations on `dev` once for fast GPU H_w13 accumulation.
+        # Pre-stage this head's compact [S, D] activations on `dev` once for fast GPU H_w13/H_w2 accumulation.
         xq_head_dev = (
             [mi_q.view(-1, h_cnt, d_head)[:, h].to(device=dev) for mi_q in moe_in_q_list]
             if (pure_ldlq and dev.type == "cuda")
             else None
         )
+        h_w13_fast_cpu: Optional[torch.Tensor] = None
+        if (
+            pure_ldlq
+            and xq_head_dev is not None
+            and (e_cnt * d_head * d_head * 4) <= (1 << 30)
+        ):
+            h_w13_fast_cpu = _collect_head_w13_hessians_fast_ldlq(
+                xq_head_dev,
+                routed,
+                num_experts=e_cnt,
+                d_head=d_head,
+                device=dev,
+            )
 
         # Production causal expert-streamed path: O(K^2) RAM per expert, ZERO retained W2 activations!
         def _w13_hc_provider(e_idx: int) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+            if h_w13_fast_cpu is not None:
+                return shrink_single_expert_hessian(
+                    h_w13_fast_cpu[e_idx],
+                    None,
+                    float(counts[e_idx].item()),
+                    h_head_13_norm,
+                    min_tokens=min_tokens_shrink,
+                )
             h_sum = torch.zeros((d_head, d_head), dtype=torch.float64)
             c_sum = None if pure_ldlq else torch.zeros((d_head, d_head), dtype=torch.float64)
             n_e = 0
@@ -1598,6 +1655,8 @@ def quantize_moe_layer_sequential_gptaq(
                 del w13_s8
             if h_w2_fast_sum is not None:
                 del h_w2_fast_sum
+            if h_w13_fast_cpu is not None:
+                del h_w13_fast_cpu
         hw = Fitq2HeadWeights(
             code_w13=code_w13,
             unit_w13=u13,

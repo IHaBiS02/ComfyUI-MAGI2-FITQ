@@ -243,6 +243,28 @@ class Magi2TransformerLayer(nn.Module):
             sinkhorn_eps=self._mhc_sinkhorn_eps,
         )
 
+    def finish_attention_residual(
+        self,
+        x: torch.Tensor,
+        attn_out: torch.Tensor,
+        h_post_a: Optional[torch.Tensor],
+        h_res_a: Optional[torch.Tensor],
+        ctx: ForwardContext,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor]:
+        """Finish the attention residual/mHC/post-norm given `attn_out`, returning `(state, h_post_m, h_res_m, mlp_in)`."""
+        if not self.mhc_enabled:
+            if self.attn_post_norm is not None:
+                attn_out = self.attn_post_norm(attn_out, ctx.sizes)
+            x_mid = x + attn_out
+            return x_mid, None, None, x_mid
+
+        s = x.view(x.shape[0], self.num_stream, -1)
+        post_fn = FlagshipHyperConnection.post if self.mhc_style == "flagship" else preview_mhc_post
+        assert h_post_a is not None and h_res_a is not None
+        s = post_fn(s, attn_out, h_post_a, h_res_a)
+        h_post_m, h_res_m, inp_m = self.mhc_pre_mlp(s, ctx)
+        return s, h_post_m, h_res_m, inp_m
+
     def forward_attention_residual(
         self,
         x: torch.Tensor,
@@ -257,24 +279,32 @@ class Magi2TransformerLayer(nn.Module):
             attn_out = self.attention(
                 x, rope, ctx, local_attn_spec=local_attn_spec, allow_unmasked_local=allow_unmasked_local
             )
-            if self.attn_post_norm is not None:
-                attn_out = self.attn_post_norm(attn_out, ctx.sizes)
-            x_mid = x + attn_out
-            return x_mid, None, None, x_mid
+            return self.finish_attention_residual(x, attn_out, None, None, ctx)
 
         s = x.view(x.shape[0], self.num_stream, -1)
-        post_fn = FlagshipHyperConnection.post if self.mhc_style == "flagship" else preview_mhc_post
         h_post_a, h_res_a, inp_a = self.mhc_pre_attn(s, ctx)
-        s = post_fn(
-            s,
-            self.attention(
-                inp_a, rope, ctx, local_attn_spec=local_attn_spec, allow_unmasked_local=allow_unmasked_local
-            ),
-            h_post_a,
-            h_res_a,
+        attn_out = self.attention(
+            inp_a, rope, ctx, local_attn_spec=local_attn_spec, allow_unmasked_local=allow_unmasked_local
         )
-        h_post_m, h_res_m, inp_m = self.mhc_pre_mlp(s, ctx)
-        return s, h_post_m, h_res_m, inp_m
+        return self.finish_attention_residual(x, attn_out, h_post_a, h_res_a, ctx)
+
+    def forward_mlp_from_residual(
+        self,
+        state: torch.Tensor,
+        h_post_m: Optional[torch.Tensor],
+        h_res_m: Optional[torch.Tensor],
+        mlp_in: torch.Tensor,
+        ctx: ForwardContext,
+    ) -> torch.Tensor:
+        """Run only the MLP + residual/mHC/post-norm branch from cached post-attention state."""
+        mlp_out = self.mlp(mlp_in, ctx)
+        if not self.mhc_enabled:
+            if self.mlp_post_norm is not None:
+                mlp_out = self.mlp_post_norm(mlp_out, ctx.sizes)
+            return state + mlp_out
+        post_fn = FlagshipHyperConnection.post if self.mhc_style == "flagship" else preview_mhc_post
+        assert h_post_m is not None and h_res_m is not None
+        return post_fn(state, mlp_out, h_post_m, h_res_m).reshape(state.shape[0], -1)
 
     def forward(
         self,
@@ -288,14 +318,7 @@ class Magi2TransformerLayer(nn.Module):
         state, h_post_m, h_res_m, mlp_in = self.forward_attention_residual(
             x, rope, ctx, local_attn_spec=local_attn_spec, allow_unmasked_local=allow_unmasked_local
         )
-        mlp_out = self.mlp(mlp_in, ctx)
-        if not self.mhc_enabled:
-            if self.mlp_post_norm is not None:
-                mlp_out = self.mlp_post_norm(mlp_out, ctx.sizes)
-            return state + mlp_out
-        post_fn = FlagshipHyperConnection.post if self.mhc_style == "flagship" else preview_mhc_post
-        assert h_post_m is not None and h_res_m is not None
-        return post_fn(state, mlp_out, h_post_m, h_res_m).reshape(x.shape[0], -1)
+        return self.forward_mlp_from_residual(state, h_post_m, h_res_m, mlp_in, ctx)
 
 
 class _BlockContainer(nn.Module):
