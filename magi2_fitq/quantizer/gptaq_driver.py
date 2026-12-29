@@ -342,14 +342,33 @@ def capture_layer_inputs(
     return captured, y_out_list, moe_in_list, merge_in_list
 
 
+def _syrk_f64_cpu(x: torch.Tensor, *, device: Optional[torch.device] = None) -> torch.Tensor:
+    """Compute `X^T X` returning CPU FP64; uses IEEE FP32 (TF32 disabled) on low-FP64 CUDA GPUs for 50x speedup."""
+    dev = x.device if device is None else device
+    if dev.type == "cuda":
+        xg = x if x.device == dev else x.to(device=dev)
+        prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            xf = xg.float()
+            out = (xf.t() @ xf).to(dtype=torch.float64).cpu()
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+        return out
+    xd = x.double()
+    return (xd.t() @ xd).cpu()
+
+
 def compute_linear_hessian_only(
     q_inputs: list[torch.Tensor],
     *,
     row_chunk: int = 4096,
+    device: Optional[torch.device | str] = None,
 ) -> torch.Tensor:
     """Compute normalized `H = (1/N) X_q^T X_q` (FP64) for pure Block LDLQ (`gptaq_alpha == 0`)."""
     if not q_inputs:
         raise ValueError("Empty input list for compute_linear_hessian_only")
+    dev = torch.device(device) if device is not None else q_inputs[0].device
     k = int(q_inputs[0].shape[-1])
     h_sum = torch.zeros((k, k), dtype=torch.float64)
     n_tok = 0
@@ -360,9 +379,7 @@ def compute_linear_hessian_only(
             continue
         for r0 in range(0, rows, step):
             r1 = min(r0 + step, rows)
-            xq_d = xq[r0:r1].double()
-            h_sum.add_(xq_d.t() @ xq_d)
-            del xq_d
+            h_sum.add_(_syrk_f64_cpu(xq[r0:r1], device=dev))
         n_tok += rows
     if n_tok <= 0:
         return torch.eye(k, dtype=torch.float64)
@@ -507,9 +524,8 @@ def _route_head_samples(
                 s_e, e_e = off_list[e], off_list[e + 1]
                 if e_e > s_e:
                     exp_buckets[e].append(g_cpu[s_e:e_e] + int(r0))
-            xq_d = xq_c.double()
-            h_head.add_((xq_d.t() @ xq_d).cpu())
-            del xq_c, xq_d, g_c, off_c
+            h_head.add_(_syrk_f64_cpu(xq_c, device=device))
+            del xq_c, g_c, off_c
 
         offsets_list = [0]
         flat_parts: list[torch.Tensor] = []
@@ -631,9 +647,8 @@ def replay_causal_w2_head_hessian_only(
                     replay_dtype=replay_dtype,
                     interop=interop,
                 )
-                act_q_d = act_q.double()
-                h_head_w2.add_((act_q_d.t() @ act_q_d).cpu())
-                del xq_rows, act_q, act_q_d
+                h_head_w2.add_(_syrk_f64_cpu(act_q, device=dev))
+                del xq_rows, act_q
     return h_head_w2
 
 
@@ -694,10 +709,9 @@ def compute_causal_w2_expert_h_only_streamed(
                 replay_dtype=replay_dtype,
                 interop=interop,
             )
-            act_q_d = act_q.double()
-            h_sum.add_((act_q_d.t() @ act_q_d).cpu())
+            h_sum.add_(_syrk_f64_cpu(act_q, device=dev))
             n_e += r1 - r0
-            del xq_rows, act_q, act_q_d
+            del xq_rows, act_q
     h_eff, _ = shrink_single_expert_hessian(
         h_sum, None, float(n_e), h_head_w2_norm, min_tokens=min_tokens_shrink
     )
@@ -1224,24 +1238,37 @@ def quantize_moe_layer_sequential_gptaq(
             del st, h_eff_13, c_norm_13, h_eff_2, c_norm_2, w13_h, w2_h, routed
             continue
 
+        # Pre-stage this head's compact [S, D] activations on `dev` once for fast GPU H_w13 accumulation.
+        xq_head_dev = (
+            [mi_q.view(-1, h_cnt, d_head)[:, h].to(device=dev) for mi_q in moe_in_q_list]
+            if (pure_ldlq and dev.type == "cuda")
+            else None
+        )
+
         # Production causal expert-streamed path: O(K^2) RAM per expert, ZERO retained W2 activations!
         def _w13_hc_provider(e_idx: int) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
             h_sum = torch.zeros((d_head, d_head), dtype=torch.float64)
             c_sum = None if pure_ldlq else torch.zeros((d_head, d_head), dtype=torch.float64)
             n_e = 0
             if pure_ldlq:
-                for mi_q, (gather_c, offsets_c) in zip(moe_in_q_list, routed):
+                for s_i, (mi_q, (gather_c, offsets_c)) in enumerate(zip(moe_in_q_list, routed)):
                     st_i = int(offsets_c[e_idx].item())
                     en_i = int(offsets_c[e_idx + 1].item())
                     if en_i <= st_i:
                         continue
-                    xq_h = mi_q.view(-1, h_cnt, d_head)[:, h]
-                    for r0 in range(st_i, en_i, 4096):
-                        r1 = min(r0 + 4096, en_i)
-                        idx = gather_c[r0:r1].long()
-                        xq_e = xq_h.index_select(0, idx).double()
-                        h_sum.add_(xq_e.t() @ xq_e)
-                        del xq_e
+                    if xq_head_dev is not None:
+                        xq_h_g = xq_head_dev[s_i]
+                        for r0 in range(st_i, en_i, 8192):
+                            r1 = min(r0 + 8192, en_i)
+                            idx_g = gather_c[r0:r1].to(device=dev, dtype=torch.long)
+                            h_sum.add_(_syrk_f64_cpu(xq_h_g.index_select(0, idx_g), device=dev))
+                            del idx_g
+                    else:
+                        xq_h = mi_q.view(-1, h_cnt, d_head)[:, h]
+                        for r0 in range(st_i, en_i, 4096):
+                            r1 = min(r0 + 4096, en_i)
+                            idx = gather_c[r0:r1].long()
+                            h_sum.add_(_syrk_f64_cpu(xq_h.index_select(0, idx), device=dev))
                     n_e += en_i - st_i
             else:
                 assert c_sum is not None
@@ -1425,7 +1452,7 @@ def quantize_moe_layer_sequential_gptaq(
         heads_out.append(hw)
         sqnr13_vals.append(sq13)
         sqnr2_vals.append(sq2)
-        del routed, w13_h, w2_h
+        del routed, w13_h, w2_h, xq_head_dev
 
     if sensitivity_collector is not None and sens_w13_weights:
         from .sensitivity_bpw import moe_bank_code_key, probe_moe_bank_sensitivity

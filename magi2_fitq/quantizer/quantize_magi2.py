@@ -1518,7 +1518,7 @@ def quantize_magi2_checkpoint(
                     cap_q_attn = _capture_attention_inputs(layer_mod, samples_q, {local_mod}, exec_dev)
                     ck, tensor, code = selected[local_mod]
                     if pure_ldlq:
-                        h_mat = compute_linear_hessian_only(cap_q_attn[local_mod])
+                        h_mat = compute_linear_hessian_only(cap_q_attn[local_mod], device=exec_dev)
                         c_mat = None
                     else:
                         st = compute_linear_stats_from_pairs(cap_fp.pop(local_mod), cap_q_attn[local_mod])
@@ -1556,7 +1556,7 @@ def quantize_magi2_checkpoint(
                     for local_mod in sorted(mid_names):
                         ck, tensor, code = selected[local_mod]
                         if pure_ldlq:
-                            h_mat = compute_linear_hessian_only(cap_q_mid[local_mod])
+                            h_mat = compute_linear_hessian_only(cap_q_mid[local_mod], device=exec_dev)
                             c_mat = None
                         else:
                             st = compute_linear_stats_from_pairs(cap_fp.pop(local_mod), cap_q_mid[local_mod])
@@ -1632,7 +1632,7 @@ def quantize_magi2_checkpoint(
                         cap_q_sd = _capture_mlp_pre_inputs(layer_mod, samples_q, {"mlp.shared_down_proj"}, exec_dev)
                         ck, tensor, code = selected["mlp.shared_down_proj"]
                         if pure_ldlq:
-                            h_mat = compute_linear_hessian_only(cap_q_sd["mlp.shared_down_proj"])
+                            h_mat = compute_linear_hessian_only(cap_q_sd["mlp.shared_down_proj"], device=exec_dev)
                             c_mat = None
                         else:
                             st = compute_linear_stats_from_pairs(
@@ -1672,7 +1672,7 @@ def quantize_magi2_checkpoint(
                         ]
                         ck, tensor, code = selected["mlp.merge_linear"]
                         if pure_ldlq:
-                            h_mat = compute_linear_hessian_only(merge_in_q_list)
+                            h_mat = compute_linear_hessian_only(merge_in_q_list, device=exec_dev)
                             c_mat = None
                         else:
                             st = compute_linear_stats_from_pairs(merge_in_fp_list, merge_in_q_list)
@@ -1710,7 +1710,7 @@ def quantize_magi2_checkpoint(
                         )
                         ck, tensor, code = selected["mlp.down_proj"]
                         if pure_ldlq:
-                            h_mat = compute_linear_hessian_only(cap_q_down["mlp.down_proj"])
+                            h_mat = compute_linear_hessian_only(cap_q_down["mlp.down_proj"], device=exec_dev)
                             c_mat = None
                         else:
                             st = compute_linear_stats_from_pairs(cap_fp.pop("mlp.down_proj"), cap_q_down["mlp.down_proj"])

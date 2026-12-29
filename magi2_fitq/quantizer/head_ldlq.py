@@ -329,10 +329,10 @@ def _quantize_head_bank_batched_cuda(
     s_row_min = float(torch.finfo(torch.float32).tiny)
     s_row_max = float(torch.finfo(torch.float32).max)
     free_bytes, _ = torch.cuda.mem_get_info(gpu)
-    budget_bytes = min(512 << 20, max(64 << 20, int(free_bytes * 0.35)))
+    budget_bytes = min(4 << 30, max(64 << 20, int(free_bytes * 0.40)))
     # Working matrix [B, N, K] fp32 + U [B, K, K] fp64/fp32 + panel scratch
     per_exp_bytes = max(1, (n_out * k_in * 8) + (k_in * k_in * 16) + (n_out * 128 * 4))
-    batch_e = max(1, min(e_cnt, 64, budget_bytes // per_exp_bytes))
+    batch_e = max(1, min(e_cnt, 128, budget_bytes // per_exp_bytes))
 
     sqnr_sum = 0.0
     panel_size = 128
