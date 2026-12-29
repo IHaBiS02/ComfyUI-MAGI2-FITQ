@@ -59,6 +59,7 @@ from .calib_flow import Block0CalibrationSample, DEFAULT_CALIB_SIGMAS, build_flo
 from .gptaq_driver import (
     _infer_layer_dtype,
     _move_layer_core_to_device,
+    _prewarm_fitq_cuda_runtime,
     capture_layer_inputs,
     compute_linear_hessian_only,
     compute_linear_stats_from_pairs,
@@ -148,6 +149,7 @@ def estimate_quantized_plan(
     calib_tokens: int = 8192,
     max_sample_tokens: Optional[int] = None,
     rot_in_max: int = 1024,
+    num_workers: int = 1,
     source_dtypes: Optional[Mapping[str, str]] = None,
     interop: Optional[FitqInterop] = None,
 ) -> dict[str, Any]:
@@ -285,20 +287,22 @@ def estimate_quantized_plan(
         + (4 * c_toks * config.moe_input_width * 2 if moe_layers else 0)
         + (c_toks * config.moe.top_k * 4 if moe_layers else 0)
     )
-    # Working-layer RAM includes unquantized source layer + packed output layer + peak 1-head extraction + 1 packed MoE shard.
-    rtn_ram_bytes = max_dense_layer_bytes + max_packed_layer_bytes + one_head_extract_bytes + per_layer_moe_bytes + (64 << 20)
+    n_workers = max(1, min(int(num_workers), max(1, heads))) if moe_layers else 1
+    w2_fast_bank_bytes = (experts * d_exp * d_exp * 4) if (moe_layers and (experts * d_exp * d_exp * 4) <= (6 << 30)) else 0
+    # Working-layer RAM includes unquantized source layer + packed output layer + peak concurrent head extraction + 1 packed MoE shard.
+    rtn_ram_bytes = max_dense_layer_bytes + max_packed_layer_bytes + n_workers * one_head_extract_bytes + per_layer_moe_bytes + (64 << 20)
     gptaq_rtn_w2_ram_bytes = (
         rtn_ram_bytes
         + max_dense_layer_bytes  # live BF16 teacher `layer_mod` alongside canonical CPU source dict
         + calib_host_bytes
-        + max(core_hessian_peak_bytes, w13_hessian_1exp_bytes)
+        + n_workers * max(core_hessian_peak_bytes, w13_hessian_1exp_bytes)
         + (128 << 20)
     )
     gptaq_full_ram_bytes = (
         rtn_ram_bytes
         + max_dense_layer_bytes
         + calib_host_bytes
-        + max(core_hessian_peak_bytes, w13_hessian_1exp_bytes, w2_hessian_1exp_bytes)
+        + max(core_hessian_peak_bytes, n_workers * max(w13_hessian_1exp_bytes, w2_hessian_1exp_bytes, w2_fast_bank_bytes))
         + (256 << 20)
     )
     # Sequence-dependent compute-device scratch for one calibration sample of length `s_toks`:
@@ -864,6 +868,28 @@ def _validate_output_destination(src: Path, dst: Path, *, overwrite: bool) -> No
             _verify_exclusively_owned_checkpoint_dir(dst)
 
 
+def _validate_auxiliary_output_path(src: Path, aux_path: Path, *, overwrite: bool, label: str = "auxiliary output") -> None:
+    """Prevent auxiliary output files (e.g. sensitivity JSON) from overwriting source files, symlinks, or unauthorized files."""
+    if aux_path.is_symlink():
+        raise ValueError(f"Refusing to write {label} to symlink path: {aux_path}")
+    if aux_path.exists() and aux_path.is_dir():
+        raise ValueError(f"{label} path is a directory, expected file path: {aux_path}")
+    src_res = src.resolve()
+    aux_res = aux_path.resolve()
+    if aux_res == src_res:
+        raise ValueError(f"{label} path must differ from source directory: {aux_res}")
+    try:
+        aux_res.relative_to(src_res)
+        raise ValueError(f"Refusing to write {label} inside source checkpoint directory {src_res}: {aux_res}")
+    except ValueError as exc:
+        if "Refusing to write" in str(exc):
+            raise
+    if aux_path.exists() and not overwrite:
+        raise FileExistsError(
+            f"{label} file {aux_path} already exists; pass overwrite=True / --overwrite to replace it."
+        )
+
+
 def _acquire_destination_lock(dst: Path) -> tuple[int, Path]:
     """Acquire non-blocking exclusive OS lock on a stable regular lockfile inode (shared with readers)."""
     lock_path = dst.parent / f".{dst.name}.publish.lock"
@@ -1360,6 +1386,8 @@ def quantize_magi2_checkpoint(
 
     # Validate destination safety, calibration sample contract & CPU encoder guard BEFORE creating any directory.
     _validate_output_destination(src, dst, overwrite=overwrite)
+    if save_sensitivity_path is not None:
+        _validate_auxiliary_output_path(src, Path(save_sensitivity_path), overwrite=overwrite, label="save_sensitivity_path")
     if calib_samples is not None:
         _validate_calib_samples_for_config(calib_samples, config)
     enc_devices = resolve_encoder_devices(
@@ -1930,8 +1958,8 @@ def quantize_magi2_checkpoint(
                 def _rtn_one_head(h_idx: int, head_enc_dev: Optional[torch.device]):
                     with rtn_io_lock:
                         w13, w2 = extract_canonical_head_experts_from_weight_map(wmap, l_idx, h_idx, config)
-                    sw13 = w13[0].detach().cpu() if sensitivity_stats is not None else None
-                    sw2 = w2[0].detach().cpu() if sensitivity_stats is not None else None
+                    sw13 = w13[0].detach().cpu().clone() if sensitivity_stats is not None else None
+                    sw2 = w2[0].detach().cpu().clone() if sensitivity_stats is not None else None
                     hw, hm = quantize_head_expert_bank(
                         w13,
                         w2,
@@ -1951,9 +1979,8 @@ def quantize_magi2_checkpoint(
 
                 cuda_rtn_workers = [d for d in enc_devices if d.type == "cuda"]
                 if len(cuda_rtn_workers) > 1 and h_total > 1:
-                    for wd in cuda_rtn_workers:
-                        with torch.cuda.device(wd):
-                            _ = torch.empty(1, device=wd)
+                    active_rtn_workers = cuda_rtn_workers[:h_total]
+                    _prewarm_fitq_cuda_runtime(active_rtn_workers, interop, beam=preset.expert_beam)
                     q_rtn: queue.Queue[int] = queue.Queue()
                     for h_i in range(h_total):
                         q_rtn.put(h_i)
@@ -1962,28 +1989,36 @@ def quantize_magi2_checkpoint(
                     rtn_err_lock = threading.Lock()
 
                     def _rtn_worker(gpu_dev: torch.device) -> None:
-                        with torch.cuda.device(gpu_dev):
-                            while not rtn_abort.is_set():
-                                try:
-                                    hi = q_rtn.get_nowait()
-                                except queue.Empty:
-                                    return
-                                try:
+                        try:
+                            with torch.cuda.device(gpu_dev):
+                                while not rtn_abort.is_set():
+                                    try:
+                                        hi = q_rtn.get_nowait()
+                                    except queue.Empty:
+                                        return
                                     rtn_results[hi] = _rtn_one_head(hi, gpu_dev)
-                                except BaseException as exc:
-                                    rtn_abort.set()
-                                    with rtn_err_lock:
-                                        rtn_errors.append(exc)
-                                    return
+                        except BaseException as exc:
+                            rtn_abort.set()
+                            with rtn_err_lock:
+                                rtn_errors.append(exc)
 
                     r_threads = [
                         threading.Thread(target=_rtn_worker, args=(wd,), name=f"magi2-rtn-gpu{wd.index}", daemon=True)
-                        for wd in cuda_rtn_workers[:h_total]
+                        for wd in active_rtn_workers
                     ]
-                    for t in r_threads:
-                        t.start()
-                    for t in r_threads:
-                        t.join()
+                    started_rtn: list[threading.Thread] = []
+                    try:
+                        for t in r_threads:
+                            t.start()
+                            started_rtn.append(t)
+                        for t in started_rtn:
+                            t.join()
+                    except BaseException:
+                        rtn_abort.set()
+                        raise
+                    finally:
+                        for t in started_rtn:
+                            t.join()
                     if rtn_errors:
                         raise rtn_errors[0]
                 else:
@@ -2088,23 +2123,6 @@ def quantize_magi2_checkpoint(
         quant_layers_stats["gptaq_alpha"] = float(gptaq_alpha)
         quant_layers_stats["gptaq_w2"] = str(gptaq_w2)
         quant_layers_stats["code_map_entries"] = len(resolved_code_map) if resolved_code_map else 0
-        if sensitivity_stats is not None and save_sensitivity_path is not None:
-            sens_out = Path(save_sensitivity_path)
-            sens_out.parent.mkdir(parents=True, exist_ok=True)
-            sens_out.write_text(
-                json.dumps(
-                    {
-                        "variant": config.variant,
-                        "mode": quant_layers_stats["mode"],
-                        "gptaq_alpha": float(gptaq_alpha),
-                        "layer_stats": sensitivity_stats,
-                    },
-                    indent=2,
-                    sort_keys=True,
-                ),
-                encoding="utf-8",
-            )
-            logging.info("Saved FITQ 2.0 2-point sensitivity map (%d entries) to %s", len(sensitivity_stats), sens_out)
         write_manifest(staging_dir, config, core_meta, moe_shards_meta, quant_summary=quant_layers_stats)
 
         # Verify complete staged checkpoint (canonical names, sizes, SHA-256 + full meta-model schema) before publishing!
@@ -2112,6 +2130,30 @@ def quantize_magi2_checkpoint(
         if not rep["ok"]:
             raise RuntimeError(f"Staged checkpoint failed verification: {rep['errors']}")
         validate_checkpoint_structure(staging_dir, interop=interop)
+
+        if sensitivity_stats is not None and save_sensitivity_path is not None:
+            sens_out = Path(save_sensitivity_path)
+            _validate_auxiliary_output_path(src, sens_out, overwrite=overwrite, label="save_sensitivity_path")
+            sens_out.parent.mkdir(parents=True, exist_ok=True)
+            sens_tmp = sens_out.parent / f".{sens_out.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+            try:
+                sens_tmp.write_text(
+                    json.dumps(
+                        {
+                            "variant": config.variant,
+                            "mode": quant_layers_stats["mode"],
+                            "gptaq_alpha": float(gptaq_alpha),
+                            "layer_stats": sensitivity_stats,
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    ),
+                    encoding="utf-8",
+                )
+                os.replace(sens_tmp, sens_out)
+            finally:
+                sens_tmp.unlink(missing_ok=True)
+            logging.info("Saved FITQ 2.0 2-point sensitivity map (%d entries) to %s", len(sensitivity_stats), sens_out)
 
         # Re-validate destination immediately before publishing under exclusive lock (eliminates TOCTOU race).
         _validate_output_destination(src, dst, overwrite=overwrite)

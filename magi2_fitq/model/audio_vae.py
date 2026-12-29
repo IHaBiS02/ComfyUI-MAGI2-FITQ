@@ -373,6 +373,24 @@ class StableAudioOpenVAE(nn.Module):
         return torch.tanh(out) if self.soft_clip else out
 
 
+def _resample_poly_or_linear(wav: torch.Tensor, up: int, down: int) -> torch.Tensor:
+    """Resample `[B, C, S]` waveform by exact rational ratio `up / down` (sinc polyphase if scipy available)."""
+    if up == down:
+        return wav
+    dev = wav.device
+    dt = wav.dtype
+    try:
+        from scipy.signal import resample_poly
+        import numpy as np
+
+        arr = wav.detach().float().cpu().numpy()
+        out_np = resample_poly(arr, up=up, down=down, axis=-1).astype(np.float32)
+        return torch.from_numpy(out_np).to(device=dev, dtype=dt)
+    except Exception:
+        new_len = max(1, int(round(wav.shape[-1] * float(up) / float(down))))
+        return F.interpolate(wav.float(), size=new_len, mode="linear", align_corners=False).to(dtype=dt)
+
+
 class Magi2AudioVAE:
     """Unified ComfyUI Audio VAE handle supporting both Preview (`stable_audio_open`) and Flagship (`ear_vae`)."""
 
@@ -385,6 +403,7 @@ class Magi2AudioVAE:
         downsampling_ratio: int = 1024,
         mean: Optional[torch.Tensor] = None,
         std: Optional[torch.Tensor] = None,
+        preview_25hz_resample: bool = False,
     ) -> None:
         if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate <= 0:
             raise ValueError(f"Magi2AudioVAE requires positive integer sample_rate, got {sample_rate!r}")
@@ -396,6 +415,7 @@ class Magi2AudioVAE:
         self.model = model.eval().requires_grad_(False)
         self.sample_rate = sample_rate
         self.downsampling_ratio = downsampling_ratio
+        self.preview_25hz_resample = bool(preview_25hz_resample) and (vae_type == "stable_audio_open")
         if mean is not None or std is not None:
             if mean is None or std is None:
                 raise ValueError("Both mean and std must be provided together for Audio VAE normalization")
@@ -415,6 +435,9 @@ class Magi2AudioVAE:
 
     @property
     def latent_fps(self) -> float:
+        if self.preview_25hz_resample:
+            # Official SandAI MAGI-2-preview uses 441/512 sinc resample on Stable Audio Open (2048 hop @ 51.2 kHz = 25.0 Hz).
+            return (float(self.sample_rate) * 512.0 / 441.0) / float(self.downsampling_ratio)
         return float(self.sample_rate) / float(self.downsampling_ratio)
 
     @classmethod
@@ -426,6 +449,7 @@ class Magi2AudioVAE:
         stats_path: str | Path | None = None,
         device: torch.device | str = "cpu",
         allow_unsafe_pickle: bool = False,
+        preview_25hz_resample: bool = True,
     ) -> "Magi2AudioVAE":
         p = Path(path)
         if vae_type == "auto":
@@ -567,6 +591,7 @@ class Magi2AudioVAE:
             downsampling_ratio=model.downsampling_ratio,
             mean=mean,
             std=std,
+            preview_25hz_resample=preview_25hz_resample,
         )
 
     @torch.no_grad()
@@ -574,6 +599,8 @@ class Magi2AudioVAE:
         """`[2, S]` or `[B, 2, S]` waveform -> `[A, 64]` or `[B, A, 64]` latents."""
         squeeze = waveform.ndim == 2
         wav = waveform.unsqueeze(0) if squeeze else waveform
+        if self.preview_25hz_resample:
+            wav = _resample_poly_or_linear(wav, up=512, down=441)
         dev = next(self.model.parameters()).device
         z = self.model.encode(wav.float().to(dev))
         if self.mean is not None and self.std is not None:
@@ -591,4 +618,6 @@ class Magi2AudioVAE:
         if self.mean is not None and self.std is not None:
             z = z * self.std.to(dev) + self.mean.to(dev)
         wav = self.model.decode(z)
+        if self.preview_25hz_resample:
+            wav = _resample_poly_or_linear(wav, up=441, down=512)
         return wav[0] if squeeze else wav

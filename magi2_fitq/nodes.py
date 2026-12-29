@@ -21,6 +21,7 @@ from .config import (
 from .fitq_interop import get_fitq_interop
 from .loader.model_loader import Magi2ModelHandle, load_magi2_fitq2_checkpoint
 from .model.audio_vae import Magi2AudioVAE
+from .model.dit import estimate_activation_vram_bytes
 from .model.sampling import (
     Magi2References,
     Magi2Sequence,
@@ -95,7 +96,7 @@ class MAGI2ModelLoader:
                     ["auto", "none", "layer"],
                     {
                         "default": "auto",
-                        "tooltip": "CPU-to-GPU per-layer Core offloading for low-VRAM GPUs (e.g. 4-12 GB VRAM). 'auto' enables when core.safetensors + 2 GiB exceeds free VRAM.",
+                        "tooltip": "CPU-to-GPU per-layer Core offloading for low-VRAM GPUs (e.g. 4-12 GB VRAM). 'auto' enables when core + variant headroom exceeds free VRAM.",
                     },
                 ),
             },
@@ -512,6 +513,21 @@ class MAGI2Sampler:
             audio_latent_fps=audio_latent_fps,
             device=dev,
         )
+        if dev.type == "cuda":
+            est_act = estimate_activation_vram_bytes(cfg, pos_seq.total, dtype=model.compute_dtype)
+            try:
+                free_vram, _ = torch.cuda.mem_get_info(dev)
+                if est_act > int(free_vram):
+                    logging.warning(
+                        "MAGI2Sampler activation estimate (%.2f GiB for %d tokens on %s) exceeds free VRAM (%.2f GiB); "
+                        "consider reducing resolution/duration or setting head_buffer_slots=1.",
+                        est_act / (1024 ** 3),
+                        pos_seq.total,
+                        cfg.variant,
+                        free_vram / (1024 ** 3),
+                    )
+            except RuntimeError:
+                pass
         neg_seq = None
         if needs_cfg and negative is not None:
             keep_ref_uncond = (

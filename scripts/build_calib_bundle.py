@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 import logging
 import math
@@ -211,8 +212,10 @@ def _encode_texts_qwen35(
     else:
         max_mem: dict[Any, str] = {"cpu": "160GiB"}
         if device.type == "cuda":
-            idx = device.index if device.index is not None else 0
-            max_mem[idx] = f"{max(8, int(free_gb - 5))}GiB"
+            gpu_budget_gb = int(free_gb - 4.0)
+            if gpu_budget_gb >= 4:
+                idx = device.index if device.index is not None else 0
+                max_mem[idx] = f"{gpu_budget_gb}GiB"
         model = _TextModelCls.from_pretrained(
             str(text_encoder_dir),
             device_map="auto",
@@ -245,6 +248,53 @@ def _encode_texts_qwen35(
     return feats
 
 
+def _safe_load_wan_state_dict(vae_pth: Path, *, allow_unsafe_pickle: bool = False) -> dict[str, torch.Tensor]:
+    try:
+        sd = torch.load(str(vae_pth), map_location="cpu", weights_only=True)
+    except Exception as exc:
+        if not allow_unsafe_pickle:
+            raise RuntimeError(
+                f"Refusing unsafe pickle load of {vae_pth} (weights_only=True failed: {exc}). "
+                "Convert Wan2.2 VAE checkpoint to .safetensors or pass --allow-unsafe-pickle for trusted files."
+            ) from exc
+        logging.warning("Loading %s with weights_only=False (--allow-unsafe-pickle)", vae_pth)
+        sd = torch.load(str(vae_pth), map_location="cpu", weights_only=False)
+    if isinstance(sd, dict) and "state_dict" in sd and isinstance(sd["state_dict"], dict):
+        sd = sd["state_dict"]
+    return sd
+
+
+def _resolve_ear_vae_path(ckpt_root: Path, override: Path | None) -> Path:
+    if override is not None:
+        return override
+    for cand in (ckpt_root / "ear_vae", ckpt_root / "ear_vae.pyt"):
+        if cand.exists():
+            return cand
+    return ckpt_root / "ear_vae"
+
+
+def _compute_text_cache_digest(
+    prompts: list[str],
+    negative_prompt: str,
+    encoder_id: str,
+    *,
+    max_length: int = 512,
+) -> tuple[str, list[str], str]:
+    norm_prompts = [normalize_preview_prompt(p) for p in prompts]
+    norm_neg = normalize_preview_prompt(negative_prompt)
+    payload = json.dumps(
+        {
+            "prompts": norm_prompts,
+            "negative_prompt": norm_neg,
+            "encoder_id": encoder_id,
+            "max_length": int(max_length),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16], norm_prompts, norm_neg
+
+
 @torch.no_grad()
 def _encode_videos_wan22_or_fallback(
     vae_pth: Path | None,
@@ -253,25 +303,24 @@ def _encode_videos_wan22_or_fallback(
     *,
     z_dim: int = 48,
     device: torch.device,
+    allow_synthetic_fallback: bool = True,
+    allow_unsafe_pickle: bool = False,
 ) -> tuple[list[torch.Tensor], str]:
-    """Encode RGB videos through actual Wan2.2 VAE (`vae/Wan2.2_VAE.pth`) if loader is available."""
+    """Encode RGB videos through actual Wan2.2 VAE (`vae/Wan2.2_VAE.pth`); fail closed in real-clip mode."""
     t_lat, h_lat, w_lat = target_grid
+    wan_err: Exception | None = None
     if vae_pth is not None and vae_pth.is_file():
-        # Try ComfyUI's built-in Wan22 VAE or diffusers AutoencoderKLWan
         try:
             from comfy.ldm.wan.vae2_2 import WanVAE  # type: ignore
 
             logging.info("Encoding calibration videos via ComfyUI Wan2.2 VAE (%s)...", vae_pth)
-            sd = torch.load(str(vae_pth), map_location="cpu", weights_only=False)
-            if isinstance(sd, dict) and "state_dict" in sd:
-                sd = sd["state_dict"]
+            sd = _safe_load_wan_state_dict(vae_pth, allow_unsafe_pickle=allow_unsafe_pickle)
             vae = WanVAE(z_dim=z_dim, temperal_downsample=[False, True, True]).to(device=device, dtype=torch.bfloat16).eval()
             vae.load_state_dict(sd, strict=True)
             out_lat: list[torch.Tensor] = []
             for idx, vid in enumerate(videos_ncthw):
                 mu = vae.encode(vid.to(device=device, dtype=torch.bfloat16))[0].detach().float().cpu()
                 z = (mu - WAN22_LATENTS_MEAN) / WAN22_LATENTS_STD
-                # Match exact target_grid temporal length
                 if z.shape[1] >= t_lat:
                     z = z[:, :t_lat, :h_lat, :w_lat].contiguous()
                 else:
@@ -285,20 +334,29 @@ def _encode_videos_wan22_or_fallback(
                 torch.cuda.empty_cache()
             return out_lat, "comfy_wan22_vae"
         except Exception as exc:
-            logging.warning("ComfyUI Wan2.2 VAE direct load unavailable (%s); trying diffusers / normalized latent fallback.", exc)
+            wan_err = exc
+            if not allow_synthetic_fallback:
+                raise RuntimeError(
+                    f"Wan2.2 VAE encoding failed ({exc}); refusing silent synthetic fallback in strict mode "
+                    "(pass --allow-synthetic-fallback to opt in)."
+                ) from exc
+            logging.warning("ComfyUI Wan2.2 VAE direct load unavailable (%s); using synthetic latent fallback.", exc)
+    elif not allow_synthetic_fallback:
+        raise FileNotFoundError(
+            f"Wan2.2 VAE checkpoint not found at {vae_pth}; refusing silent synthetic fallback in strict mode "
+            "(pass --wan-vae-path or --allow-synthetic-fallback)."
+        )
 
     # Calibrated unit-variance spatiotemporally smooth latents matching Wan2.2 VAE latent statistics
     logging.info("Building spatiotemporally smooth Wan2.2-matched calibration latents grid=%s ...", target_grid)
     out_lat = []
     for idx, vid in enumerate(videos_ncthw):
-        # Downsample RGB to latent grid and project cleanly into 48 channels with unit variance
         v_small = torch.nn.functional.interpolate(
             vid.float().cpu(), size=(t_lat, h_lat, w_lat), mode="trilinear", align_corners=False
         )[0]  # [3, T, H, W]
         gen = torch.Generator(device="cpu").manual_seed(4200 + idx)
         proj = torch.randn((z_dim, 3), generator=gen, dtype=torch.float32) / math.sqrt(3.0)
         z = torch.einsum("dc,cthw->dthw", proj, v_small)
-        # Add smooth spatial-temporal residual channels so all 48 channels have full rank & realistic std ~ 1.0
         noise_low = torch.nn.functional.interpolate(
             torch.randn((1, z_dim, max(2, t_lat // 2), max(4, h_lat // 4), max(4, w_lat // 4)), generator=gen),
             size=(t_lat, h_lat, w_lat),
@@ -346,8 +404,15 @@ def _load_real_mp4_video(
     return vid[:, :num_frames].unsqueeze(0)
 
 
-def _load_real_mp4_audio(mp4_path: Path, seconds: float, sample_rate: int = 44100) -> torch.Tensor:
-    """Decode real MP4 stereo audio track via ffmpeg into `[1, 2, N]` float32 in `[-1, 1]`."""
+def _load_real_mp4_audio(
+    mp4_path: Path,
+    seconds: float,
+    *,
+    clip_idx: int = 0,
+    sample_rate: int = 44100,
+    allow_synthetic_fallback: bool = False,
+) -> tuple[torch.Tensor, str]:
+    """Decode real MP4 stereo audio track via ffmpeg into `([1, 2, N], provenance)`."""
     n_target = int(round(seconds * sample_rate))
     if not shutil.which("ffmpeg"):
         raise RuntimeError("ffmpeg is required for --real-clips-dir MP4 audio decoding")
@@ -359,24 +424,35 @@ def _load_real_mp4_audio(mp4_path: Path, seconds: float, sample_rate: int = 4410
     ]
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if proc.returncode != 0 or len(proc.stdout) < 8:
-        logging.warning("No decodable audio stream in %s; using procedural stereo fallback.", mp4_path.name)
-        return _make_procedural_audio(0, seconds, sample_rate=sample_rate)
+        err_msg = proc.stderr.decode(errors="ignore").strip()
+        if not allow_synthetic_fallback:
+            raise RuntimeError(
+                f"Failed to decode real audio stream from {mp4_path.name} (rc={proc.returncode}, bytes={len(proc.stdout)}, stderr={err_msg!r}); "
+                "refusing silent procedural audio substitution (pass --allow-synthetic-fallback to opt in)."
+            )
+        logging.warning("No decodable audio stream in %s (%s); using procedural stereo fallback (clip_idx=%d).", mp4_path.name, err_msg, clip_idx)
+        return _make_procedural_audio(clip_idx, seconds, sample_rate=sample_rate), "procedural_fallback"
     n_samples = len(proc.stdout) // 8  # 2 channels * 4 bytes float32
     arr = np.frombuffer(proc.stdout[: n_samples * 8], dtype=np.float32).reshape(n_samples, 2)
     wav = torch.from_numpy(arr.copy()).t().contiguous().clamp(-1.0, 1.0)  # [2, S]
     if wav.shape[1] < n_target:
         pad = torch.zeros((2, n_target - wav.shape[1]), dtype=torch.float32)
         wav = torch.cat([wav, pad], dim=1)
-    return wav[:, :n_target].unsqueeze(0)
+    return wav[:, :n_target].unsqueeze(0), "real_mp4_audio"
 
 
-def _load_prompt_for_clip(mp4_path: Path, clip_idx: int) -> str:
-    """Read paired `<stem>.txt`, `<stem>.json`, or ComfyUI `<stem>-api.json` prompt if present."""
+def _load_prompt_for_clip(
+    mp4_path: Path,
+    clip_idx: int,
+    *,
+    allow_synthetic_fallback: bool = False,
+) -> tuple[str, str]:
+    """Read paired `<stem>.txt`, `<stem>.json`, or ComfyUI `<stem>-api.json` positive prompt."""
     txt_p = mp4_path.with_suffix(".txt")
     if txt_p.is_file():
         text = txt_p.read_text(encoding="utf-8").strip()
         if text:
-            return text
+            return text, f"sidecar:{txt_p.name}"
     for cand in (mp4_path.with_name(f"{mp4_path.stem}-api.json"), mp4_path.with_suffix(".json")):
         if not cand.is_file():
             continue
@@ -384,15 +460,33 @@ def _load_prompt_for_clip(mp4_path: Path, clip_idx: int) -> str:
             doc = json.loads(cand.read_text(encoding="utf-8"))
             if isinstance(doc, dict):
                 if isinstance(doc.get("prompt"), str) and doc["prompt"].strip():
-                    return doc["prompt"].strip()
+                    return doc["prompt"].strip(), f"sidecar:{cand.name}"
+                # Prefer explicit positive prompt nodes over negative-prompt nodes in ComfyUI -api.json.
+                fallback_prompt: str | None = None
                 for node in doc.values():
-                    if isinstance(node, dict) and isinstance(node.get("inputs"), dict):
-                        p = node["inputs"].get("prompt")
+                    if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
+                        continue
+                    title = str((node.get("_meta") or {}).get("title", "")).lower()
+                    cls_t = str(node.get("class_type", "")).lower()
+                    is_neg = ("negative" in title) or ("neg" in cls_t)
+                    for key_name in ("prompt", "positive_prompt", "text"):
+                        p = node["inputs"].get(key_name)
                         if isinstance(p, str) and p.strip():
-                            return p.strip()
-        except Exception:
-            pass
-    return CALIB_PROMPTS[clip_idx % len(CALIB_PROMPTS)]
+                            if not is_neg:
+                                return p.strip(), f"sidecar:{cand.name}"
+                            if fallback_prompt is None:
+                                fallback_prompt = p.strip()
+                if fallback_prompt is not None:
+                    return fallback_prompt, f"sidecar:{cand.name}"
+        except Exception as exc:
+            if not allow_synthetic_fallback:
+                raise RuntimeError(f"Failed to parse sidecar prompt {cand}: {exc}") from exc
+    if not allow_synthetic_fallback:
+        raise FileNotFoundError(
+            f"No paired caption (.txt / -api.json / .json) found for real clip {mp4_path.name}; "
+            "refusing silent synthetic prompt substitution (pass --allow-synthetic-fallback to opt in)."
+        )
+    return CALIB_PROMPTS[clip_idx % len(CALIB_PROMPTS)], "procedural_fallback"
 
 
 def main() -> None:
@@ -402,10 +496,10 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True, help="Output .pt calibration bundle path")
     ap.add_argument("--variant", choices=("preview", "refiner", "flagship"), default="preview")
     ap.add_argument("--real-clips-dir", type=Path, default=None,
-                    help="Optional directory of real .mp4 clips (plus optional matching .txt / -api.json prompts)")
+                    help="Optional directory of real .mp4 clips (plus matching .txt / -api.json prompts)")
     ap.add_argument("--wan-vae-path", type=Path, default=None, help="Optional override path to Wan2.2_VAE.pth")
     ap.add_argument("--text-encoder-dir", type=Path, default=None, help="Optional override path to Qwen3.5 text_encoder dir")
-    ap.add_argument("--ear-vae-path", type=Path, default=None, help="Path to ear_vae.pyt / dir for flagship variant")
+    ap.add_argument("--ear-vae-path", type=Path, default=None, help="Path to ear_vae dir or ear_vae.pyt for flagship variant")
     ap.add_argument("--audio-stats-path", type=Path, default=None, help="Path to audio_latent_stats.safetensors for flagship variant")
     ap.add_argument("--num-clips", type=int, default=4, help="Number of diverse AV clips (default: 4)")
     ap.add_argument("--seconds", type=float, default=None,
@@ -416,6 +510,10 @@ def main() -> None:
                     help="Comma-separated Flow-Matching raw sigmas per clip (default: 0.15,0.50,0.85)")
     ap.add_argument("--reuse-text-feats", type=Path, default=None,
                     help="Optional existing .pt bundle to reuse encoded Qwen3.5 text_feat without reloading 27B LLM")
+    ap.add_argument("--allow-synthetic-fallback", action="store_true",
+                    help="Allow synthetic audio/video/prompt fallback when a real-clip modality or Wan2.2 VAE fails")
+    ap.add_argument("--allow-unsafe-pickle", action="store_true",
+                    help="Allow weights_only=False pickle loading for legacy trusted Wan2.2/EAR-VAE .pth/.pyt checkpoints")
     ap.add_argument("--device", default="cuda:0")
     args = ap.parse_args()
 
@@ -435,70 +533,135 @@ def main() -> None:
     fps = float(cfg.sampling.default_fps)
     stride_t, stride_h, stride_w = cfg.sampling.vae_stride
 
-    vid_t, aud_len = latent_lengths(seconds, fps, cfg)
-    grid = (vid_t, height // stride_h, width // stride_w)
     real_mp4s: list[Path] = []
+    prompt_provenance: list[str] = []
     if args.real_clips_dir is not None:
         real_mp4s = sorted(args.real_clips_dir.glob("*.mp4"))
         if not real_mp4s:
             raise FileNotFoundError(f"No .mp4 files found in --real-clips-dir {args.real_clips_dir}")
         num_clips = max(1, min(int(args.num_clips), len(real_mp4s)))
         real_mp4s = real_mp4s[:num_clips]
-        prompts = [_load_prompt_for_clip(p, i) for i, p in enumerate(real_mp4s)]
+        prompts: list[str] = []
+        for i, p in enumerate(real_mp4s):
+            ptxt, psrc = _load_prompt_for_clip(p, i, allow_synthetic_fallback=bool(args.allow_synthetic_fallback))
+            prompts.append(ptxt)
+            prompt_provenance.append(psrc)
         clip_source = "real_mp4"
     else:
         num_clips = max(1, min(int(args.num_clips), len(CALIB_PROMPTS)))
         prompts = CALIB_PROMPTS[:num_clips]
+        prompt_provenance = ["builtin_calib_prompt"] * num_clips
         clip_source = "procedural"
 
-    logging.info(
-        "Building %s calibration bundle (%s): %d clips x %d sigmas = %d samples | %dx%d @ %.1ffps (%.1fs) -> video_grid=%s, audio_len=%d",
-        args.variant, clip_source, num_clips, len(sigmas), num_clips * len(sigmas), width, height, fps, seconds, grid, aud_len,
-    )
+    # Preflight required VAE paths BEFORE spending minutes loading Qwen3.5-27B!
+    wan_pth = args.wan_vae_path or (args.ckpt_root / "vae" / "Wan2.2_VAE.pth")
+    if real_mp4s and not args.allow_synthetic_fallback and not wan_pth.is_file():
+        raise FileNotFoundError(
+            f"Wan2.2 VAE checkpoint not found at {wan_pth}; pass --wan-vae-path or --allow-synthetic-fallback."
+        )
+    if cfg.audio_vae_type == "ear_vae":
+        audio_vae_path = _resolve_ear_vae_path(args.ckpt_root, args.ear_vae_path)
+        stats_path = args.audio_stats_path or (args.ckpt_root / "audio_latent_stats.safetensors")
+        if not audio_vae_path.exists():
+            raise FileNotFoundError(f"EAR-VAE checkpoint not found at {audio_vae_path}; pass --ear-vae-path.")
+        if not stats_path.is_file():
+            raise FileNotFoundError(
+                f"Required EAR-VAE 64-ch stats file not found at {stats_path}; pass --audio-stats-path."
+            )
+    else:
+        audio_vae_path = args.ckpt_root / "stable-audio-open-1.0"
+        stats_path = None
+        if not audio_vae_path.exists():
+            raise FileNotFoundError(f"Stable Audio Open VAE not found at {audio_vae_path}.")
 
-    # 1. Text embeddings via real Qwen3.5-27B (or reused from existing bundle!)
+    # 1. Text embeddings via real Qwen3.5-27B (keyed strictly by SHA-256 digest of prompts + encoder!)
     te_dir = args.text_encoder_dir or (args.ckpt_root / "text_encoder")
-    text_cache_path = args.out.parent / f"qwen35_text_cache_{clip_source}_{num_clips}.pt"
+    encoder_id = str(te_dir.resolve()) if te_dir.exists() else str(te_dir)
+    prompt_digest, norm_prompts, norm_neg = _compute_text_cache_digest(prompts, DEFAULT_NEGATIVE_PROMPT, encoder_id)
+    text_cache_path = args.out.parent / f"qwen35_text_cache_{clip_source}_{num_clips}_{prompt_digest}.pt"
+
+    def _validate_text_cache(doc: dict[str, Any], path_label: Path) -> tuple[list[torch.Tensor], torch.Tensor | None]:
+        cached_feats = doc.get("text_feat")
+        if not isinstance(cached_feats, list) or len(cached_feats) < num_clips:
+            raise ValueError(f"Text cache {path_label} has {0 if not isinstance(cached_feats, list) else len(cached_feats)} entries, need {num_clips}")
+        if "prompt_digest" in doc and doc["prompt_digest"] != prompt_digest:
+            raise ValueError(
+                f"Text cache {path_label} prompt_digest mismatch ({doc['prompt_digest']} != {prompt_digest}); "
+                "refusing to pair mismatched prompts with calibration latents."
+            )
+        if "prompts" in doc and [normalize_preview_prompt(x) for x in doc["prompts"][:num_clips]] != norm_prompts:
+            raise ValueError(f"Text cache {path_label} prompts do not match requested clip prompts.")
+        if "negative_prompt" in doc and normalize_preview_prompt(str(doc["negative_prompt"])) != norm_neg:
+            raise ValueError(f"Text cache {path_label} negative_prompt does not match DEFAULT_NEGATIVE_PROMPT.")
+        return [t.to(torch.bfloat16) for t in cached_feats[:num_clips]], doc.get("neg_text_feat")
+
     if args.reuse_text_feats is not None and args.reuse_text_feats.is_file():
         prev = torch.load(str(args.reuse_text_feats), map_location="cpu", weights_only=True)
-        text_feats = [t.to(torch.bfloat16) for t in prev["text_feat"][:num_clips]]
-        neg_text_feat = prev.get("neg_text_feat")
-        logging.info("Reused %d Qwen3.5 text embeddings from %s", len(text_feats), args.reuse_text_feats)
+        text_feats, neg_text_feat = _validate_text_cache(prev, args.reuse_text_feats)
+        logging.info("Reused %d validated Qwen3.5 text embeddings from %s", len(text_feats), args.reuse_text_feats)
     elif text_cache_path.is_file():
         prev = torch.load(str(text_cache_path), map_location="cpu", weights_only=True)
-        text_feats = [t.to(torch.bfloat16) for t in prev["text_feat"][:num_clips]]
-        neg_text_feat = prev.get("neg_text_feat")
-        logging.info("Reused %d cached Qwen3.5 text embeddings from %s", len(text_feats), text_cache_path)
+        text_feats, neg_text_feat = _validate_text_cache(prev, text_cache_path)
+        logging.info("Reused %d validated cached Qwen3.5 text embeddings from %s", len(text_feats), text_cache_path)
     else:
         encoded = _encode_texts_qwen35(te_dir, [*prompts, DEFAULT_NEGATIVE_PROMPT], device=dev)
         text_feats = encoded[:num_clips]
         neg_text_feat = encoded[-1]
         text_cache_path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"text_feat": text_feats, "neg_text_feat": neg_text_feat}, str(text_cache_path))
+        torch.save(
+            {
+                "text_feat": text_feats,
+                "neg_text_feat": neg_text_feat,
+                "prompts": norm_prompts,
+                "negative_prompt": norm_neg,
+                "encoder_id": encoder_id,
+                "prompt_digest": prompt_digest,
+            },
+            str(text_cache_path),
+        )
         logging.info("Cached Qwen3.5 text embeddings to %s", text_cache_path)
 
-    # 2. Audio latents via REAL Audio VAE (EAR-VAE for Flagship, Stable Audio Open for Preview/Refiner)!
+    # 2. Audio latents via REAL Audio VAE (EAR-VAE for Flagship, Stable Audio Open 25Hz-resampled for Preview/Refiner)!
     if cfg.audio_vae_type == "ear_vae":
-        audio_vae_path = args.ear_vae_path or (args.ckpt_root / "ear_vae.pyt")
-        stats_path = args.audio_stats_path or (args.ckpt_root / "audio_latent_stats.safetensors")
         logging.info("Encoding %d stereo 44.1 kHz clips via EAR-VAE (%s)...", num_clips, audio_vae_path)
         audio_vae = Magi2AudioVAE.from_checkpoint(
             audio_vae_path,
             vae_type="ear_vae",
-            stats_path=stats_path if stats_path.is_file() else None,
+            stats_path=stats_path,
             device=dev,
+            allow_unsafe_pickle=bool(args.allow_unsafe_pickle),
         )
     else:
-        audio_vae_path = args.ckpt_root / "stable-audio-open-1.0"
         logging.info("Encoding %d stereo 44.1 kHz clips via Stable Audio Open VAE (%s)...", num_clips, audio_vae_path)
-        audio_vae = Magi2AudioVAE.from_checkpoint(audio_vae_path, vae_type="stable_audio_open", device=dev)
-    audio_z0: list[torch.Tensor] = []
-    for i in range(num_clips):
-        wav = (
-            _load_real_mp4_audio(real_mp4s[i], seconds, sample_rate=44100)
-            if real_mp4s
-            else _make_procedural_audio(i, seconds, sample_rate=44100)
+        audio_vae = Magi2AudioVAE.from_checkpoint(
+            audio_vae_path,
+            vae_type="stable_audio_open",
+            device=dev,
+            allow_unsafe_pickle=bool(args.allow_unsafe_pickle),
+            preview_25hz_resample=True,
         )
+    audio_latent_fps = float(audio_vae.latent_fps)
+    vid_t, aud_len = latent_lengths(seconds, fps, cfg, audio_latent_fps=audio_latent_fps)
+    grid = (vid_t, height // stride_h, width // stride_w)
+    logging.info(
+        "Building %s calibration bundle (%s): %d clips x %d sigmas = %d samples | %dx%d @ %.1ffps (%.1fs) -> video_grid=%s, audio_len=%d (audio_latent_fps=%.3fHz)",
+        args.variant, clip_source, num_clips, len(sigmas), num_clips * len(sigmas), width, height, fps, seconds, grid, aud_len, audio_latent_fps,
+    )
+
+    audio_z0: list[torch.Tensor] = []
+    audio_provenance: list[str] = []
+    for i in range(num_clips):
+        if real_mp4s:
+            wav, a_prov = _load_real_mp4_audio(
+                real_mp4s[i],
+                seconds,
+                clip_idx=i,
+                sample_rate=44100,
+                allow_synthetic_fallback=bool(args.allow_synthetic_fallback),
+            )
+        else:
+            wav, a_prov = _make_procedural_audio(i, seconds, sample_rate=44100), "procedural"
+        audio_provenance.append(a_prov)
         z_a = audio_vae.encode(wav.to(dev)).detach().float().cpu()  # [A, 64]
         if z_a.ndim == 3:
             z_a = z_a[0]
@@ -508,14 +671,13 @@ def main() -> None:
             pad_a = aud_len - z_a.shape[0]
             z_a = torch.cat([z_a, z_a[-1:].expand(pad_a, -1)], dim=0)
         audio_z0.append(z_a.to(torch.bfloat16))
-        logging.info("  Encoded audio %d/%d -> audio_z0 shape=%s std=%.3f", i + 1, num_clips, tuple(z_a.shape), float(z_a.std()))
-    audio_latent_fps = float(audio_vae.latent_fps)
+        logging.info("  Encoded audio %d/%d (%s) -> audio_z0 shape=%s std=%.3f", i + 1, num_clips, a_prov, tuple(z_a.shape), float(z_a.std()))
     del audio_vae
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    # 3. Video latents via Wan2.2 VAE (WanVAE temporal stride is 4 -> 1 + 4*(vid_t - 1) RGB frames)
+    # 3. Video latents via Wan2.2 VAE (physical WanVAE temporal stride is 4 -> 1 + 4*(vid_t - 1) RGB frames at `fps`)
     raw_frames = 1 + 4 * max(0, vid_t - 1)
     videos_raw = [
         (
@@ -525,8 +687,15 @@ def main() -> None:
         )
         for i in range(num_clips)
     ]
-    wan_pth = args.wan_vae_path or (args.ckpt_root / "vae" / "Wan2.2_VAE.pth")
-    video_z0, vae_backend = _encode_videos_wan22_or_fallback(wan_pth, videos_raw, grid, z_dim=cfg.video_in_channels, device=dev)
+    video_z0, vae_backend = _encode_videos_wan22_or_fallback(
+        wan_pth,
+        videos_raw,
+        grid,
+        z_dim=cfg.video_in_channels,
+        device=dev,
+        allow_synthetic_fallback=(not bool(real_mp4s)) or bool(args.allow_synthetic_fallback),
+        allow_unsafe_pickle=bool(args.allow_unsafe_pickle),
+    )
     del videos_raw
 
     payload = {
@@ -535,6 +704,9 @@ def main() -> None:
         "audio_z0": audio_z0,
         "text_feat": text_feats,
         "neg_text_feat": neg_text_feat,
+        "prompts": norm_prompts,
+        "negative_prompt": norm_neg,
+        "prompt_digest": prompt_digest,
         "fps": fps,
         "audio_latent_fps": audio_latent_fps,
         "sigmas": list(sigmas),
@@ -544,9 +716,21 @@ def main() -> None:
             "width": width,
             "height": height,
             "seconds": seconds,
+            "video_frames_decoded": raw_frames,
+            "video_duration_s": round(raw_frames / fps, 3),
             "grid": list(grid),
             "audio_len": aud_len,
+            "audio_latent_fps": round(audio_latent_fps, 4),
             "video_vae_backend": vae_backend,
+            "provenance": [
+                {
+                    "clip": real_mp4s[i].name if real_mp4s else f"procedural_{i}",
+                    "video": "real_mp4_video" if real_mp4s else "procedural",
+                    "audio": audio_provenance[i],
+                    "prompt": prompt_provenance[i],
+                }
+                for i in range(num_clips)
+            ],
             "num_clips": num_clips,
             "total_samples": num_clips * len(sigmas),
         },

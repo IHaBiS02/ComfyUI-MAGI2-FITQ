@@ -312,33 +312,33 @@ def _chunked_attention_with_sinks(
     """
     seq_len, h_q, head_dim = q.shape
     h_kv = k.shape[1]
+    if valid < 0 or valid > seq_len:
+        raise ValueError(f"attention_with_sinks received invalid valid={valid} for seq_len={seq_len}")
     if valid <= 0:
         return torch.zeros_like(q)
     scale = 1.0 / math.sqrt(head_dim)
     group = h_q // h_kv
 
-    qv = q[:valid].float()
-    kv = k[:valid].float()
-    vv = v[:valid].float()
-    if group > 1:
-        kv = kv.repeat_interleave(group, dim=1)
-        vv = vv.repeat_interleave(group, dim=1)
-
-    out_valid = torch.empty((valid, h_q, head_dim), device=q.device, dtype=torch.float32)
-    sink_vec = None if sinks is None else sinks.float().reshape(1, h_q)
+    out_valid = torch.empty((valid, h_q, head_dim), device=q.device, dtype=q.dtype)
+    sink_vec = None if sinks is None else sinks.to(device=q.device, dtype=torch.float32).reshape(1, h_q)
 
     for q0 in range(0, valid, q_chunk):
         q1 = min(q0 + q_chunk, valid)
-        qc = qv[q0:q1].transpose(0, 1)  # [H, Q, D]
+        qc = q[q0:q1].float().transpose(0, 1)  # [H_q, Q, D]
         m_i = torch.full((h_q, q1 - q0), -float("inf"), device=q.device, dtype=torch.float32)
         l_i = torch.zeros((h_q, q1 - q0), device=q.device, dtype=torch.float32)
         acc = torch.zeros((h_q, q1 - q0, head_dim), device=q.device, dtype=torch.float32)
 
         for k0 in range(0, valid, kv_chunk):
             k1 = min(k0 + kv_chunk, valid)
-            kc = kv[k0:k1].transpose(0, 1)  # [H, K, D]
-            vc = vv[k0:k1].transpose(0, 1)  # [H, K, D]
-            scores = torch.matmul(qc, kc.transpose(-1, -2)) * scale  # [H, Q, K]
+            kc = k[k0:k1].float()
+            vc = v[k0:k1].float()
+            if group > 1:
+                kc = kc.repeat_interleave(group, dim=1)
+                vc = vc.repeat_interleave(group, dim=1)
+            kc = kc.transpose(0, 1)  # [H_q, K, D]
+            vc = vc.transpose(0, 1)  # [H_q, K, D]
+            scores = torch.matmul(qc, kc.transpose(-1, -2)) * scale  # [H_q, Q, K]
             block_max = scores.amax(dim=-1)
             m_new = torch.maximum(m_i, block_max)
             alpha = torch.exp(m_i - m_new)
@@ -346,18 +346,123 @@ def _chunked_attention_with_sinks(
             l_i = l_i * alpha + p.sum(dim=-1)
             acc = acc * alpha.unsqueeze(-1) + torch.matmul(p, vc)
             m_i = m_new
+            del kc, vc, scores, block_max, m_new, alpha, p
 
-        lse = m_i + torch.log(l_i.clamp_min(1e-30))  # [H, Q]
-        o_blk = (acc / l_i.clamp_min(1e-30).unsqueeze(-1)).transpose(0, 1)  # [Q, H, D]
+        lse = m_i + torch.log(l_i.clamp_min(1e-30))  # [H_q, Q]
+        o_blk = (acc / l_i.clamp_min(1e-30).unsqueeze(-1)).transpose(0, 1)  # [Q, H_q, D]
         if sink_vec is not None:
-            weight = torch.sigmoid(lse.transpose(0, 1) - sink_vec)  # [Q, H]
+            weight = torch.sigmoid(lse.transpose(0, 1) - sink_vec)  # [Q, H_q]
             o_blk = o_blk * weight.unsqueeze(-1)
-        out_valid[q0:q1] = o_blk
+        out_valid[q0:q1] = o_blk.to(q.dtype)
+        del qc, m_i, l_i, acc, lse, o_blk
 
     if valid == seq_len:
-        return out_valid.to(q.dtype)
+        return out_valid
     pad = torch.zeros((seq_len - valid, h_q, head_dim), device=q.device, dtype=q.dtype)
-    return torch.cat([out_valid.to(q.dtype), pad], dim=0)
+    return torch.cat([out_valid, pad], dim=0)
+
+
+def _try_external_flash_attention_with_sinks(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    sinks: Optional[torch.Tensor],
+    valid: int,
+) -> Optional[torch.Tensor]:
+    if (
+        _flash_attn_func is None
+        or not q.is_cuda
+        or q.dtype not in (torch.float16, torch.bfloat16)
+        or valid <= 0
+    ):
+        return None
+    seq_len, h_q, head_dim = q.shape
+    out = lse = out_valid = None
+    try:
+        if sinks is not None:
+            out, lse, _ = _flash_attn_func(
+                q[None, :valid],
+                k[None, :valid],
+                v[None, :valid],
+                softmax_scale=head_dim ** -0.5,
+                return_attn_probs=True,
+            )
+            sink_vec = sinks.to(device=q.device, dtype=torch.float32).reshape(1, h_q)
+            weight = torch.sigmoid(lse[0, :, :valid].float().T - sink_vec)
+            out_valid = (out[0].float() * weight.unsqueeze(-1)).to(q.dtype)
+        else:
+            out_valid = _flash_attn_func(
+                q[None, :valid],
+                k[None, :valid],
+                v[None, :valid],
+                softmax_scale=head_dim ** -0.5,
+            )[0]
+        if valid == seq_len:
+            return out_valid
+        return torch.cat([out_valid, out_valid.new_zeros(seq_len - valid, h_q, head_dim)], dim=0)
+    except (RuntimeError, NotImplementedError, AttributeError, TypeError) as exc:
+        del out, lse, out_valid
+        if isinstance(exc, torch.cuda.OutOfMemoryError):
+            torch.cuda.empty_cache()
+        return None
+
+
+def _try_native_flash_attention_with_sinks(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    sinks: torch.Tensor,
+    valid: int,
+) -> Optional[torch.Tensor]:
+    seq_len, h_q, head_dim = q.shape
+    if (
+        not q.is_cuda
+        or q.dtype not in (torch.float16, torch.bfloat16)
+        or valid <= 0
+        or head_dim > 256
+        or torch.cuda.get_device_capability(q.device)[0] < 8
+        or not hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention")
+    ):
+        return None
+    h_kv = k.shape[1]
+    group = h_q // h_kv
+    scale = head_dim ** -0.5
+    sink_vec = sinks.to(device=q.device, dtype=torch.float32)
+    k_b = v_b = q_b = fa_res = out_f = lse = out_valid = None
+    try:
+        k_b = k[:valid].transpose(0, 1).unsqueeze(0).contiguous()  # [1, H_kv, valid, D]
+        v_b = v[:valid].transpose(0, 1).unsqueeze(0).contiguous()
+        if group == 1:
+            q_b = q[:valid].transpose(0, 1).unsqueeze(0).contiguous()
+            fa_res = torch.ops.aten._scaled_dot_product_flash_attention(
+                q_b, k_b, v_b, 0.0, False, False, scale=scale
+            )
+            out_f, lse = fa_res[0], fa_res[1]
+            weight = torch.sigmoid(lse[0, :, :valid].float().transpose(0, 1) - sink_vec.reshape(1, h_q))
+            out_valid = (out_f[0].transpose(0, 1).float() * weight.unsqueeze(-1)).to(q.dtype)
+        else:
+            # Exact zero-KV-expansion GQA: each stride-`group` query slice pairs 1:1 with the `h_kv` K/V heads,
+            # saving 1.75+ GiB VRAM on Flagship 482B (`h_q=64, h_kv=8`) with bit-exact FlashAttention-2 math.
+            out_valid = torch.empty((valid, h_q, head_dim), device=q.device, dtype=q.dtype)
+            for g in range(group):
+                q_b = q[:valid, g::group, :].transpose(0, 1).unsqueeze(0).contiguous()  # [1, H_kv, valid, D]
+                fa_res = torch.ops.aten._scaled_dot_product_flash_attention(
+                    q_b, k_b, v_b, 0.0, False, False, scale=scale
+                )
+                out_f, lse = fa_res[0], fa_res[1]
+                w_g = torch.sigmoid(
+                    lse[0, :, :valid].float().transpose(0, 1) - sink_vec[g::group].reshape(1, h_kv)
+                )
+                out_valid[:, g::group, :] = (out_f[0].transpose(0, 1).float() * w_g.unsqueeze(-1)).to(q.dtype)
+                q_b = fa_res = out_f = lse = None
+        if valid == seq_len:
+            return out_valid
+        return torch.cat([out_valid, out_valid.new_zeros(seq_len - valid, h_q, head_dim)], dim=0)
+    except (RuntimeError, NotImplementedError, AttributeError, TypeError) as exc:
+        del q_b, k_b, v_b, fa_res, out_f, lse, out_valid
+        if isinstance(exc, torch.cuda.OutOfMemoryError):
+            torch.cuda.empty_cache()
+        return None
 
 
 def attention_with_sinks(
@@ -371,68 +476,23 @@ def attention_with_sinks(
 ) -> torch.Tensor:
     """Compute GQA over `[0..valid)` with optional FP32 per-head sinks or O(1)-memory Refiner local ranges."""
     seq_len, h_q, head_dim = q.shape
+    if valid < 0 or valid > seq_len:
+        raise ValueError(f"attention_with_sinks received invalid valid={valid} for seq_len={seq_len}")
     if local_attn_spec is not None:
         if sinks is not None:
             raise ValueError("Refiner local range attention does not support attention sinks")
         return _local_range_attention_sdpa(q, k, v, valid, local_attn_spec)
+    if valid == 0:
+        return torch.zeros_like(q)
 
-    if (
-        _flash_attn_func is not None
-        and q.is_cuda
-        and q.dtype in (torch.float16, torch.bfloat16)
-        and valid > 0
-    ):
-        if sinks is not None:
-            out, lse, _ = _flash_attn_func(
-                q[None, :valid],
-                k[None, :valid],
-                v[None, :valid],
-                softmax_scale=head_dim ** -0.5,
-                return_attn_probs=True,
-            )
-            weight = torch.sigmoid(lse[0, :, :valid].T - sinks.float().reshape(1, h_q))
-            out_valid = (out[0].float() * weight.unsqueeze(-1)).to(q.dtype)
-        else:
-            out_valid = _flash_attn_func(
-                q[None, :valid],
-                k[None, :valid],
-                v[None, :valid],
-                softmax_scale=head_dim ** -0.5,
-            )[0]
-        if valid == seq_len:
-            return out_valid
-        return torch.cat([out_valid, out_valid.new_zeros(seq_len - valid, h_q, head_dim)], dim=0)
+    ext_out = _try_external_flash_attention_with_sinks(q, k, v, sinks, valid)
+    if ext_out is not None:
+        return ext_out
 
-    if (
-        sinks is not None
-        and q.is_cuda
-        and q.dtype in (torch.float16, torch.bfloat16)
-        and valid > 0
-        and head_dim <= 256
-        and torch.cuda.get_device_capability(q.device)[0] >= 8
-        and hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention")
-    ):
-        try:
-            q_b = q[:valid].transpose(0, 1).unsqueeze(0).contiguous()
-            k_b = k[:valid].transpose(0, 1).unsqueeze(0)
-            v_b = v[:valid].transpose(0, 1).unsqueeze(0)
-            group = h_q // k.shape[1]
-            if group > 1:
-                k_b = k_b.repeat_interleave(group, dim=1)
-                v_b = v_b.repeat_interleave(group, dim=1)
-            k_b = k_b.contiguous()
-            v_b = v_b.contiguous()
-            fa_res = torch.ops.aten._scaled_dot_product_flash_attention(
-                q_b, k_b, v_b, 0.0, False, False, scale=head_dim ** -0.5
-            )
-            out_f, lse = fa_res[0], fa_res[1]
-            weight = torch.sigmoid(lse[0, :, :valid].float().transpose(0, 1) - sinks.float().reshape(1, h_q))
-            out_valid = (out_f[0].transpose(0, 1).float() * weight.unsqueeze(-1)).to(q.dtype)
-            if valid == seq_len:
-                return out_valid
-            return torch.cat([out_valid, out_valid.new_zeros(seq_len - valid, h_q, head_dim)], dim=0)
-        except (RuntimeError, NotImplementedError, AttributeError):
-            pass
+    if sinks is not None:
+        nat_out = _try_native_flash_attention_with_sinks(q, k, v, sinks, valid)
+        if nat_out is not None:
+            return nat_out
 
     if sinks is None and valid > 0:
         qv = q[:valid].transpose(0, 1).unsqueeze(0)
@@ -440,9 +500,14 @@ def attention_with_sinks(
         vv = v[:valid].transpose(0, 1).unsqueeze(0)
         group = h_q // k.shape[1]
         if group > 1:
-            kv = kv.repeat_interleave(group, dim=1)
-            vv = vv.repeat_interleave(group, dim=1)
-        out_valid = F.scaled_dot_product_attention(qv, kv, vv).squeeze(0).transpose(0, 1)
+            try:
+                out_valid = F.scaled_dot_product_attention(qv, kv, vv, enable_gqa=True).squeeze(0).transpose(0, 1)
+            except TypeError:
+                kv = kv.repeat_interleave(group, dim=1)
+                vv = vv.repeat_interleave(group, dim=1)
+                out_valid = F.scaled_dot_product_attention(qv, kv, vv).squeeze(0).transpose(0, 1)
+        else:
+            out_valid = F.scaled_dot_product_attention(qv, kv, vv).squeeze(0).transpose(0, 1)
         if valid == seq_len:
             return out_valid
         return torch.cat([out_valid, out_valid.new_zeros(seq_len - valid, h_q, head_dim)], dim=0)

@@ -29,8 +29,27 @@ from .mhl_moe import Magi2DenseMLP, Magi2MoELayer
 from .rope import FourierRope
 
 
+_ADAPTER_TOKEN_CHUNK = 4096
+
+
+def estimate_activation_vram_bytes(
+    config: Magi2Config,
+    total_tokens: int,
+    dtype: torch.dtype = torch.bfloat16,
+) -> int:
+    """Conservative minimum GPU activation VRAM (bytes) for a single forward pass of `total_tokens`."""
+    t = max(1, int(total_tokens))
+    itemsize = 4 if dtype == torch.float32 else 2
+    # Persistent hidden state [T, adapter_width] + post-attn residual + attention QKV/output + chunked FP32 mHC scratch
+    qkv_w = (config.num_heads_q + 2 * config.num_heads_kv) * config.head_dim
+    main_states = t * (2 * config.adapter_width + config.hidden_size + qkv_w) * itemsize
+    chunk_t = min(t, _ADAPTER_TOKEN_CHUNK)
+    fp32_chunk = chunk_t * (2 * config.adapter_width + config.hidden_size) * 4
+    return int(main_states + fp32_chunk)
+
+
 class Magi2PreAdapter(nn.Module):
-    """FP32 per-modality input embedders + Fourier RoPE generator."""
+    """FP32 per-modality input embedders + Fourier RoPE generator (row-chunked for low VRAM)."""
 
     def __init__(self, config: Magi2Config) -> None:
         super().__init__()
@@ -56,20 +75,27 @@ class Magi2PreAdapter(nn.Module):
         out_dtype: torch.dtype = torch.bfloat16,
     ) -> torch.Tensor:
         out = torch.zeros((x.shape[0], self.width), dtype=out_dtype, device=x.device)
-        text_mask = modality == TEXT
-        if bool(text_mask.any()):
+        text_rows = (modality == TEXT).nonzero(as_tuple=False).flatten()
+        if text_rows.numel() > 0:
+            t_w = self.text_embedder.weight.float()
             t_b = None if self.text_embedder.bias is None else self.text_embedder.bias.float()
-            out[text_mask] = F.linear(text.float(), self.text_embedder.weight.float(), t_b).to(out_dtype)
+            for r0 in range(0, int(text_rows.numel()), _ADAPTER_TOKEN_CHUNK):
+                r1 = min(r0 + _ADAPTER_TOKEN_CHUNK, int(text_rows.numel()))
+                out[text_rows[r0:r1]] = F.linear(text[r0:r1].float(), t_w, t_b).to(out_dtype)
         for mod_id, linear in ((AUDIO, self.audio_embedder), (VIDEO, self.video_embedder)):
             rows = (modality == mod_id).nonzero(as_tuple=False).flatten()
             if rows.numel() > 0:
+                l_w = linear.weight.float()
                 l_b = None if linear.bias is None else linear.bias.float()
-                out[rows] = F.linear(x[rows, : linear.in_features].float(), linear.weight.float(), l_b).to(out_dtype)
+                for r0 in range(0, int(rows.numel()), _ADAPTER_TOKEN_CHUNK):
+                    r1 = min(r0 + _ADAPTER_TOKEN_CHUNK, int(rows.numel()))
+                    r_idx = rows[r0:r1]
+                    out[r_idx] = F.linear(x[r_idx, : linear.in_features].float(), l_w, l_b).to(out_dtype)
         return out
 
 
 class Magi2PostAdapter(nn.Module):
-    """FP32 output heads for video and audio streams (with optional learned final norms on Preview/Refiner)."""
+    """FP32 output heads for video and audio streams (with optional learned final norms, row-chunked)."""
 
     def __init__(self, config: Magi2Config) -> None:
         super().__init__()
@@ -99,13 +125,16 @@ class Magi2PostAdapter(nn.Module):
             rows = (modality == mod_id).nonzero(as_tuple=False).flatten()
             if rows.numel() == 0:
                 continue
-            h = x[rows]
-            if norm is not None:
-                h_norm = norm(h, [h.shape[0]])
-            else:
-                h_norm = rms_norm(h, None, [], 1e-6, torch.float32)
-            y = F.linear(h_norm.float(), linear.weight.float())
-            out[rows, : linear.out_features] = y
+            l_w = linear.weight.float()
+            for r0 in range(0, int(rows.numel()), _ADAPTER_TOKEN_CHUNK):
+                r1 = min(r0 + _ADAPTER_TOKEN_CHUNK, int(rows.numel()))
+                r_idx = rows[r0:r1]
+                h = x[r_idx]
+                if norm is not None:
+                    h_norm = norm(h, [h.shape[0]])
+                else:
+                    h_norm = rms_norm(h, None, [], 1e-6, torch.float32)
+                out[r_idx, : linear.out_features] = F.linear(h_norm.float(), l_w)
         return out
 
 
@@ -122,6 +151,7 @@ class Magi2TransformerLayer(nn.Module):
     ) -> None:
         super().__init__()
         self.layer_idx = layer_idx
+        self._compute_dtype = dtype
         self.mhc_enabled = config.mhc.enabled
         self.mhc_style = config.mhc.style
         self.num_stream = config.mhc.num_stream if config.mhc.enabled else 1
@@ -417,6 +447,43 @@ class Magi2Transformer(nn.Module):
             return b.device
         return torch.device("cpu")
 
+    def _unwrap_fitq_layouts_for_offload(self) -> None:
+        """Convert any `FITQLayout` QuantizedTensor linears into `Fitq2LinearModule` so per-layer CPU<->GPU moves are non-blocking."""
+        from ..fitq_interop import get_fitq_interop
+        from ..loader.model_loader import Fitq2LinearModule
+
+        replacements: list[tuple[nn.Module, str, Fitq2LinearModule]] = []
+        interop = None
+        for mod_name, mod in list(self.named_modules()):
+            w = getattr(mod, "weight", None)
+            if w is None or not (hasattr(w, "_qdata") and hasattr(w, "_params") and hasattr(w._params, "code")):
+                continue
+            if interop is None:
+                interop = get_fitq_interop()
+            p = w._params
+            parent_path, _, attr_name = mod_name.rpartition(".")
+            parent = self.get_submodule(parent_path) if parent_path else self
+            replacements.append(
+                (
+                    parent,
+                    attr_name,
+                    Fitq2LinearModule(
+                        w._qdata.detach().cpu().clone(),
+                        p.scale.detach().cpu().float().clone(),
+                        str(p.code),
+                        float(p.unit),
+                        int(p.rot_in),
+                        int(p.rot_out),
+                        None if p.sign_in is None else p.sign_in.detach().cpu().clone(),
+                        None if p.sign_out is None else p.sign_out.detach().cpu().clone(),
+                        interop=interop,
+                        a8_block_size=getattr(p, "a8_block_size", None),
+                    ),
+                )
+            )
+        for parent, attr_name, plain_mod in replacements:
+            setattr(parent, attr_name, plain_mod)
+
     def enable_core_offload(self, exec_device: torch.device | str) -> None:
         """Keep Core weights in CPU RAM and stream one transformer layer at a time to `exec_device`."""
         dev = torch.device(exec_device)
@@ -425,7 +492,9 @@ class Magi2Transformer(nn.Module):
             return
         if dev.type == "cuda" and dev.index is None:
             dev = torch.device("cuda", torch.cuda.current_device())
-        super().to(torch.device("cpu"))
+        with torch.inference_mode(False), torch.no_grad():
+            self._unwrap_fitq_layouts_for_offload()
+            super().to(torch.device("cpu"))
         self._core_offload_device = dev
 
     def disable_core_offload(self) -> None:
@@ -482,12 +551,14 @@ class Magi2Transformer(nn.Module):
             modality = modality.to(offload_dev)
             if time_features is not None:
                 time_features = time_features.to(offload_dev)
-            self.pre_adapter.to(offload_dev)
             try:
+                with torch.inference_mode(False), torch.no_grad():
+                    self.pre_adapter.to(offload_dev)
                 rope = self.pre_adapter.rope(coords)
                 hidden = self.pre_adapter(x, text, modality, out_dtype=self.compute_dtype)
             finally:
-                self.pre_adapter.to(torch.device("cpu"))
+                with torch.inference_mode(False), torch.no_grad():
+                    self.pre_adapter.to(torch.device("cpu"))
         else:
             rope = self.pre_adapter.rope(coords)
             hidden = self.pre_adapter(x, text, modality, out_dtype=self.compute_dtype)
@@ -519,17 +590,21 @@ class Magi2Transformer(nn.Module):
         if offload_dev is not None:
             modality_dev = modality.to(offload_dev)
             for layer in self.block.layers:
-                layer.to(offload_dev)
                 try:
+                    with torch.inference_mode(False), torch.no_grad():
+                        layer.to(offload_dev)
                     hidden = layer(hidden, rope, ctx, local_attn_spec=local_spec)
                 finally:
-                    layer.to(torch.device("cpu"))
+                    with torch.inference_mode(False), torch.no_grad():
+                        layer.to(torch.device("cpu"))
             hidden = hidden[ctx.inv_perm]
-            self.post_adapter.to(offload_dev)
             try:
+                with torch.inference_mode(False), torch.no_grad():
+                    self.post_adapter.to(offload_dev)
                 return self.post_adapter(hidden, modality_dev)
             finally:
-                self.post_adapter.to(torch.device("cpu"))
+                with torch.inference_mode(False), torch.no_grad():
+                    self.post_adapter.to(torch.device("cpu"))
         for layer in self.block.layers:
             hidden = layer(hidden, rope, ctx, local_attn_spec=local_spec)
         hidden = hidden[ctx.inv_perm]

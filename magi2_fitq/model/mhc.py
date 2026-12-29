@@ -189,8 +189,23 @@ def sinkhorn_knopp_from_logits(
     return m
 
 
+_MHC_TOKEN_CHUNK = 4096
+
+
+def _slice_modality_sizes(sizes: list[int], start: int, stop: int) -> list[int]:
+    """Return per-modality token counts overlapping `[start, stop)` inside a modality-sorted sequence."""
+    out: list[int] = []
+    cur = 0
+    for sz in sizes:
+        lo = max(start, cur)
+        hi = min(stop, cur + sz)
+        out.append(max(0, hi - lo))
+        cur += sz
+    return out
+
+
 class FlagshipHyperConnection(nn.Module):
-    """Flagship MAGI-2 mHC wrapper (strict FP32, fused `proj` + `bias`)."""
+    """Flagship MAGI-2 mHC wrapper (strict FP32, fused `proj` + `bias`, token-chunked for low VRAM)."""
 
     def __init__(
         self,
@@ -211,23 +226,42 @@ class FlagshipHyperConnection(nn.Module):
         self.bias = nn.Parameter(torch.zeros(out_dim, dtype=torch.float32))
 
     def pre(self, s: torch.Tensor, ctx: ForwardContext) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        t, n = s.shape[0], self.n
-        x = rms_norm(s.flatten(1), None, [], 1e-6, torch.float32)
-        h = self.proj(x.to(self.proj.weight.dtype), ctx.sizes).float() + self.bias.float()
-        pre, post, res = h.split([n, n, n * n], dim=-1)
-        m = sinkhorn_knopp_from_logits(
-            res.view(t, n, n),
-            num_iters=self.sinkhorn_iters,
-            eps=self.sinkhorn_eps,
-            use_row_softmax_init=True,
-        )
-        mixed = torch.einsum("tn,tnc->tc", torch.sigmoid(pre).to(s.dtype).float(), s.float())
-        return (2.0 * torch.sigmoid(post)).to(s.dtype), m.to(s.dtype), mixed.to(s.dtype)
+        t, n, c = s.shape[0], self.n, s.shape[2]
+        h_post = torch.empty((t, n), dtype=s.dtype, device=s.device)
+        h_res = torch.empty((t, n, n), dtype=s.dtype, device=s.device)
+        mixed = torch.empty((t, c), dtype=s.dtype, device=s.device)
+        bias_f = self.bias.float()
+        proj_dt = self.proj.weight.dtype
+        for t0 in range(0, t, _MHC_TOKEN_CHUNK):
+            t1 = min(t0 + _MHC_TOKEN_CHUNK, t)
+            s_blk = s[t0:t1]
+            blk_sizes = _slice_modality_sizes(ctx.sizes, t0, t1) if self.proj.num_modality > 1 else [t1 - t0]
+            x = rms_norm(s_blk.flatten(1), None, [], 1e-6, torch.float32)
+            h = self.proj(x.to(proj_dt), blk_sizes).float() + bias_f
+            pre, post, res = h.split([n, n, n * n], dim=-1)
+            m = sinkhorn_knopp_from_logits(
+                res.view(t1 - t0, n, n),
+                num_iters=self.sinkhorn_iters,
+                eps=self.sinkhorn_eps,
+                use_row_softmax_init=True,
+            )
+            h_post[t0:t1] = (2.0 * torch.sigmoid(post)).to(s.dtype)
+            h_res[t0:t1] = m.to(s.dtype)
+            mixed[t0:t1] = torch.einsum("tn,tnc->tc", torch.sigmoid(pre).to(s.dtype).float(), s_blk.float()).to(s.dtype)
+        return h_post, h_res, mixed
 
     @staticmethod
     def post(s: torch.Tensor, out: torch.Tensor, h_post: torch.Tensor, h_res: torch.Tensor) -> torch.Tensor:
-        spread = torch.einsum("tn,tc->tnc", h_post.float(), out.float())
-        return (torch.einsum("tij,tjc->tic", h_res.float(), s.float()) + spread).to(s.dtype)
+        t = s.shape[0]
+        if t <= _MHC_TOKEN_CHUNK:
+            spread = torch.einsum("tn,tc->tnc", h_post.float(), out.float())
+            return (torch.einsum("tij,tjc->tic", h_res.float(), s.float()) + spread).to(s.dtype)
+        res_out = torch.empty_like(s)
+        for t0 in range(0, t, _MHC_TOKEN_CHUNK):
+            t1 = min(t0 + _MHC_TOKEN_CHUNK, t)
+            spread = torch.einsum("tn,tc->tnc", h_post[t0:t1].float(), out[t0:t1].float())
+            res_out[t0:t1] = (torch.einsum("tij,tjc->tic", h_res[t0:t1].float(), s[t0:t1].float()) + spread).to(s.dtype)
+        return res_out
 
 
 def preview_mhc_pre_branch(
@@ -247,37 +281,43 @@ def preview_mhc_pre_branch(
     sinkhorn_iters: int = 20,
     sinkhorn_eps: float = 1e-12,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Stateless Preview mHC pre-branch computation matching SandAI `MHCHandler`."""
-    n = num_stream
-    s_flat = s.reshape(s.shape[0], -1)
-    normed = mhc_norm(s_flat, ctx.sizes).float()
-    h_fused = torch.matmul(normed, phi_fused.float())
-    h_pre_, h_post_, h_res_ = h_fused.split([n, n, n * n], dim=-1)
+    """Stateless Preview mHC pre-branch computation matching SandAI `MHCHandler` (token-chunked for low VRAM)."""
+    t, n, c = s.shape[0], num_stream, s.shape[2]
+    h_post = torch.empty((t, n), dtype=s.dtype, device=s.device)
+    h_res = torch.empty((t, n, n), dtype=s.dtype, device=s.device)
+    mixed = torch.empty((t, c), dtype=s.dtype, device=s.device)
+    phi_f = phi_fused.float()
+    a_pre_f = alpha_pre.float() * matmul_scale
+    b_pre_f = bias_pre.float().unsqueeze(0)
+    a_post_f = alpha_post.float() * matmul_scale
+    b_post_f = bias_post.float().unsqueeze(0)
+    a_res_f = alpha_res.float() * matmul_scale
+    b_res_f = bias_res.float().unsqueeze(0)
+    for t0 in range(0, t, _MHC_TOKEN_CHUNK):
+        t1 = min(t0 + _MHC_TOKEN_CHUNK, t)
+        s_blk = s[t0:t1]
+        blk_sizes = _slice_modality_sizes(ctx.sizes, t0, t1) if mhc_norm.num_modality > 1 else [t1 - t0]
+        normed = mhc_norm(s_blk.reshape(t1 - t0, -1), blk_sizes).float()
+        h_fused = torch.matmul(normed, phi_f)
+        h_pre_, h_post_, h_res_ = h_fused.split([n, n, n * n], dim=-1)
 
-    h_pre = torch.sigmoid(alpha_pre.float() * matmul_scale * h_pre_ + bias_pre.float().unsqueeze(0))
-    mixed = torch.einsum("tn,tnc->tc", h_pre.to(s.dtype).float(), s.float()).to(s.dtype)
-
-    h_post = (
-        2.0 * torch.sigmoid(alpha_post.float() * matmul_scale * h_post_ + bias_post.float().unsqueeze(0))
-    ).to(s.dtype)
-    h_res_logits = (
-        alpha_res.float() * matmul_scale * h_res_.view(-1, n, n)
-        + bias_res.float().unsqueeze(0)
-    )
-    h_res = sinkhorn_knopp_from_logits(
-        h_res_logits,
-        num_iters=sinkhorn_iters,
-        eps=sinkhorn_eps,
-        use_row_softmax_init=False,
-    ).to(s.dtype)
+        h_pre = torch.sigmoid(a_pre_f * h_pre_ + b_pre_f)
+        mixed[t0:t1] = torch.einsum("tn,tnc->tc", h_pre.to(s.dtype).float(), s_blk.float()).to(s.dtype)
+        h_post[t0:t1] = (2.0 * torch.sigmoid(a_post_f * h_post_ + b_post_f)).to(s.dtype)
+        h_res_logits = a_res_f * h_res_.view(t1 - t0, n, n) + b_res_f
+        h_res[t0:t1] = sinkhorn_knopp_from_logits(
+            h_res_logits,
+            num_iters=sinkhorn_iters,
+            eps=sinkhorn_eps,
+            use_row_softmax_init=False,
+        ).to(s.dtype)
     return h_post, h_res, mixed
 
 
 def preview_mhc_post(
     s: torch.Tensor, out: torch.Tensor, h_post: torch.Tensor, h_res: torch.Tensor
 ) -> torch.Tensor:
-    spread = torch.einsum("tn,tc->tnc", h_post.float(), out.float())
-    return (torch.einsum("tij,tjc->tic", h_res.float(), s.float()) + spread).to(s.dtype)
+    return FlagshipHyperConnection.post(s, out, h_post, h_res)
 
 
 class PreviewLayerMHC(nn.Module):

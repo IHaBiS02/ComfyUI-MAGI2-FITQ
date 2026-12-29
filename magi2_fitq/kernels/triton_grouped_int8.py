@@ -133,11 +133,11 @@ if _HAS_TRITON:
     def _binary_search_expert(
         cu_tiles_ptr,
         tile_id,
-        NUM_EXPERTS: tl.constexpr,
+        num_experts,
         LOG2_EXPERTS: tl.constexpr,
     ):
         lo = 0
-        hi = NUM_EXPERTS
+        hi = num_experts
         for _ in tl.static_range(0, LOG2_EXPERTS + 1):
             mid = (lo + hi + 1) // 2
             below = tl.load(cu_tiles_ptr + mid) <= tile_id
@@ -166,8 +166,8 @@ if _HAS_TRITON:
         stride_out_n,
         N,
         K,
+        num_experts,
         HAS_GATHER: tl.constexpr,
-        NUM_EXPERTS: tl.constexpr,
         LOG2_EXPERTS: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
@@ -176,11 +176,11 @@ if _HAS_TRITON:
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
 
-        total_m_tiles = tl.load(cu_tiles_ptr + NUM_EXPERTS)
+        total_m_tiles = tl.load(cu_tiles_ptr + num_experts)
         if pid_m >= total_m_tiles:
             return
 
-        expert_id = _binary_search_expert(cu_tiles_ptr, pid_m, NUM_EXPERTS, LOG2_EXPERTS)
+        expert_id = _binary_search_expert(cu_tiles_ptr, pid_m, num_experts, LOG2_EXPERTS)
         expert_i64 = expert_id.to(tl.int64)
         tile_in_e = (pid_m - tl.load(cu_tiles_ptr + expert_id)).to(tl.int64)
         t_start = tl.load(offsets_ptr + expert_id).to(tl.int64) + tile_in_e * BLOCK_M
@@ -264,9 +264,10 @@ def grouped_int8_gemm(
     sum_a: Optional[torch.Tensor] = None,
     w_raw_eff_scale: Optional[torch.Tensor] = None,
     out_dtype: torch.dtype = torch.float32,
+    t_total: Optional[int] = None,
 ) -> torch.Tensor:
     """Dispatch Grouped INT8 GEMM to Triton on CUDA (when zero-centre) or exact eager fallback."""
-    t_total = int(expert_offsets[-1].item())
+    t_total = int(expert_offsets[-1].item()) if t_total is None else int(t_total)
     num_experts, n_out, k_in = w_s8.shape
     if (
         a_i8.device != w_s8.device
@@ -316,7 +317,9 @@ def grouped_int8_gemm(
         cu_tiles = torch.zeros(num_experts + 1, device=a_i8.device, dtype=torch.int32)
         cu_tiles[1:] = torch.cumsum(tiles_per_expert, dim=0, dtype=torch.int32)
         max_m_tiles = (t_total + block_m - 1) // block_m + num_experts
-        log2_e = max(1, math.ceil(math.log2(max(num_experts, 1) + 1)))
+        # Bucket LOG2_EXPERTS to 9 for all typical expert counts (<=512) so variable-size slices
+        # reuse ONE compiled Triton kernel per (device, HAS_GATHER, out_dtype) without JIT races.
+        log2_e = 9 if num_experts <= 512 else max(1, math.ceil(math.log2(num_experts + 1)))
         grid = (max_m_tiles, triton.cdiv(n_out, block_n))
 
         _grouped_int8_gemm_kernel[grid](
@@ -339,8 +342,8 @@ def grouped_int8_gemm(
             out.stride(1),
             n_out,
             k_in,
+            num_experts,
             HAS_GATHER=gather_ids is not None,
-            NUM_EXPERTS=num_experts,
             LOG2_EXPERTS=log2_e,
             BLOCK_M=block_m,
             BLOCK_N=block_n,

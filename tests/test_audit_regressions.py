@@ -915,12 +915,14 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertEqual(tuple(seq_prev.coords[sp_idx, :3].tolist()), (4.0, -1.0, -1.0))
         self.assertEqual(seq_prev.text.shape[0], 4)  # 3 prompt tokens + 1 special ref-image token
 
-        # 4) P1-04: Preview/Refiner audio duration consistency with Stable Audio Open 44100/2048 Hz
+        # 4) P1-04: Official SandAI Preview 25.0 Hz audio latent rate + 441/512 sinc resample + Wan2.2 stride-4 video sync
         prev_full = magi2_preview_config()
-        self.assertAlmostEqual(prev_full.sampling.audio_latent_fps, 44100.0 / 2048.0, places=6)
-        _, a_len_5s = latent_lengths(5.0, 12.5, prev_full)
-        decoded_sec = (a_len_5s * 2048) / 44100.0
-        self.assertAlmostEqual(decoded_sec, 5.2, delta=0.35)
+        self.assertAlmostEqual(prev_full.sampling.audio_latent_fps, 25.0, places=6)
+        v_len_5s, a_len_5s = latent_lengths(5.0, 12.5, prev_full)
+        self.assertEqual(v_len_5s, 16)
+        self.assertEqual(a_len_5s, 125)
+        decoded_sec = (a_len_5s * 2048.0 / 44100.0) * (441.0 / 512.0)
+        self.assertAlmostEqual(decoded_sec, 5.0, delta=0.05)
 
         # 5) P1-08 & P1-09: Manifest rejects non-canonical filename; core loader rejects corrupt FITQ2 streams/unit
         with tempfile.TemporaryDirectory() as tmp:
@@ -1549,10 +1551,13 @@ class TestAuditRegressions(unittest.TestCase):
             sample_rate=44100, downsampling_ratio=2048, latent_dim=64, channels=2,
             c_mults=(1, 1, 1, 1, 1), strides=(2, 4, 4, 8, 8),
         )
-        audio_vae = Magi2AudioVAE("stable_audio_open", sao_real, sample_rate=44100, downsampling_ratio=2048)
+        audio_vae = Magi2AudioVAE(
+            "stable_audio_open", sao_real, sample_rate=44100, downsampling_ratio=2048, preview_25hz_resample=True
+        )
         prev_full = magi2_preview_config()
         vid_t, aud_len = latent_lengths(1.5, prev_full.sampling.default_fps, prev_full, audio_latent_fps=audio_vae.latent_fps)
-        n_vid_frames = 1 + prev_full.sampling.vae_stride[0] * (vid_t - 1)
+        # Wan2.2 VAE physical temporal stride is 4 at 12.5 fps (official SandAI Preview)
+        n_vid_frames = 1 + 4 * (vid_t - 1)
         class _FakeDecodeVideoVAE:
             def decode_video(self, lat, convert_chunk_frames=16):
                 return torch.zeros(n_vid_frames, 8, 8, 3)
@@ -1564,7 +1569,7 @@ class TestAuditRegressions(unittest.TestCase):
         )
         vid_sec = imgs.shape[0] / prev_full.sampling.default_fps
         aud_sec = aud_dict["waveform"].shape[-1] / float(aud_dict["sample_rate"])
-        tol_sec = (1.0 / prev_full.sampling.default_fps) + (2048.0 / 44100.0) + 1e-3
+        tol_sec = (4.0 / prev_full.sampling.default_fps) + (2048.0 / 44100.0) + 1e-3
         self.assertLessEqual(abs(vid_sec - aud_sec), tol_sec)
         with self.assertLogs(level="WARNING") as cm:
             MAGI2AVDecode().decode(
@@ -1637,7 +1642,7 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertEqual(restored.local_attn_layers, tuple(range(30)))
         self.assertEqual(restored.sampling.time_channel_dim, 0)
         self.assertTrue(restored.sampling.use_ref_for_uncond)
-        self.assertAlmostEqual(restored.sampling.audio_latent_fps, 44100.0 / 2048.0, places=6)
+        self.assertAlmostEqual(restored.sampling.audio_latent_fps, 25.0, places=6)
 
     def test_astra_round3_fixes_figure_tokens_chunked_teacher_sizing_and_validators(self):
         """R3-P1-02/03/04 & R3-P2-02/03/04/05/07 comprehensive regression suite."""

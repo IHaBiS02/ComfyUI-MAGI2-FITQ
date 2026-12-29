@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
+import tempfile
 import unittest
 
 import torch
@@ -346,17 +348,21 @@ class TestQuantizerAndNodes(unittest.TestCase):
 
         # 3. CUDA native PyTorch FlashAttention-2 with sinks parity (MHA + GQA + odd valid + padding)
         if torch.cuda.is_available() and os.environ.get("MAGI2_RUN_CUDA_TESTS") == "1":
+            from magi2_fitq.model.attention import _try_native_flash_attention_with_sinks
+
             dev = torch.device("cuda")
-            for h_q, h_kv, seq_len, valid in ((8, 8, 64, 53), (16, 4, 128, 128)):
+            for h_q, h_kv, seq_len, valid in ((8, 8, 64, 53), (16, 4, 128, 128), (64, 8, 96, 85)):
                 q = torch.randn(seq_len, h_q, 128, device=dev, dtype=torch.bfloat16)
                 k = torch.randn(seq_len, h_kv, 128, device=dev, dtype=torch.bfloat16)
                 v = torch.randn(seq_len, h_kv, 128, device=dev, dtype=torch.bfloat16)
                 sinks = torch.randn(h_q, device=dev, dtype=torch.float32) * 1.5
                 ref = _chunked_attention_with_sinks(q, k, v, sinks, valid)
-                got = attention_with_sinks(q, k, v, sinks, valid)
-                self.assertLess(float((ref.float() - got.float()).abs().max().item()), 0.02)
+                got_nat = _try_native_flash_attention_with_sinks(q, k, v, sinks, valid)
+                self.assertIsNotNone(got_nat)
+                assert got_nat is not None
+                self.assertLess(float((ref.float() - got_nat.float()).abs().max().item()), 0.02)
                 if valid < seq_len:
-                    self.assertEqual(float(got[valid:].abs().max().item()), 0.0)
+                    self.assertEqual(float(got_nat[valid:].abs().max().item()), 0.0)
 
     def test_multi_gpu_device_resolution_and_flagship_w2_threshold(self) -> None:
         from magi2_fitq.quantizer.head_ldlq import resolve_encoder_devices
@@ -378,6 +384,138 @@ class TestQuantizerAndNodes(unittest.TestCase):
             self.assertEqual(resolve_encoder_devices("cuda:0,cuda,cuda:0"), [torch.device("cuda", 0)])
             with self.assertRaises(ValueError):
                 resolve_encoder_devices(f"cuda:{n_gpu + 5}")
+
+    def test_static_audit_fixes_core_offload_chunking_timing_and_scripts(self) -> None:
+        from magi2_fitq.config import magi2_flagship_config, magi2_preview_config
+        from magi2_fitq.fitq_interop import get_fitq_interop
+        from magi2_fitq.loader.model_loader import Fitq2LinearModule, _resolve_core_offload
+        from magi2_fitq.loader.nvme_streamer import _ST_DTYPE_TO_TORCH
+        from magi2_fitq.model.attention import attention_with_sinks
+        from magi2_fitq.model.dit import Magi2Transformer, estimate_activation_vram_bytes
+        from magi2_fitq.model.mhc import FlagshipHyperConnection, ForwardContext, PreviewLayerMHC
+        from magi2_fitq.model.sampling import latent_lengths
+        from magi2_fitq.quantizer.gptaq_driver import _infer_layer_dtype
+        from magi2_fitq.quantizer.quantize_magi2 import _validate_auxiliary_output_path, estimate_quantized_plan
+        from scripts.build_calib_bundle import _compute_text_cache_digest, _load_prompt_for_clip
+        from scripts.quantize_qwen35_fitq2 import _validate_qwen_out_path
+
+        # 1) U32 supported in pinned safetensors reader
+        self.assertIn("U32", _ST_DTYPE_TO_TORCH)
+
+        # 2) Fitq2LinearModule keeps weight_scale strictly FP32 across .bfloat16() / .half()
+        interop = get_fitq_interop()
+        lin = Fitq2LinearModule(
+            torch.zeros((2, 2), dtype=torch.int32),
+            torch.ones((32,), dtype=torch.float32),
+            "fq4",
+            0.25,
+            32,
+            1,
+            None,
+            None,
+            interop=interop,
+        )
+        lin.bfloat16()
+        self.assertEqual(lin.weight_scale.dtype, torch.float32)
+        lin.half()
+        self.assertEqual(lin.weight_scale.dtype, torch.float32)
+
+        # 3) _infer_layer_dtype honors stored _compute_dtype even when all weights are Fitq2LinearModule
+        cfg = Magi2Config(
+            variant="flagship",
+            num_layers=2,
+            hidden_size=32,
+            head_dim=16,
+            num_heads_q=2,
+            num_heads_kv=1,
+            video_in_channels=8,
+            audio_in_channels=8,
+            text_in_channels=16,
+            intermediate_size=64,
+            mm_layers=(0,),
+            mhc=Magi2MHCConfig(enabled=True, style="flagship", num_stream=4),
+            moe=Magi2MoEConfig(enabled=False, moe_layers=()),
+            sampling=Magi2SamplingConfig(vae_stride=(4, 4, 4), z_dim=8, time_channel_dim=16, audio_latent_fps=25.0),
+        )
+        m = Magi2Transformer(cfg, allocate_dense_experts=False, dtype=torch.bfloat16)
+        self.assertEqual(_infer_layer_dtype(m.block.layers[0]), torch.bfloat16)
+        # Also verify inference_mode() boundary safety on _materialize_meta_tensor & enable_core_offload
+        with torch.inference_mode():
+            m.enable_core_offload("cpu")
+            self.assertFalse(m.core_offload_enabled)
+
+        # 4) attention_with_sinks rejects valid > seq_len
+        q = torch.randn(4, 2, 16)
+        with self.assertRaises(ValueError):
+            attention_with_sinks(q, q, q, None, valid=5)
+
+        # 5) Token-chunked mHC produces identical outputs across chunk boundary (T > _MHC_TOKEN_CHUNK)
+        import magi2_fitq.model.mhc as mhc_mod
+
+        old_chunk = mhc_mod._MHC_TOKEN_CHUNK
+        try:
+            torch.manual_seed(7)
+            s = torch.randn(19, 4, 16)
+            mod_vec = torch.tensor([0] * 10 + [1] * 5 + [2] * 4, dtype=torch.long)
+            ctx = ForwardContext(mod_vec, 19)
+            fh = FlagshipHyperConnection(4, 16, 3)
+            out_t = torch.randn(19, 16)
+            mhc_mod._MHC_TOKEN_CHUNK = 100
+            hp_ref, hr_ref, mx_ref = fh.pre(s, ctx)
+            po_ref = fh.post(s, out_t, hp_ref, hr_ref)
+            mhc_mod._MHC_TOKEN_CHUNK = 7
+            hp_chk, hr_chk, mx_chk = fh.pre(s, ctx)
+            po_chk = fh.post(s, out_t, hp_chk, hr_chk)
+            self.assertLessEqual(float((hp_ref - hp_chk).abs().max().item()), 1e-6)
+            self.assertLessEqual(float((hr_ref - hr_chk).abs().max().item()), 1e-6)
+            self.assertLessEqual(float((mx_ref - mx_chk).abs().max().item()), 1e-6)
+            self.assertLessEqual(float((po_ref - po_chk).abs().max().item()), 1e-6)
+        finally:
+            mhc_mod._MHC_TOKEN_CHUNK = old_chunk
+
+        # 6) Preview 10.0s & 5.0s timing matches SandAI official 12.5fps Wan2.2 stride-4 + 25Hz audio
+        prev_cfg = magi2_preview_config()
+        vt10, al10 = latent_lengths(10.0, 12.5, prev_cfg)
+        self.assertEqual((vt10, al10), (32, 250))
+        self.assertEqual((1 + 4 * (vt10 - 1)) / 12.5, 10.0)
+        vt5, al5 = latent_lengths(5.0, 12.5, prev_cfg)
+        self.assertEqual((vt5, al5), (16, 125))
+        self.assertEqual((al5 - 1) // 8 + 1, vt5)
+
+        # 7) Text cache digest changes when prompt or encoder changes; ComfyUI negative node skipped
+        d1, _, _ = _compute_text_cache_digest(["fox in snow"], "bad", "/enc_a")
+        d2, _, _ = _compute_text_cache_digest(["car in rain"], "bad", "/enc_a")
+        d3, _, _ = _compute_text_cache_digest(["fox in snow"], "bad", "/enc_b")
+        self.assertNotEqual(d1, d2)
+        self.assertNotEqual(d1, d3)
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            mp4 = td_p / "clip.mp4"
+            mp4.write_bytes(b"")
+            (td_p / "clip-api.json").write_text(
+                json.dumps(
+                    {
+                        "1": {"_meta": {"title": "Negative Prompt"}, "inputs": {"prompt": "ugly blurry"}},
+                        "2": {"_meta": {"title": "Positive Prompt"}, "inputs": {"prompt": "red fox in snow"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ptxt, psrc = _load_prompt_for_clip(mp4, 0, allow_synthetic_fallback=False)
+            self.assertEqual(ptxt, "red fox in snow")
+            self.assertIn("clip-api.json", psrc)
+            # Auxiliary output & Qwen out path overlap guards
+            with self.assertRaises(ValueError):
+                _validate_auxiliary_output_path(td_p, td_p / "sens.json", overwrite=True)
+            with self.assertRaises(ValueError):
+                _validate_qwen_out_path(td_p, td_p / "qwen.safetensors", overwrite=True)
+
+        # 8) Plan scales with num_workers and activation estimate is positive
+        p1 = estimate_quantized_plan(magi2_flagship_config(), "balanced", num_workers=1)
+        p4 = estimate_quantized_plan(magi2_flagship_config(), "balanced", num_workers=4)
+        self.assertGreater(p4["quant_gptaq_full_ram_gb_est"], p1["quant_gptaq_full_ram_gb_est"])
+        self.assertGreater(estimate_activation_vram_bytes(magi2_flagship_config(), 57344), 1 << 30)
+        self.assertEqual(_resolve_core_offload("auto", torch.device("cpu"), 10 << 30), "none")
 
 
 if __name__ == "__main__":

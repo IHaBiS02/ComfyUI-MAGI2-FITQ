@@ -438,14 +438,26 @@ def latent_lengths(
     *,
     audio_latent_fps: float | None = None,
 ) -> tuple[int, int]:
-    """Return `(video_latent_t, audio_latent_len)` for a request of `seconds` at `fps`."""
+    """Return `(video_latent_t, audio_latent_len)` for a request of `seconds` at `fps`.
+
+    Matches official SandAI timing for all 3 variants:
+      - Preview (`fps=12.5`, `vae_stride[0]=8` expressed in 25fps units while Wan2.2 VAE physical stride is 4):
+        `video_t = (round(seconds * fps * 2) - 1) // 8 + 1`, `audio_len = round(seconds * audio_latent_fps)`.
+      - Flagship & Refiner (`fps=25.0`, `vae_stride[0]=4`):
+        `video_t = ceil((seconds * fps - 1 - tail) / 4) + 1`, `audio_len = ceil(clip_sec * audio_latent_fps)`.
+    """
     if not math.isfinite(seconds) or seconds <= 0.0:
         raise ValueError(f"Duration must be positive and finite, got {seconds}")
     stride = config.sampling.vae_stride[0]
+    a_fps = float(config.sampling.audio_latent_fps if audio_latent_fps is None else audio_latent_fps)
+    if config.variant == "preview" and stride == 8:
+        video_frame_length = int(round(seconds * float(fps) * 2.0))
+        video_t = max(1, (video_frame_length - 1) // stride + 1)
+        audio_len = max(1, int(round(seconds * a_fps)))
+        return video_t, audio_len
     tail = tail_frames(fps)
     video_t = max(1, math.ceil((_snap(seconds * fps) - 1 - tail) / stride) + 1)
     clip_sec = (1 + stride * (video_t - 1) + tail) / float(fps)
-    a_fps = float(config.sampling.audio_latent_fps if audio_latent_fps is None else audio_latent_fps)
     audio_len = max(1, math.ceil(clip_sec * a_fps))
     return video_t, audio_len
 

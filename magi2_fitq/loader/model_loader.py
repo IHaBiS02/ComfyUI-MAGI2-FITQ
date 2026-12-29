@@ -140,6 +140,14 @@ class Fitq2LinearModule(nn.Module):
         self.a8_block_size = a8_block_size
         self._interop = interop
 
+    def _apply(self, fn, recurse=True):
+        # Preserve normative FITQ 2.0 FP32 row scales across `.half()` / `.bfloat16()` casts
+        # while still applying device moves (`.to(device)`).
+        res = super()._apply(fn, recurse=recurse)
+        if self.weight_scale is not None and self.weight_scale.dtype != torch.float32:
+            self.weight_scale = self.weight_scale.to(dtype=torch.float32)
+        return res
+
     def forward(self, x: torch.Tensor, sizes: Optional[list[int]] = None) -> torch.Tensor:
         return self._interop.ops.fitq_linear(
             x,
@@ -415,6 +423,9 @@ def _resolve_core_offload(
     core_offload: CoreOffloadMode,
     exec_device: torch.device,
     core_bytes: int,
+    *,
+    config: Optional[Magi2Config] = None,
+    dtype: torch.dtype = torch.bfloat16,
 ) -> Literal["none", "layer"]:
     if core_offload not in ("auto", "none", "layer"):
         raise ValueError(f"Unsupported core_offload mode: {core_offload!r} (expected 'auto', 'none', or 'layer')")
@@ -424,10 +435,18 @@ def _resolve_core_offload(
         return "none"
     if core_offload == "layer":
         return "layer"
-    # Auto: keep core resident on GPU only if `core_bytes + 2 GiB` fits comfortably in free VRAM.
+    # Auto: budget variant-aware activation + MoE scratch headroom and FP32 weight expansion.
+    headroom = (
+        (5 << 30)
+        if (config is not None and config.variant == "flagship")
+        else (3 << 30)
+        if (config is not None and config.moe.enabled)
+        else (2 << 30)
+    )
+    eff_core_bytes = int(core_bytes) * (2 if dtype == torch.float32 else 1)
     try:
         free_vram, _ = torch.cuda.mem_get_info(exec_device)
-        if int(core_bytes) + (2 << 30) > int(free_vram):
+        if eff_core_bytes + headroom > int(free_vram):
             return "layer"
     except RuntimeError:
         pass
@@ -650,7 +669,9 @@ def load_magi2_fitq2_checkpoint(
             raise FileNotFoundError(f"Missing {CORE_SHARD_NAME} in {d}")
 
         core_bytes = int(os.fstat(core_fd).st_size) if core_fd is not None else int(core_path.stat().st_size)
-        actual_core_offload = _resolve_core_offload(core_offload, dev, core_bytes)
+        actual_core_offload = _resolve_core_offload(
+            core_offload, dev, core_bytes, config=config, dtype=dtype
+        )
         core_dev = torch.device("cpu") if actual_core_offload == "layer" else dev
         prefer_plain_fitq = actual_core_offload == "layer"
 
@@ -669,21 +690,32 @@ def load_magi2_fitq2_checkpoint(
                     fitq_prefixes[k[: -len(".comfy_quant")]] = conf
 
             consumed: set[str] = set()
-            for mod_path, conf in fitq_prefixes.items():
-                w = fh.get_tensor(f"{mod_path}.weight")
-                sc = fh.get_tensor(f"{mod_path}.weight_scale")
-                sin = fh.get_tensor(f"{mod_path}.weight_sign_in") if f"{mod_path}.weight_sign_in" in all_key_set else None
-                sout = fh.get_tensor(f"{mod_path}.weight_sign_out") if f"{mod_path}.weight_sign_out" in all_key_set else None
-                _attach_fitq2_linear(
-                    model, mod_path, w, sc, conf, sin, sout, interop, core_dev, prefer_plain_module=prefer_plain_fitq
-                )
-                consumed.update({
-                    f"{mod_path}.weight",
-                    f"{mod_path}.weight_scale",
-                    f"{mod_path}.weight_sign_in",
-                    f"{mod_path}.weight_sign_out",
-                    f"{mod_path}.comfy_quant",
-                })
+            # Materialize outside `torch.inference_mode()` so ComfyUI inference-mode loads never
+            # create inference-only parameter tensors that crash later `.to(device)` offload moves.
+            with torch.inference_mode(False), torch.no_grad():
+                for mod_path, conf in fitq_prefixes.items():
+                    w = fh.get_tensor(f"{mod_path}.weight").clone()
+                    sc = fh.get_tensor(f"{mod_path}.weight_scale").clone()
+                    sin = (
+                        fh.get_tensor(f"{mod_path}.weight_sign_in").clone()
+                        if f"{mod_path}.weight_sign_in" in all_key_set
+                        else None
+                    )
+                    sout = (
+                        fh.get_tensor(f"{mod_path}.weight_sign_out").clone()
+                        if f"{mod_path}.weight_sign_out" in all_key_set
+                        else None
+                    )
+                    _attach_fitq2_linear(
+                        model, mod_path, w, sc, conf, sin, sout, interop, core_dev, prefer_plain_module=prefer_plain_fitq
+                    )
+                    consumed.update({
+                        f"{mod_path}.weight",
+                        f"{mod_path}.weight_scale",
+                        f"{mod_path}.weight_sign_in",
+                        f"{mod_path}.weight_sign_out",
+                        f"{mod_path}.comfy_quant",
+                    })
             for k in all_keys:
                 if k not in consumed and not k.endswith(".comfy_quant"):
                     core_tensors[k] = fh.get_tensor(k)
@@ -718,32 +750,32 @@ def load_magi2_fitq2_checkpoint(
         loaded_non_fitq: set[str] = set()
         unexpected: list[str] = []
 
-        with torch.no_grad():
+        with torch.inference_mode(False), torch.no_grad():
             for k, val in core_tensors.items():
                 if k not in expected_non_fitq:
                     unexpected.append(k)
                     continue
-                _materialize_meta_tensor(model, k, val, model_sd[k], core_dev)
+                _materialize_meta_tensor(model, k, val.clone(), model_sd[k], core_dev)
                 loaded_non_fitq.add(k)
 
-        missing = sorted(expected_non_fitq - loaded_non_fitq)
-        if strict and (missing or unexpected):
-            raise ValueError(
-                f"Core checkpoint key mismatch in {core_path}: "
-                f"missing={missing[:8]} (total {len(missing)}), "
-                f"unexpected={unexpected[:8]} (total {len(unexpected)})"
-            )
-        if not strict and missing:
-            # Materialize any unpopulated keys (when strict=False) as zeros on `core_dev` so no meta tensors remain.
-            for k in missing:
-                tgt = model_sd[k]
-                _materialize_meta_tensor(model, k, torch.zeros(tgt.shape, dtype=tgt.dtype), tgt, core_dev)
+            missing = sorted(expected_non_fitq - loaded_non_fitq)
+            if strict and (missing or unexpected):
+                raise ValueError(
+                    f"Core checkpoint key mismatch in {core_path}: "
+                    f"missing={missing[:8]} (total {len(missing)}), "
+                    f"unexpected={unexpected[:8]} (total {len(unexpected)})"
+                )
+            if not strict and missing:
+                # Materialize any unpopulated keys (when strict=False) as zeros on `core_dev` so no meta tensors remain.
+                for k in missing:
+                    tgt = model_sd[k]
+                    _materialize_meta_tensor(model, k, torch.zeros(tgt.shape, dtype=tgt.dtype), tgt, core_dev)
 
-        # Materialize non-persistent buffers (e.g., Flagship `pre_adapter.rope.bands`) without
-        # overwriting persistent `bands` already loaded from Preview/Refiner checkpoints.
-        rope_mod = model.pre_adapter.rope
-        if rope_mod.bands.device.type == "meta":
-            rope_mod._buffers["bands"] = freq_bands(rope_mod.rope_dim // 8, device=core_dev)
+            # Materialize non-persistent buffers (e.g., Flagship `pre_adapter.rope.bands`) without
+            # overwriting persistent `bands` already loaded from Preview/Refiner checkpoints.
+            rope_mod = model.pre_adapter.rope
+            if rope_mod.bands.device.type == "meta":
+                rope_mod._buffers["bands"] = freq_bands(rope_mod.rope_dim // 8, device=core_dev)
 
         if actual_core_offload == "layer":
             model._core_offload_device = dev

@@ -19,6 +19,7 @@ from ..kernels.fitq2_moe_bank import (
     _quantize_act_head,
 )
 from ..kernels.triton_grouped_int8 import grouped_int8_gemm, route_head_tokens
+from ..loader.nvme_streamer import _available_host_ram_bytes
 from ..model.dit import Magi2TransformerLayer
 from ..model.mhc import FlagshipHyperConnection, GroupedLinear, preview_mhc_post, swiglu7, swiglu7_pair
 from .calib_flow import Block0CalibrationSample
@@ -31,14 +32,25 @@ from .head_ldlq import (
 )
 
 
-_TRITON_WARMED_SHAPES: set[tuple[int, int]] = set()
+_TRITON_WARMED_SHAPES: set[tuple[int, int, int, int]] = set()
 _TRITON_WARMUP_LOCK = threading.Lock()
+_TF32_SCOPE_LOCK = threading.Lock()
 
 
 @torch.no_grad()
-def _warmup_triton_grouped_int8_once(gpu_dev: torch.device, n_out: int, k_in: int) -> None:
-    """Compile Triton grouped_int8_gemm on a single thread before multi-GPU threads launch concurrently."""
-    key = (int(n_out), int(k_in))
+def _warmup_triton_grouped_int8_once(
+    gpu_dev: torch.device,
+    n_out: int,
+    k_in: int,
+    *,
+    num_experts: int = 1,
+) -> None:
+    """Compile Triton grouped_int8_gemm (both HAS_GATHER=False and True) on `gpu_dev` before multi-GPU launch."""
+    import math as _math
+
+    dev_idx = 0 if gpu_dev.index is None else int(gpu_dev.index)
+    log2_e = 9 if num_experts <= 512 else max(1, _math.ceil(_math.log2(num_experts + 1)))
+    key = (dev_idx, int(n_out), int(k_in), int(log2_e))
     if key in _TRITON_WARMED_SHAPES:
         return
     with _TRITON_WARMUP_LOCK:
@@ -49,10 +61,46 @@ def _warmup_triton_grouped_int8_once(gpu_dev: torch.device, n_out: int, k_in: in
             x_sc = torch.ones((16,), dtype=torch.float32, device=gpu_dev)
             w_s8 = torch.zeros((1, n_out, k_in), dtype=torch.int8, device=gpu_dev)
             w_sc = torch.ones((1, n_out), dtype=torch.float32, device=gpu_dev)
-            off = torch.tensor([0, 16], dtype=torch.int32, device=gpu_dev)
+            off = torch.tensor([0, 16], dtype=torch.int64, device=gpu_dev)
+            gather = torch.arange(16, dtype=torch.int32, device=gpu_dev)
             _ = grouped_int8_gemm(a_i8, x_sc, w_s8, w_sc, None, off, out_dtype=torch.float32)
-            del a_i8, x_sc, w_s8, w_sc, off
+            _ = grouped_int8_gemm(a_i8, x_sc, w_s8, w_sc, gather, off, out_dtype=torch.float32)
+            del a_i8, x_sc, w_s8, w_sc, off, gather
         _TRITON_WARMED_SHAPES.add(key)
+
+
+@torch.no_grad()
+def _prewarm_fitq_cuda_runtime(
+    cuda_workers: Sequence[torch.device],
+    interop: FitqInterop,
+    *,
+    beam: int = 32,
+) -> None:
+    """Sequentially initialize CUDA contexts and pre-compile comfyui-fitq C++/NVRTC runtimes on every GPU."""
+    cuda_rt = getattr(interop, "cuda_rt", None)
+    for wd in cuda_workers:
+        with torch.cuda.device(wd):
+            _ = torch.empty(1, device=wd)
+            if cuda_rt is not None:
+                for fn_name in (
+                    "is_v2_encoder_runtime_available",
+                    "is_v2_inference_runtime_available",
+                    "is_inference_runtime_available",
+                ):
+                    fn = getattr(cuda_rt, fn_name, None)
+                    if callable(fn):
+                        try:
+                            fn(wd)
+                        except Exception:
+                            pass
+            if int(beam) > 128 and hasattr(interop, "encoder") and hasattr(interop.encoder, "encode_tiles"):
+                try:
+                    spec = interop.spec._spec("fq2")
+                    dummy = torch.zeros((1, 256), dtype=torch.float32, device=wd)
+                    _ = interop.encoder.encode_tiles(spec, dummy, float(spec.default_unit), int(beam), starts=1)
+                    del dummy
+                except Exception:
+                    pass
 
 
 @dataclass
@@ -86,6 +134,9 @@ class CoreLinearStats:
 
 
 def _infer_layer_dtype(layer: Magi2TransformerLayer) -> torch.dtype:
+    comp_dt = getattr(layer, "_compute_dtype", None)
+    if isinstance(comp_dt, torch.dtype) and comp_dt.is_floating_point:
+        return comp_dt
     qkv = layer.attention.linear_qkv
     if hasattr(qkv, "weight") and qkv.weight is not None and qkv.weight.is_floating_point():
         return qkv.weight.dtype
@@ -1330,6 +1381,10 @@ def quantize_moe_layer_sequential_gptaq(
     eb = moe.router.expert_bias.detach().cpu().view(h_cnt, e_cnt)
 
     io_lock = threading.Lock()
+    cuda_workers = [d for d in worker_enc_devs if d.type == "cuda"]
+    n_concurrent_workers = (
+        min(len(cuda_workers), h_cnt) if (len(cuda_workers) > 1 and h_cnt > 1 and quant_head_fn is None) else 1
+    )
 
     def _run_one_head(
         h: int, head_dev: torch.device, head_enc_dev: Optional[torch.device]
@@ -1446,25 +1501,26 @@ def quantize_moe_layer_sequential_gptaq(
                 None,
             )
 
-        # Pre-stage this head's compact [S, D] activations on `head_dev` once for fast GPU H_w13/H_w2 accumulation.
-        xq_head_dev = (
-            [mi_q.view(-1, h_cnt, d_head)[:, h].to(device=head_dev) for mi_q in moe_in_q_list]
-            if (pure_ldlq and head_dev.type == "cuda")
-            else None
-        )
+        # Pre-stage this head's compact [S, D] activations on `head_dev` only when VRAM headroom suffices.
+        xq_head_dev: Optional[list[torch.Tensor]] = None
+        if pure_ldlq and head_dev.type == "cuda":
+            stage_bytes = sum(int(mi_q.shape[0]) * d_head * int(mi_q.element_size()) for mi_q in moe_in_q_list)
+            free_v_stage, _ = torch.cuda.mem_get_info(head_dev)
+            if stage_bytes + (4 << 30) <= free_v_stage:
+                xq_head_dev = [mi_q.view(-1, h_cnt, d_head)[:, h].to(device=head_dev) for mi_q in moe_in_q_list]
+
         h_w13_fast_cpu: Optional[torch.Tensor] = None
-        if (
-            pure_ldlq
-            and xq_head_dev is not None
-            and (e_cnt * d_head * d_head * 4) <= (1 << 30)
-        ):
-            h_w13_fast_cpu = _collect_head_w13_hessians_fast_ldlq(
-                xq_head_dev,
-                routed,
-                num_experts=e_cnt,
-                d_head=d_head,
-                device=head_dev,
-            )
+        w13_buf_bytes = e_cnt * d_head * d_head * 4
+        if pure_ldlq and xq_head_dev is not None and w13_buf_bytes <= (1 << 30):
+            free_v_w13, _ = torch.cuda.mem_get_info(head_dev)
+            if w13_buf_bytes + (4 << 30) <= free_v_w13:
+                h_w13_fast_cpu = _collect_head_w13_hessians_fast_ldlq(
+                    xq_head_dev,
+                    routed,
+                    num_experts=e_cnt,
+                    d_head=d_head,
+                    device=head_dev,
+                )
 
         # Production causal expert-streamed path: O(K^2) RAM per expert, ZERO retained W2 activations!
         def _w13_hc_provider(e_idx: int) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -1541,10 +1597,16 @@ def quantize_moe_layer_sequential_gptaq(
             allow_cpu_encoder=allow_cpu_encoder,
             interop=interop,
         )
+        if sensitivity_collector is None and h_w13_fast_cpu is not None:
+            del h_w13_fast_cpu
+            h_w13_fast_cpu = None
 
         # Step 2: If collect_w2, stream causal (H_w2, C_w2) via chunked runtime-dtype W13 replay
         # (ZERO retained [T, I] activation matrices independent of calibration token count!).
         w13_s8 = None
+        eff13 = None
+        raw_eff13 = None
+        sign13_dev = None
         h_w2_fast_sum = None
         sens_w13_w: Optional[torch.Tensor] = None
         sens_w13_h: Optional[torch.Tensor] = None
@@ -1559,12 +1621,18 @@ def quantize_moe_layer_sequential_gptaq(
                 raw_eff13 = sr13.to(device=head_dev, dtype=torch.float32) * float(u13)
                 eff13 = raw_eff13 * float(sm13)
                 sign13_dev = None if sin13 is None else sin13.to(head_dev)
-                # Cap at 6 GiB so BOTH Preview (1.6 GiB) and Flagship 482B (4.0 GiB) use fast GPU-batched H_w2!
-                can_fast_w2 = (
-                    pure_ldlq
-                    and xq_head_dev is not None
-                    and (e_cnt * d_expert * d_expert * 4) <= (6 << 30)
-                )
+                # Cap at 6 GiB (covers Preview 1.6 GiB & Flagship 4.0 GiB) AND verify actual GPU or shared host RAM budget!
+                w2_buf_bytes = e_cnt * d_expert * d_expert * 4
+                can_fast_w2 = False
+                if pure_ldlq and xq_head_dev is not None and w2_buf_bytes <= (6 << 30):
+                    free_v_w2, _ = torch.cuda.mem_get_info(head_dev)
+                    fits_gpu = (w2_buf_bytes + (6 << 30)) <= free_v_w2
+                    avail_ram = _available_host_ram_bytes()
+                    fits_host = (
+                        avail_ram is None
+                        or avail_ram >= (n_concurrent_workers * w2_buf_bytes + (16 << 30))
+                    )
+                    can_fast_w2 = fits_gpu or fits_host
                 if can_fast_w2:
                     assert xq_head_dev is not None
                     h_w2_fast_sum, h_head_w2 = _collect_head_w2_hessians_fast_ldlq(
@@ -1584,6 +1652,9 @@ def quantize_moe_layer_sequential_gptaq(
                         device=head_dev,
                         interop=interop,
                     )
+                    # Free W13 decoded GPU bank immediately before batched W2 LDLQ encoding (~512 MiB on Flagship).
+                    del w13_s8, eff13, raw_eff13, sign13_dev
+                    w13_s8 = eff13 = raw_eff13 = sign13_dev = None
                     h_head_w2_norm = _normalize_head_hessian(h_head_w2, float(counts.sum().item()))
 
                     def _w2_hc_provider(e_idx: int) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -1696,17 +1767,24 @@ def quantize_moe_layer_sequential_gptaq(
             )
             if sensitivity_collector is not None:
                 # Pick highest-traffic expert in this head for exact H-weighted 2-point sensitivity probing.
+                # `.clone()` detaches storage so the full [E, N, K] BF16 bank is freed immediately!
                 top_e = int(torch.argmax(counts).item()) if int(counts.sum().item()) > 0 else 0
                 h13_probe, _ = _w13_hc_provider(top_e)
-                sens_w13_w = w13_h[top_e].detach().cpu()
-                sens_w13_h = h13_probe.detach().cpu()
-                sens_w2_w = w2_h[top_e].detach().cpu()
+                sens_w13_w = w13_h[top_e].detach().cpu().clone()
+                sens_w13_h = h13_probe.detach().cpu().clone()
+                sens_w2_w = w2_h[top_e].detach().cpu().clone()
                 if w2_provider is not None:
                     h2_probe, _ = w2_provider(top_e)
-                    sens_w2_h = None if h2_probe is None else h2_probe.detach().cpu()
+                    sens_w2_h = None if h2_probe is None else h2_probe.detach().cpu().clone()
         finally:
             if w13_s8 is not None:
                 del w13_s8
+            if eff13 is not None:
+                del eff13
+            if raw_eff13 is not None:
+                del raw_eff13
+            if sign13_dev is not None:
+                del sign13_dev
             if h_w2_fast_sum is not None:
                 del h_w2_fast_sum
             if h_w13_fast_cpu is not None:
@@ -1743,21 +1821,17 @@ def quantize_moe_layer_sequential_gptaq(
         ]
     ] = [None] * h_cnt
 
-    cuda_workers = [d for d in worker_enc_devs if d.type == "cuda"]
     if len(cuda_workers) > 1 and h_cnt > 1 and quant_head_fn is None:
         # Strict 1-worker-per-GPU dynamic work-stealing queue:
-        # - Never schedules two heads concurrently on the same GPU (bounds per-GPU VRAM cleanly).
-        # - Disables global TF32 flags ONCE before spawning threads to prevent inter-thread races.
-        # Pre-initialize every CUDA device context and warm Triton JIT on 1 thread before launching workers.
-        for wd in cuda_workers:
-            with torch.cuda.device(wd):
-                _ = torch.empty(1, device=wd)
+        # - Pre-warms CUDA contexts, comfyui-fitq C++/NVRTC runtimes, and Triton kernels on EVERY GPU sequentially.
+        # - Disables global TF32 under `_TF32_SCOPE_LOCK` before launching workers and joins ALL started threads
+        #   in `finally:` BEFORE restoring TF32 (even on KeyboardInterrupt).
+        active_workers = cuda_workers[:h_cnt]
+        _prewarm_fitq_cuda_runtime(active_workers, interop, beam=beam)
         if collect_w2:
-            _warmup_triton_grouped_int8_once(cuda_workers[0], 2 * d_expert, d_head)
-        prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
-        prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
+            for wd in active_workers:
+                _warmup_triton_grouped_int8_once(wd, 2 * d_expert, d_head, num_experts=e_cnt)
+
         q_heads: queue.Queue[int] = queue.Queue()
         for h_i in range(h_cnt):
             q_heads.put(h_i)
@@ -1766,37 +1840,62 @@ def quantize_moe_layer_sequential_gptaq(
         err_lock = threading.Lock()
 
         def _gpu_worker(gpu_dev: torch.device) -> None:
-            with torch.cuda.device(gpu_dev):
-                while not abort_ev.is_set():
-                    try:
-                        h_idx = q_heads.get_nowait()
-                    except queue.Empty:
-                        return
-                    try:
+            try:
+                with torch.cuda.device(gpu_dev):
+                    while not abort_ev.is_set():
+                        try:
+                            h_idx = q_heads.get_nowait()
+                        except queue.Empty:
+                            return
                         per_head_results[h_idx] = _run_one_head(h_idx, gpu_dev, gpu_dev)
-                    except BaseException as exc:
-                        abort_ev.set()
-                        with err_lock:
-                            worker_errors.append(exc)
-                        return
+            except BaseException as exc:
+                abort_ev.set()
+                with err_lock:
+                    worker_errors.append(exc)
 
-        threads = [
-            threading.Thread(target=_gpu_worker, args=(wd,), name=f"magi2-moe-gpu{wd.index}", daemon=True)
-            for wd in cuda_workers[:h_cnt]
-        ]
-        try:
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
-        finally:
-            torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
-            torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+        with _TF32_SCOPE_LOCK:
+            prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+            prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+            threads = [
+                threading.Thread(target=_gpu_worker, args=(wd,), name=f"magi2-moe-gpu{wd.index}", daemon=True)
+                for wd in active_workers
+            ]
+            started_threads: list[threading.Thread] = []
+            try:
+                for t in threads:
+                    t.start()
+                    started_threads.append(t)
+                for t in started_threads:
+                    t.join()
+            except BaseException:
+                abort_ev.set()
+                raise
+            finally:
+                for t in started_threads:
+                    t.join()
+                torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+                torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
         if worker_errors:
             raise worker_errors[0]
     else:
-        for h_i in range(h_cnt):
-            per_head_results[h_i] = _run_one_head(h_i, dev, enc_dev)
+        # Match multi-GPU TF32 routing/SYRK precision deterministically on single GPU too!
+        if dev.type == "cuda":
+            with _TF32_SCOPE_LOCK:
+                prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+                prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+                torch.backends.cuda.matmul.allow_tf32 = False
+                torch.backends.cudnn.allow_tf32 = False
+                try:
+                    for h_i in range(h_cnt):
+                        per_head_results[h_i] = _run_one_head(h_i, dev, enc_dev)
+                finally:
+                    torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+                    torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+        else:
+            for h_i in range(h_cnt):
+                per_head_results[h_i] = _run_one_head(h_i, dev, enc_dev)
 
     heads_out: list[Fitq2HeadWeights] = []
     sqnr13_vals: list[float] = []

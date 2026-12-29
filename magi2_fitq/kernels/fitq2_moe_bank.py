@@ -69,6 +69,28 @@ class Fitq2HeadWeights:
             w2_sign_in=_mv(self.w2_sign_in),
         )
 
+    def pin_memory(self) -> "Fitq2HeadWeights":
+        """Pin host tensors for true asynchronous PCIe DMA on CUDA `non_blocking=True` transfers."""
+        def _pin(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+            if t is None or t.device.type != "cpu" or t.is_pinned():
+                return t
+            return t.pin_memory()
+
+        return Fitq2HeadWeights(
+            code_w13=self.code_w13,
+            unit_w13=self.unit_w13,
+            rot_in_w13=self.rot_in_w13,
+            w13_streams=_pin(self.w13_streams),
+            w13_s_row=_pin(self.w13_s_row),
+            w13_sign_in=_pin(self.w13_sign_in),
+            code_w2=self.code_w2,
+            unit_w2=self.unit_w2,
+            rot_in_w2=self.rot_in_w2,
+            w2_streams=_pin(self.w2_streams),
+            w2_s_row=_pin(self.w2_s_row),
+            w2_sign_in=_pin(self.w2_sign_in),
+        )
+
     def record_stream(self, stream: torch.cuda.Stream) -> None:
         """Register CUDA stream ownership on every tensor to prevent allocator reuse races."""
         for t in (
@@ -156,7 +178,7 @@ def execute_fitq2_head(
     swiglu_alpha: float = 1.702,
     swiglu_limit: float = 7.0,
     swiglu_bias: float = 1.0,
-    max_activation_bytes: int = 256 << 20,
+    max_activation_bytes: Optional[int] = None,
     interop: Optional[FitqInterop] = None,
     predecoded_w13: Optional[tuple[torch.Tensor, float, float]] = None,
 ) -> torch.Tensor:
@@ -207,7 +229,17 @@ def execute_fitq2_head(
         fallback_extra += (d_expert + d_head) * 4
     bytes_per_routed_row = (8 * d_expert * 4) + (d_expert * 3) + (d_head * 4) + fallback_extra
     bytes_per_token = max(1, top_k * bytes_per_routed_row)
-    budget = int(max_activation_bytes)
+    if max_activation_bytes is None:
+        if x_h.is_cuda:
+            try:
+                free_vram, _ = torch.cuda.mem_get_info(x_h.device)
+                budget = min(2 << 30, max(256 << 20, int(free_vram // 4)))
+            except RuntimeError:
+                budget = 256 << 20
+        else:
+            budget = 256 << 20
+    else:
+        budget = int(max_activation_bytes)
     if budget < bytes_per_token:
         logging.warning(
             "execute_fitq2_head: max_activation_bytes=%d < minimum single-token estimate=%d (triton_w13=%s, triton_w2=%s); using 1-token chunks",
@@ -234,7 +266,8 @@ def execute_fitq2_head(
                 route_norm=route_norm,
                 norm_eps=norm_eps,
             )
-            if int(offsets[-1].item()) == 0:
+            routed_total = c_len * int(top_k)
+            if routed_total == 0:
                 out[t0:t1].zero_()
                 del gather_ids, probs_sorted, offsets
                 continue
@@ -254,6 +287,7 @@ def execute_fitq2_head(
                 sum_a=sum_a13,
                 w_raw_eff_scale=raw_eff13,
                 out_dtype=torch.float32,
+                t_total=routed_total,
             )
             del a13_i8, x13_scale, sum_a13
             g_part, u_part = gate_up.chunk(2, dim=-1)
@@ -278,6 +312,7 @@ def execute_fitq2_head(
                 sum_a=sum_a2,
                 w_raw_eff_scale=raw_eff2,
                 out_dtype=torch.float32,
+                t_total=routed_total,
             )
             del a2_i8, x2_scale, sum_a2
             chunk_out = torch.zeros((c_len, d_head), device=x_h.device, dtype=torch.float32)

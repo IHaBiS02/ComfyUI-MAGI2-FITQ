@@ -43,6 +43,7 @@ _ST_DTYPE_TO_TORCH: dict[str, torch.dtype] = {
     "BF16": torch.bfloat16,
     "I64": torch.int64,
     "I32": torch.int32,
+    "U32": torch.uint32,
     "I16": torch.int16,
     "I8": torch.int8,
     "U8": torch.uint8,
@@ -507,6 +508,12 @@ class Magi2MoELayerStreamer:
             self.stats = {"disk_reads": 0, "prefetch_hits": 0, "layers_released": 0}
 
             if self.mode == "resident":
+                avail_for_pin = _available_host_ram_bytes()
+                can_pin_resident = (
+                    torch.cuda.is_available()
+                    and avail_for_pin is not None
+                    and avail_for_pin >= int(total_bytes * 1.5 + (8 << 30))
+                )
                 for l_idx in self.moe_layers:
                     if l_idx in self._shard_fds and _SUPPORTS_PREAD:
                         heads = _read_heads_from_pinned_fd(
@@ -538,6 +545,11 @@ class Magi2MoELayerStreamer:
                             expected_d_head=self.expected_d_head,
                             expected_d_expert=self.expected_d_expert,
                         )
+                    if can_pin_resident:
+                        try:
+                            heads = [h.pin_memory() for h in heads]
+                        except RuntimeError:
+                            can_pin_resident = False
                     self._resident_banks[l_idx] = FITQMHLMoEBank(
                         heads, head_buffer_slots=self.head_buffer_slots, interop=self.interop
                     )
