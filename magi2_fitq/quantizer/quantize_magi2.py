@@ -1423,6 +1423,7 @@ def _restore_calib_hidden_state(
     return restored_q, restored_fp
 
 
+@torch.no_grad()
 def quantize_magi2_checkpoint(
     source_dir: str | Path,
     output_dir: str | Path | None = None,
