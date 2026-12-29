@@ -182,59 +182,54 @@ def execute_dense_head_streamed(
     swiglu_bias: float = 1.0,
     max_activation_bytes: int = 128 << 20,
 ) -> torch.Tensor:
-    """Exact BF16/FP32 forward for ONE routing head with CPU-resident `(w13_h, w2_h)` and chunked scratch."""
+    """Exact BF16/FP32 forward for ONE routing head with bounded activation scratch and 1 pass per expert."""
     s_len, d = x_h.shape
     if s_len == 0:
         return torch.zeros_like(x_h)
     d_expert = int(w13_h.shape[1]) // 2
-    # Bound simultaneous gathered routed input + output + SwiGLU7 FP32 intermediates.
+    # Bound simultaneous gathered routed input + output + SwiGLU7 FP32 intermediates inside each expert.
     bytes_per_routed_row = (8 * d_expert * 4) + (d * 12)
-    token_chunk = max(1, int(max_activation_bytes) // max(1, top_k * bytes_per_routed_row))
-    row_chunk = max(1, int(max_activation_bytes) // max(1, bytes_per_routed_row))
+    row_chunk = max(256, int(max_activation_bytes) // max(1, bytes_per_routed_row))
 
-    out = torch.empty((s_len, d), device=x_h.device, dtype=x_h.dtype)
-    for t0 in range(0, s_len, token_chunk):
-        t1 = min(t0 + token_chunk, s_len)
-        xc = x_h[t0:t1]
-        c_len = t1 - t0
-        gather_ids, probs_sorted, offsets = route_head_tokens(
-            xc,
-            rw_h,
-            eb_h,
-            top_k=top_k,
-            route_scale=route_scale,
-            score_func=score_func,
-            route_norm=route_norm,
-            norm_eps=norm_eps,
-        )
-        if int(offsets[-1].item()) == 0:
-            out[t0:t1].zero_()
-            del gather_ids, probs_sorted, offsets
+    # Route ALL `s_len` tokens ONCE (routing metadata is only ~4*S*top_k bytes < 5 MB!),
+    # so each of the E experts is visited ONCE instead of `ceil(S / token_chunk)` times!
+    gather_ids, probs_sorted, offsets = route_head_tokens(
+        x_h,
+        rw_h,
+        eb_h,
+        top_k=top_k,
+        route_scale=route_scale,
+        score_func=score_func,
+        route_norm=route_norm,
+        norm_eps=norm_eps,
+    )
+    if int(offsets[-1].item()) == 0:
+        del gather_ids, probs_sorted, offsets
+        return torch.zeros_like(x_h)
+
+    acc = torch.zeros((s_len, d), device=x_h.device, dtype=torch.float32)
+    counts = offsets.diff().tolist()
+    off_list = offsets.tolist()
+    for e, cnt in enumerate(counts):
+        if cnt == 0:
             continue
-
-        chunk_out = torch.zeros((c_len, d), device=x_h.device, dtype=torch.float32)
-        counts = offsets.diff().tolist()
-        off_list = offsets.tolist()
-        for e, cnt in enumerate(counts):
-            if cnt == 0:
-                continue
-            st, en = off_list[e], off_list[e + 1]
-            w13_e = w13_h[e].to(device=x_h.device, dtype=xc.dtype)
-            w2_e = w2_h[e].to(device=x_h.device, dtype=xc.dtype)
-            for r0 in range(st, en, row_chunk):
-                r1 = min(r0 + row_chunk, en)
-                idx = gather_ids[r0:r1].long()
-                rows = xc.index_select(0, idx)
-                g_part, u_part = torch.matmul(rows, w13_e.t()).chunk(2, dim=-1)
-                act = swiglu7_pair(
-                    g_part, u_part, alpha=swiglu_alpha, limit=swiglu_limit, bias=swiglu_bias
-                ).to(rows.dtype)
-                y_rows = torch.matmul(act, w2_e.t()).float()
-                chunk_out.index_add_(0, idx, y_rows * probs_sorted[r0:r1, None])
-                del idx, rows, g_part, u_part, act, y_rows
-            del w13_e, w2_e
-        out[t0:t1] = chunk_out.to(x_h.dtype)
-        del chunk_out, gather_ids, probs_sorted, offsets
+        st, en = off_list[e], off_list[e + 1]
+        w13_e = w13_h[e] if (w13_h.device == x_h.device and w13_h.dtype == x_h.dtype) else w13_h[e].to(device=x_h.device, dtype=x_h.dtype)
+        w2_e = w2_h[e] if (w2_h.device == x_h.device and w2_h.dtype == x_h.dtype) else w2_h[e].to(device=x_h.device, dtype=x_h.dtype)
+        for r0 in range(st, en, row_chunk):
+            r1 = min(r0 + row_chunk, en)
+            idx = gather_ids[r0:r1].long()
+            rows = x_h.index_select(0, idx)
+            g_part, u_part = torch.matmul(rows, w13_e.t()).chunk(2, dim=-1)
+            act = swiglu7_pair(
+                g_part, u_part, alpha=swiglu_alpha, limit=swiglu_limit, bias=swiglu_bias
+            ).to(rows.dtype)
+            y_rows = torch.matmul(act, w2_e.t()).float()
+            acc.index_add_(0, idx, y_rows * probs_sorted[r0:r1, None])
+            del idx, rows, g_part, u_part, act, y_rows
+        del w13_e, w2_e
+    out = acc.to(x_h.dtype)
+    del acc, gather_ids, probs_sorted, offsets
     return out
 
 
