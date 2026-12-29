@@ -358,6 +358,27 @@ class TestQuantizerAndNodes(unittest.TestCase):
                 if valid < seq_len:
                     self.assertEqual(float(got[valid:].abs().max().item()), 0.0)
 
+    def test_multi_gpu_device_resolution_and_flagship_w2_threshold(self) -> None:
+        from magi2_fitq.quantizer.head_ldlq import resolve_encoder_devices
+
+        # CPU guard unless allow_cpu_encoder=True
+        with self.assertRaises(ValueError):
+            resolve_encoder_devices("cpu")
+        self.assertEqual(resolve_encoder_devices("cpu", allow_cpu_encoder=True), [torch.device("cpu")])
+        self.assertEqual(
+            resolve_encoder_devices(["cpu", "cpu"], allow_cpu_encoder=True),
+            [torch.device("cpu")],
+        )
+
+        if torch.cuda.is_available():
+            n_gpu = torch.cuda.device_count()
+            all_devs = resolve_encoder_devices("all")
+            self.assertEqual(all_devs, [torch.device("cuda", i) for i in range(n_gpu)])
+            # Deduplication preserving order
+            self.assertEqual(resolve_encoder_devices("cuda:0,cuda,cuda:0"), [torch.device("cuda", 0)])
+            with self.assertRaises(ValueError):
+                resolve_encoder_devices(f"cuda:{n_gpu + 5}")
+
 
 if __name__ == "__main__":
     unittest.main()

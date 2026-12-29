@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from magi2_fitq.config import magi2_preview_config, magi2_refiner_config
+from magi2_fitq.config import magi2_flagship_config, magi2_preview_config, magi2_refiner_config
 from magi2_fitq.model.audio_vae import Magi2AudioVAE
 from magi2_fitq.model.sampling import latent_lengths, normalize_preview_prompt
 
@@ -313,12 +313,14 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Build MAGI-2-preview / Refiner Flow-Matching LDLQ calibration bundle.")
     ap.add_argument("--ckpt-root", type=Path, required=True, help="Root directory containing sand-ai/MAGI-2-preview files")
     ap.add_argument("--out", type=Path, required=True, help="Output .pt calibration bundle path")
-    ap.add_argument("--variant", choices=("preview", "refiner"), default="preview")
+    ap.add_argument("--variant", choices=("preview", "refiner", "flagship"), default="preview")
+    ap.add_argument("--ear-vae-path", type=Path, default=None, help="Path to ear_vae.pyt / dir for flagship variant")
+    ap.add_argument("--audio-stats-path", type=Path, default=None, help="Path to audio_latent_stats.safetensors for flagship variant")
     ap.add_argument("--num-clips", type=int, default=4, help="Number of diverse AV clips (default: 4)")
     ap.add_argument("--seconds", type=float, default=None,
-                    help="Clip duration in seconds (default: 10.0s official MAGI-2 for preview; 2.0s for refiner)")
-    ap.add_argument("--height", type=int, default=None, help="Video height (default: 512 preview, 1088 refiner)")
-    ap.add_argument("--width", type=int, default=None, help="Video width (default: 896 preview, 1920 refiner)")
+                    help="Clip duration in seconds (default: 10.0s preview, 5.0s flagship, 2.0s refiner)")
+    ap.add_argument("--height", type=int, default=None, help="Video height (default: 512 preview/flagship, 1088 refiner)")
+    ap.add_argument("--width", type=int, default=None, help="Video width (default: 896 preview/flagship, 1920 refiner)")
     ap.add_argument("--sigmas", type=str, default="0.10,0.45,0.85",
                     help="Comma-separated Flow-Matching raw sigmas per clip (default: 0.10,0.45,0.85)")
     ap.add_argument("--reuse-text-feats", type=Path, default=None,
@@ -327,10 +329,17 @@ def main() -> None:
     args = ap.parse_args()
 
     dev = torch.device(args.device if torch.cuda.is_available() else "cpu")
-    cfg = magi2_preview_config() if args.variant == "preview" else magi2_refiner_config()
-    seconds = float(args.seconds if args.seconds is not None else (10.0 if args.variant == "preview" else 2.0))
-    height = int(args.height if args.height is not None else (512 if args.variant == "preview" else 1088))
-    width = int(args.width if args.width is not None else (896 if args.variant == "preview" else 1920))
+    cfg = (
+        magi2_preview_config()
+        if args.variant == "preview"
+        else magi2_refiner_config()
+        if args.variant == "refiner"
+        else magi2_flagship_config()
+    )
+    default_sec = 10.0 if args.variant == "preview" else (5.0 if args.variant == "flagship" else 2.0)
+    seconds = float(args.seconds if args.seconds is not None else default_sec)
+    height = int(args.height if args.height is not None else (1088 if args.variant == "refiner" else 512))
+    width = int(args.width if args.width is not None else (1920 if args.variant == "refiner" else 896))
     sigmas = tuple(float(s.strip()) for s in args.sigmas.split(",") if s.strip())
     fps = float(cfg.sampling.default_fps)
     stride_t, stride_h, stride_w = cfg.sampling.vae_stride
@@ -365,10 +374,21 @@ def main() -> None:
         torch.save({"text_feat": text_feats, "neg_text_feat": neg_text_feat}, str(text_cache_path))
         logging.info("Cached Qwen3.5 text embeddings to %s", text_cache_path)
 
-    # 2. Audio latents via REAL Stable Audio Open VAE (`stable-audio-open-1.0/model.safetensors`)!
-    audio_vae_path = args.ckpt_root / "stable-audio-open-1.0"
-    logging.info("Encoding %d stereo 44.1 kHz clips via Stable Audio Open VAE (%s)...", num_clips, audio_vae_path)
-    audio_vae = Magi2AudioVAE.from_checkpoint(audio_vae_path, vae_type="stable_audio_open", device=dev)
+    # 2. Audio latents via REAL Audio VAE (EAR-VAE for Flagship, Stable Audio Open for Preview/Refiner)!
+    if cfg.audio_vae_type == "ear_vae":
+        audio_vae_path = args.ear_vae_path or (args.ckpt_root / "ear_vae.pyt")
+        stats_path = args.audio_stats_path or (args.ckpt_root / "audio_latent_stats.safetensors")
+        logging.info("Encoding %d stereo 44.1 kHz clips via EAR-VAE (%s)...", num_clips, audio_vae_path)
+        audio_vae = Magi2AudioVAE.from_checkpoint(
+            audio_vae_path,
+            vae_type="ear_vae",
+            stats_path=stats_path if stats_path.is_file() else None,
+            device=dev,
+        )
+    else:
+        audio_vae_path = args.ckpt_root / "stable-audio-open-1.0"
+        logging.info("Encoding %d stereo 44.1 kHz clips via Stable Audio Open VAE (%s)...", num_clips, audio_vae_path)
+        audio_vae = Magi2AudioVAE.from_checkpoint(audio_vae_path, vae_type="stable_audio_open", device=dev)
     audio_z0: list[torch.Tensor] = []
     for i in range(num_clips):
         wav = _make_procedural_audio(i, seconds, sample_rate=44100)

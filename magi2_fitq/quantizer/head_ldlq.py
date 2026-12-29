@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 import torch
 
@@ -152,7 +152,54 @@ def resolve_encoder_device(
             "FITQ 2.0 offline trellis encoding requires an NVIDIA CUDA GPU (SM80+); "
             "explicit `compute_device='cpu'` is only supported for `--dry-run` planning."
         )
+    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+        dev = torch.device("cuda", torch.cuda.current_device())
     return dev
+
+
+def resolve_encoder_devices(
+    compute_devices: Optional[Sequence[torch.device | str] | str] = None,
+    *,
+    compute_device: Optional[torch.device | str] = None,
+    allow_cpu_encoder: bool = False,
+) -> list[torch.device]:
+    """Resolve and validate 1+ unique encoder devices (supports `'all'` or comma-separated `'cuda:0,cuda:1,...'`)."""
+    raw_items: list[torch.device | str] = []
+    if compute_devices is not None:
+        if isinstance(compute_devices, str):
+            text = compute_devices.strip()
+            if text.lower() == "all":
+                n_cuda = torch.cuda.device_count() if torch.cuda.is_available() else 0
+                if n_cuda <= 0:
+                    raise ValueError("Requested encoder devices='all' but no CUDA GPUs are available")
+                raw_items = [torch.device(f"cuda:{i}") for i in range(n_cuda)]
+            elif text:
+                raw_items = [part.strip() for part in text.split(",") if part.strip()]
+        else:
+            raw_items = list(compute_devices)
+    elif compute_device is not None:
+        if isinstance(compute_device, str) and ("," in compute_device or compute_device.strip().lower() == "all"):
+            return resolve_encoder_devices(compute_device, allow_cpu_encoder=allow_cpu_encoder)
+        raw_items = [compute_device]
+
+    out: list[torch.device] = []
+    seen: set[torch.device] = set()
+    n_cuda = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    for item in raw_items:
+        dev = resolve_encoder_device(item, allow_cpu_encoder=allow_cpu_encoder)
+        if dev is None:
+            continue
+        if dev.type == "cuda":
+            if n_cuda <= 0:
+                raise ValueError(f"Requested CUDA encoder device {dev} but CUDA is not available")
+            idx = 0 if dev.index is None else int(dev.index)
+            if idx < 0 or idx >= n_cuda:
+                raise ValueError(f"CUDA device index {idx} out of range (available GPUs: {n_cuda})")
+            dev = torch.device("cuda", idx)
+        if dev not in seen:
+            seen.add(dev)
+            out.append(dev)
+    return out
 
 
 def _batched_diag_block_inv(u_panel: torch.Tensor, b: int = 16) -> torch.Tensor:

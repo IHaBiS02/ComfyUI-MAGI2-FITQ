@@ -48,7 +48,9 @@ def main() -> None:
     ap.add_argument("--gptaq-alpha", type=float, default=1.0, help="GPTAQ asymmetric correction strength in [0, 1]")
     ap.add_argument("--min-tokens-shrink", type=float, default=64.0,
                     help="Shrinkage denominator toward head-level H_head for sparse experts")
-    ap.add_argument("--device", default=None, help="Compute device for GPU trellis encoding (e.g., cuda:0)")
+    ap.add_argument("--device", default=None, help="Primary compute device for GPU trellis encoding (e.g., cuda:0)")
+    ap.add_argument("--devices", default=None,
+                    help="Multi-GPU head-parallel devices (e.g., 'all' or 'cuda:0,cuda:1,cuda:2,cuda:3')")
     ap.add_argument("--calib-tokens", type=int, default=8192, help="Estimated calibration token count for RAM plan")
     ap.add_argument("--overwrite", action="store_true",
                     help="Explicitly allow replacing an existing MAGI2-FITQ output checkpoint directory")
@@ -92,6 +94,7 @@ def main() -> None:
         rot_in_max=args.rot_in_max,
         starts=args.starts,
         compute_device=args.device,
+        compute_devices=args.devices,
         calib_samples_path=args.calib_samples,
         gptaq_w2=args.gptaq_w2,
         gptaq_alpha=args.gptaq_alpha,

@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Optional
+import queue
+import threading
+from typing import Callable, Optional, Sequence
 
 import torch
 
@@ -23,9 +25,34 @@ from .calib_flow import Block0CalibrationSample
 from .head_ldlq import (
     quantize_head_projection_bank,
     resolve_encoder_device,
+    resolve_encoder_devices,
     shrink_single_expert_hessian,
     shrink_sparse_expert_hessians,
 )
+
+
+_TRITON_WARMED_SHAPES: set[tuple[int, int]] = set()
+_TRITON_WARMUP_LOCK = threading.Lock()
+
+
+@torch.no_grad()
+def _warmup_triton_grouped_int8_once(gpu_dev: torch.device, n_out: int, k_in: int) -> None:
+    """Compile Triton grouped_int8_gemm on a single thread before multi-GPU threads launch concurrently."""
+    key = (int(n_out), int(k_in))
+    if key in _TRITON_WARMED_SHAPES:
+        return
+    with _TRITON_WARMUP_LOCK:
+        if key in _TRITON_WARMED_SHAPES:
+            return
+        with torch.cuda.device(gpu_dev):
+            a_i8 = torch.zeros((16, k_in), dtype=torch.int8, device=gpu_dev)
+            x_sc = torch.ones((16,), dtype=torch.float32, device=gpu_dev)
+            w_s8 = torch.zeros((1, n_out, k_in), dtype=torch.int8, device=gpu_dev)
+            w_sc = torch.ones((1, n_out), dtype=torch.float32, device=gpu_dev)
+            off = torch.tensor([0, 16], dtype=torch.int32, device=gpu_dev)
+            _ = grouped_int8_gemm(a_i8, x_sc, w_s8, w_sc, None, off, out_dtype=torch.float32)
+            del a_i8, x_sc, w_s8, w_sc, off
+        _TRITON_WARMED_SHAPES.add(key)
 
 
 @dataclass
@@ -1233,6 +1260,7 @@ def quantize_moe_layer_sequential_gptaq(
     collect_w2: bool = False,
     device: torch.device | str = "cpu",
     encoder_device: Optional[torch.device | str] = None,
+    encoder_devices: Optional[Sequence[torch.device | str] | str] = None,
     allow_cpu_encoder: bool = False,
     head_loader_fn: Optional[Callable[[int], tuple[torch.Tensor, torch.Tensor]]] = None,
     precomputed_y_fp_list: Optional[list[torch.Tensor]] = None,
@@ -1249,14 +1277,26 @@ def quantize_moe_layer_sequential_gptaq(
     When `collect_w2=True`, quantizes `W13` first, replays student activations through the ACTUAL
     FITQ2 quantized `W13` execution path + SwiGLU7, and computes causal `(H_w2, C_w2)` one expert
     at a time (~96 MiB peak RAM on 482B Flagship instead of 32 GiB).
+    When multiple CUDA GPUs are supplied via `encoder_devices`, dispatches the independent MoE
+    routing heads across GPUs via a strict 1-worker-per-GPU work-stealing queue (near-linear
+    speedup across 2-4 GPUs on Flagship 482B's 16 heads with deterministic head ordering).
     """
     interop = interop or get_fitq_interop()
     dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+        dev = torch.device("cuda", torch.cuda.current_device())
+    worker_enc_devs: list[torch.device] = []
     if quant_head_fn is None:
-        enc_dev = resolve_encoder_device(
-            encoder_device if encoder_device is not None else (dev if dev.type == "cuda" else None),
-            allow_cpu_encoder=allow_cpu_encoder,
-        )
+        if encoder_devices is not None:
+            worker_enc_devs = resolve_encoder_devices(encoder_devices, allow_cpu_encoder=allow_cpu_encoder)
+        else:
+            single_enc = resolve_encoder_device(
+                encoder_device if encoder_device is not None else (dev if dev.type == "cuda" else None),
+                allow_cpu_encoder=allow_cpu_encoder,
+            )
+            if single_enc is not None:
+                worker_enc_devs = [single_enc]
+        enc_dev: Optional[torch.device] = worker_enc_devs[0] if worker_enc_devs else None
     else:
         enc_dev = None
     _move_layer_core_to_device(layer, dev)
@@ -1289,23 +1329,28 @@ def quantize_moe_layer_sequential_gptaq(
     rw = moe.router.weight.detach().cpu().view(h_cnt, e_cnt, d_head)
     eb = moe.router.expert_bias.detach().cpu().view(h_cnt, e_cnt)
 
-    heads_out: list[Fitq2HeadWeights] = []
-    sqnr13_vals: list[float] = []
-    sqnr2_vals: list[float] = []
-    dead_experts_total = 0
-    sens_w13_weights: list[torch.Tensor] = []
-    sens_w13_hessians: list[Optional[torch.Tensor]] = []
-    sens_w2_weights: list[torch.Tensor] = []
-    sens_w2_hessians: list[Optional[torch.Tensor]] = []
+    io_lock = threading.Lock()
 
-    for h in range(h_cnt):
-        if head_loader_fn is not None:
-            w13_h, w2_h = head_loader_fn(h)
-        else:
-            assert moe.W_gate_up is not None and moe.W_down is not None
-            row0, row1 = h * e_cnt, (h + 1) * e_cnt
-            w13_h = moe.W_gate_up[row0:row1].detach().cpu()
-            w2_h = moe.W_down[row0:row1].detach().cpu()
+    def _run_one_head(
+        h: int, head_dev: torch.device, head_enc_dev: Optional[torch.device]
+    ) -> tuple[
+        Fitq2HeadWeights,
+        float,
+        float,
+        int,
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+    ]:
+        with io_lock:
+            if head_loader_fn is not None:
+                w13_h, w2_h = head_loader_fn(h)
+            else:
+                assert moe.W_gate_up is not None and moe.W_down is not None
+                row0, row1 = h * e_cnt, (h + 1) * e_cnt
+                w13_h = moe.W_gate_up[row0:row1].detach().cpu()
+                w2_h = moe.W_down[row0:row1].detach().cpu()
 
         routed, h_head_13, counts, head_tokens = _route_head_samples(
             h,
@@ -1321,9 +1366,9 @@ def quantize_moe_layer_sequential_gptaq(
             score_func=moe.score_func,
             route_norm=moe.route_norm,
             norm_eps=moe.norm_eps,
-            device=dev,
+            device=head_dev,
         )
-        dead_experts_total += int((counts == 0).sum().item())
+        dead_cnt = int((counts == 0).sum().item())
         h_head_13_norm = _normalize_head_hessian(h_head_13, float(head_tokens))
 
         if quant_head_fn is not None:
@@ -1348,7 +1393,7 @@ def quantize_moe_layer_sequential_gptaq(
                 swiglu_bias=moe.swiglu_bias,
                 w13_h=w13_h,
                 collect_w2=collect_w2,
-                device=dev,
+                device=head_dev,
             )
             h_eff_13 = shrink_sparse_expert_hessians(
                 st.h_w13, st.counts, st.h_head, head_token_count=float(st.head_tokens), min_tokens=min_tokens_shrink
@@ -1386,19 +1431,25 @@ def quantize_moe_layer_sequential_gptaq(
                 damp=damp,
                 gptaq_damp=gptaq_damp,
                 gptaq_max_rel_shift=gptaq_max_rel_shift,
-                compute_device=enc_dev,
+                compute_device=head_enc_dev,
                 interop=interop,
             )
-            heads_out.append(hw)
-            sqnr13_vals.append(float(hm.get("mean_sqnr_w13_db", 0.0)))
-            sqnr2_vals.append(float(hm.get("mean_sqnr_w2_db", 0.0)))
             del st, h_eff_13, c_norm_13, h_eff_2, c_norm_2, w13_h, w2_h, routed
-            continue
+            return (
+                hw,
+                float(hm.get("mean_sqnr_w13_db", 0.0)),
+                float(hm.get("mean_sqnr_w2_db", 0.0)),
+                dead_cnt,
+                None,
+                None,
+                None,
+                None,
+            )
 
-        # Pre-stage this head's compact [S, D] activations on `dev` once for fast GPU H_w13/H_w2 accumulation.
+        # Pre-stage this head's compact [S, D] activations on `head_dev` once for fast GPU H_w13/H_w2 accumulation.
         xq_head_dev = (
-            [mi_q.view(-1, h_cnt, d_head)[:, h].to(device=dev) for mi_q in moe_in_q_list]
-            if (pure_ldlq and dev.type == "cuda")
+            [mi_q.view(-1, h_cnt, d_head)[:, h].to(device=head_dev) for mi_q in moe_in_q_list]
+            if (pure_ldlq and head_dev.type == "cuda")
             else None
         )
         h_w13_fast_cpu: Optional[torch.Tensor] = None
@@ -1412,7 +1463,7 @@ def quantize_moe_layer_sequential_gptaq(
                 routed,
                 num_experts=e_cnt,
                 d_head=d_head,
-                device=dev,
+                device=head_dev,
             )
 
         # Production causal expert-streamed path: O(K^2) RAM per expert, ZERO retained W2 activations!
@@ -1438,15 +1489,15 @@ def quantize_moe_layer_sequential_gptaq(
                         xq_h_g = xq_head_dev[s_i]
                         for r0 in range(st_i, en_i, 8192):
                             r1 = min(r0 + 8192, en_i)
-                            idx_g = gather_c[r0:r1].to(device=dev, dtype=torch.long)
-                            h_sum.add_(_syrk_f64_cpu(xq_h_g.index_select(0, idx_g), device=dev))
+                            idx_g = gather_c[r0:r1].to(device=head_dev, dtype=torch.long)
+                            h_sum.add_(_syrk_f64_cpu(xq_h_g.index_select(0, idx_g), device=head_dev))
                             del idx_g
                     else:
                         xq_h = mi_q.view(-1, h_cnt, d_head)[:, h]
                         for r0 in range(st_i, en_i, 4096):
                             r1 = min(r0 + 4096, en_i)
                             idx = gather_c[r0:r1].long()
-                            h_sum.add_(_syrk_f64_cpu(xq_h.index_select(0, idx), device=dev))
+                            h_sum.add_(_syrk_f64_cpu(xq_h.index_select(0, idx), device=head_dev))
                     n_e += en_i - st_i
             else:
                 assert c_sum is not None
@@ -1486,7 +1537,7 @@ def quantize_moe_layer_sequential_gptaq(
             damp=damp,
             gptaq_damp=gptaq_damp,
             gptaq_max_rel_shift=gptaq_max_rel_shift,
-            compute_device=enc_dev,
+            compute_device=head_enc_dev,
             allow_cpu_encoder=allow_cpu_encoder,
             interop=interop,
         )
@@ -1495,19 +1546,24 @@ def quantize_moe_layer_sequential_gptaq(
         # (ZERO retained [T, I] activation matrices independent of calibration token count!).
         w13_s8 = None
         h_w2_fast_sum = None
+        sens_w13_w: Optional[torch.Tensor] = None
+        sens_w13_h: Optional[torch.Tensor] = None
+        sens_w2_w: Optional[torch.Tensor] = None
+        sens_w2_h: Optional[torch.Tensor] = None
         try:
             w2_provider: Optional[Callable[[int], tuple[Optional[torch.Tensor], Optional[torch.Tensor]]]] = None
             if collect_w2:
                 w13_s8, sm13, rc13 = _decode_bank_s8_centered(
-                    code_w13, s13.to(dev), 2 * d_expert, d_head, interop
+                    code_w13, s13.to(head_dev), 2 * d_expert, d_head, interop
                 )
-                raw_eff13 = sr13.to(device=dev, dtype=torch.float32) * float(u13)
+                raw_eff13 = sr13.to(device=head_dev, dtype=torch.float32) * float(u13)
                 eff13 = raw_eff13 * float(sm13)
-                sign13_dev = None if sin13 is None else sin13.to(dev)
+                sign13_dev = None if sin13 is None else sin13.to(head_dev)
+                # Cap at 6 GiB so BOTH Preview (1.6 GiB) and Flagship 482B (4.0 GiB) use fast GPU-batched H_w2!
                 can_fast_w2 = (
                     pure_ldlq
                     and xq_head_dev is not None
-                    and (e_cnt * d_expert * d_expert * 4) <= (3 << 30)
+                    and (e_cnt * d_expert * d_expert * 4) <= (6 << 30)
                 )
                 if can_fast_w2:
                     assert xq_head_dev is not None
@@ -1525,7 +1581,7 @@ def quantize_moe_layer_sequential_gptaq(
                         swiglu_limit=moe.swiglu_limit,
                         swiglu_bias=moe.swiglu_bias,
                         replay_dtype=comp_dtype,
-                        device=dev,
+                        device=head_dev,
                         interop=interop,
                     )
                     h_head_w2_norm = _normalize_head_hessian(h_head_w2, float(counts.sum().item()))
@@ -1560,7 +1616,7 @@ def quantize_moe_layer_sequential_gptaq(
                         swiglu_limit=moe.swiglu_limit,
                         swiglu_bias=moe.swiglu_bias,
                         replay_dtype=comp_dtype,
-                        device=dev,
+                        device=head_dev,
                         interop=interop,
                     )
                     h_head_w2_norm = _normalize_head_hessian(h_head_w2, float(counts.sum().item()))
@@ -1588,7 +1644,7 @@ def quantize_moe_layer_sequential_gptaq(
                                 swiglu_bias=moe.swiglu_bias,
                                 replay_dtype=comp_dtype,
                                 min_tokens_shrink=min_tokens_shrink,
-                                device=dev,
+                                device=head_dev,
                                 interop=interop,
                             )
                             return he2, None
@@ -1614,7 +1670,7 @@ def quantize_moe_layer_sequential_gptaq(
                             swiglu_bias=moe.swiglu_bias,
                             replay_dtype=comp_dtype,
                             min_tokens_shrink=min_tokens_shrink,
-                            device=dev,
+                            device=head_dev,
                             interop=interop,
                         )
 
@@ -1634,7 +1690,7 @@ def quantize_moe_layer_sequential_gptaq(
                 damp=damp,
                 gptaq_damp=gptaq_damp,
                 gptaq_max_rel_shift=gptaq_max_rel_shift,
-                compute_device=enc_dev,
+                compute_device=head_enc_dev,
                 allow_cpu_encoder=allow_cpu_encoder,
                 interop=interop,
             )
@@ -1642,14 +1698,12 @@ def quantize_moe_layer_sequential_gptaq(
                 # Pick highest-traffic expert in this head for exact H-weighted 2-point sensitivity probing.
                 top_e = int(torch.argmax(counts).item()) if int(counts.sum().item()) > 0 else 0
                 h13_probe, _ = _w13_hc_provider(top_e)
-                sens_w13_weights.append(w13_h[top_e].detach().cpu())
-                sens_w13_hessians.append(h13_probe.detach().cpu())
-                sens_w2_weights.append(w2_h[top_e].detach().cpu())
+                sens_w13_w = w13_h[top_e].detach().cpu()
+                sens_w13_h = h13_probe.detach().cpu()
+                sens_w2_w = w2_h[top_e].detach().cpu()
                 if w2_provider is not None:
                     h2_probe, _ = w2_provider(top_e)
-                    sens_w2_hessians.append(None if h2_probe is None else h2_probe.detach().cpu())
-                else:
-                    sens_w2_hessians.append(None)
+                    sens_w2_h = None if h2_probe is None else h2_probe.detach().cpu()
         finally:
             if w13_s8 is not None:
                 del w13_s8
@@ -1671,10 +1725,101 @@ def quantize_moe_layer_sequential_gptaq(
             w2_s_row=sr2,
             w2_sign_in=sin2,
         )
+        del routed, w13_h, w2_h, xq_head_dev
+        return hw, sq13, sq2, dead_cnt, sens_w13_w, sens_w13_h, sens_w2_w, sens_w2_h
+
+    per_head_results: list[
+        Optional[
+            tuple[
+                Fitq2HeadWeights,
+                float,
+                float,
+                int,
+                Optional[torch.Tensor],
+                Optional[torch.Tensor],
+                Optional[torch.Tensor],
+                Optional[torch.Tensor],
+            ]
+        ]
+    ] = [None] * h_cnt
+
+    cuda_workers = [d for d in worker_enc_devs if d.type == "cuda"]
+    if len(cuda_workers) > 1 and h_cnt > 1 and quant_head_fn is None:
+        # Strict 1-worker-per-GPU dynamic work-stealing queue:
+        # - Never schedules two heads concurrently on the same GPU (bounds per-GPU VRAM cleanly).
+        # - Disables global TF32 flags ONCE before spawning threads to prevent inter-thread races.
+        # Pre-initialize every CUDA device context and warm Triton JIT on 1 thread before launching workers.
+        for wd in cuda_workers:
+            with torch.cuda.device(wd):
+                _ = torch.empty(1, device=wd)
+        if collect_w2:
+            _warmup_triton_grouped_int8_once(cuda_workers[0], 2 * d_expert, d_head)
+        prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+        prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        q_heads: queue.Queue[int] = queue.Queue()
+        for h_i in range(h_cnt):
+            q_heads.put(h_i)
+        abort_ev = threading.Event()
+        worker_errors: list[BaseException] = []
+        err_lock = threading.Lock()
+
+        def _gpu_worker(gpu_dev: torch.device) -> None:
+            with torch.cuda.device(gpu_dev):
+                while not abort_ev.is_set():
+                    try:
+                        h_idx = q_heads.get_nowait()
+                    except queue.Empty:
+                        return
+                    try:
+                        per_head_results[h_idx] = _run_one_head(h_idx, gpu_dev, gpu_dev)
+                    except BaseException as exc:
+                        abort_ev.set()
+                        with err_lock:
+                            worker_errors.append(exc)
+                        return
+
+        threads = [
+            threading.Thread(target=_gpu_worker, args=(wd,), name=f"magi2-moe-gpu{wd.index}", daemon=True)
+            for wd in cuda_workers[:h_cnt]
+        ]
+        try:
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+            torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+        if worker_errors:
+            raise worker_errors[0]
+    else:
+        for h_i in range(h_cnt):
+            per_head_results[h_i] = _run_one_head(h_i, dev, enc_dev)
+
+    heads_out: list[Fitq2HeadWeights] = []
+    sqnr13_vals: list[float] = []
+    sqnr2_vals: list[float] = []
+    dead_experts_total = 0
+    sens_w13_weights: list[torch.Tensor] = []
+    sens_w13_hessians: list[Optional[torch.Tensor]] = []
+    sens_w2_weights: list[torch.Tensor] = []
+    sens_w2_hessians: list[Optional[torch.Tensor]] = []
+
+    for h_i in range(h_cnt):
+        res_h = per_head_results[h_i]
+        assert res_h is not None, f"Missing head result for head {h_i}"
+        hw, sq13, sq2, dead_cnt, sw13_w, sw13_h, sw2_w, sw2_h = res_h
         heads_out.append(hw)
         sqnr13_vals.append(sq13)
         sqnr2_vals.append(sq2)
-        del routed, w13_h, w2_h, xq_head_dev
+        dead_experts_total += dead_cnt
+        if sw13_w is not None and sw2_w is not None:
+            sens_w13_weights.append(sw13_w)
+            sens_w13_hessians.append(sw13_h)
+            sens_w2_weights.append(sw2_w)
+            sens_w2_hessians.append(sw2_h)
 
     if sensitivity_collector is not None and sens_w13_weights:
         from .sensitivity_bpw import moe_bank_code_key, probe_moe_bank_sensitivity

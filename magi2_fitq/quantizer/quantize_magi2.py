@@ -11,13 +11,15 @@ import json
 import logging
 import os
 from pathlib import Path
+import queue
 import shutil
 import stat
 import struct
 import sys
 import tempfile
+import threading
 import time
-from typing import Any, Literal, Mapping, Optional
+from typing import Any, Literal, Mapping, Optional, Sequence
 import uuid
 
 from safetensors import safe_open
@@ -63,7 +65,12 @@ from .gptaq_driver import (
     extract_moe_inputs_for_samples,
     quantize_moe_layer_sequential_gptaq,
 )
-from .head_ldlq import quantize_head_expert_bank, resolve_encoder_device, select_rot_in
+from .head_ldlq import (
+    quantize_head_expert_bank,
+    resolve_encoder_device,
+    resolve_encoder_devices,
+    select_rot_in,
+)
 from .sensitivity_bpw import (
     load_code_map_json,
     moe_bank_code_key,
@@ -1292,6 +1299,7 @@ def quantize_magi2_checkpoint(
     rot_in_max: int = 1024,
     starts: int = 1,
     compute_device: Optional[torch.device | str] = None,
+    compute_devices: Optional[Sequence[torch.device | str] | str] = None,
     calib_samples_path: str | Path | None = None,
     calib_samples: Optional[list[Block0CalibrationSample]] = None,
     gptaq_w2: Literal["full", "rtn"] = "rtn",
@@ -1354,8 +1362,17 @@ def quantize_magi2_checkpoint(
     _validate_output_destination(src, dst, overwrite=overwrite)
     if calib_samples is not None:
         _validate_calib_samples_for_config(calib_samples, config)
-    enc_dev = resolve_encoder_device(compute_device, allow_cpu_encoder=_allow_cpu_encoder)
+    enc_devices = resolve_encoder_devices(
+        compute_devices, compute_device=compute_device, allow_cpu_encoder=_allow_cpu_encoder
+    )
+    enc_dev = enc_devices[0] if enc_devices else None
     exec_dev = enc_dev if enc_dev is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if len(enc_devices) > 1:
+        logging.info(
+            "Multi-GPU MoE head parallelism enabled across %d GPUs: %s",
+            len(enc_devices),
+            [str(d) for d in enc_devices],
+        )
 
     base_preset = QUANT_PRESETS[preset_name]
     preset = Magi2QuantPreset(
@@ -1655,6 +1672,7 @@ def quantize_magi2_checkpoint(
                         collect_w2=(gptaq_w2 == "full"),
                         device=exec_dev,
                         encoder_device=enc_dev,
+                        encoder_devices=enc_devices if len(enc_devices) > 1 else None,
                         allow_cpu_encoder=_allow_cpu_encoder,
                         head_loader_fn=head_loader,
                         precomputed_y_fp_list=None if pure_ldlq else y_fp_true,
@@ -1903,16 +1921,17 @@ def quantize_magi2_checkpoint(
             del canon_core, layer_core_out
 
             if is_moe_layer:
-                heads = []
-                sq13_l: list[float] = []
-                sq2_l: list[float] = []
-                sens_w13_w: list[torch.Tensor] = []
-                sens_w2_w: list[torch.Tensor] = []
-                for h_idx in range(config.moe.num_heads):
-                    w13, w2 = extract_canonical_head_experts_from_weight_map(wmap, l_idx, h_idx, config)
-                    if sensitivity_stats is not None:
-                        sens_w13_w.append(w13[0].detach().cpu())
-                        sens_w2_w.append(w2[0].detach().cpu())
+                h_total = config.moe.num_heads
+                rtn_results: list[Optional[tuple[Any, float, float, Optional[torch.Tensor], Optional[torch.Tensor]]]] = [
+                    None
+                ] * h_total
+                rtn_io_lock = threading.Lock()
+
+                def _rtn_one_head(h_idx: int, head_enc_dev: Optional[torch.device]):
+                    with rtn_io_lock:
+                        w13, w2 = extract_canonical_head_experts_from_weight_map(wmap, l_idx, h_idx, config)
+                    sw13 = w13[0].detach().cpu() if sensitivity_stats is not None else None
+                    sw2 = w2[0].detach().cpu() if sensitivity_stats is not None else None
                     hw, hm = quantize_head_expert_bank(
                         w13,
                         w2,
@@ -1923,14 +1942,69 @@ def quantize_magi2_checkpoint(
                         rot_in_max=rot_in_max,
                         beam=preset.expert_beam,
                         starts=starts,
-                        compute_device=enc_dev,
+                        compute_device=head_enc_dev,
                         allow_cpu_encoder=_allow_cpu_encoder,
                         interop=interop,
                     )
-                    heads.append(hw)
-                    sq13_l.append(float(hm.get("mean_sqnr_w13_db", 0.0)))
-                    sq2_l.append(float(hm.get("mean_sqnr_w2_db", 0.0)))
                     del w13, w2
+                    return hw, float(hm.get("mean_sqnr_w13_db", 0.0)), float(hm.get("mean_sqnr_w2_db", 0.0)), sw13, sw2
+
+                cuda_rtn_workers = [d for d in enc_devices if d.type == "cuda"]
+                if len(cuda_rtn_workers) > 1 and h_total > 1:
+                    for wd in cuda_rtn_workers:
+                        with torch.cuda.device(wd):
+                            _ = torch.empty(1, device=wd)
+                    q_rtn: queue.Queue[int] = queue.Queue()
+                    for h_i in range(h_total):
+                        q_rtn.put(h_i)
+                    rtn_abort = threading.Event()
+                    rtn_errors: list[BaseException] = []
+                    rtn_err_lock = threading.Lock()
+
+                    def _rtn_worker(gpu_dev: torch.device) -> None:
+                        with torch.cuda.device(gpu_dev):
+                            while not rtn_abort.is_set():
+                                try:
+                                    hi = q_rtn.get_nowait()
+                                except queue.Empty:
+                                    return
+                                try:
+                                    rtn_results[hi] = _rtn_one_head(hi, gpu_dev)
+                                except BaseException as exc:
+                                    rtn_abort.set()
+                                    with rtn_err_lock:
+                                        rtn_errors.append(exc)
+                                    return
+
+                    r_threads = [
+                        threading.Thread(target=_rtn_worker, args=(wd,), name=f"magi2-rtn-gpu{wd.index}", daemon=True)
+                        for wd in cuda_rtn_workers[:h_total]
+                    ]
+                    for t in r_threads:
+                        t.start()
+                    for t in r_threads:
+                        t.join()
+                    if rtn_errors:
+                        raise rtn_errors[0]
+                else:
+                    for h_i in range(h_total):
+                        rtn_results[h_i] = _rtn_one_head(h_i, enc_dev)
+
+                heads = []
+                sq13_l: list[float] = []
+                sq2_l: list[float] = []
+                sens_w13_w: list[torch.Tensor] = []
+                sens_w2_w: list[torch.Tensor] = []
+                for h_i in range(h_total):
+                    rr = rtn_results[h_i]
+                    assert rr is not None
+                    hw, s13_v, s2_v, sw13, sw2 = rr
+                    heads.append(hw)
+                    sq13_l.append(s13_v)
+                    sq2_l.append(s2_v)
+                    if sw13 is not None and sw2 is not None:
+                        sens_w13_w.append(sw13)
+                        sens_w2_w.append(sw2)
                 if sensitivity_stats is not None and sens_w13_w:
                     sensitivity_stats[moe_bank_code_key(l_idx, "w13")] = probe_moe_bank_sensitivity(
                         sens_w13_w,

@@ -95,8 +95,10 @@ def main() -> None:
     ap.add_argument("--height", type=int, default=512)
     ap.add_argument("--seconds", type=float, default=3.5)
     ap.add_argument("--steps", type=int, default=20)
-    ap.add_argument("--video-cfg", type=float, default=5.0)
-    ap.add_argument("--audio-cfg", type=float, default=7.0)
+    ap.add_argument("--video-cfg", type=float, default=None)
+    ap.add_argument("--audio-cfg", type=float, default=None)
+    ap.add_argument("--ear-vae-path", type=Path, default=None, help="Optional EAR-VAE path for Flagship 482B")
+    ap.add_argument("--audio-stats-path", type=Path, default=None, help="Optional audio_latent_stats.safetensors for Flagship 482B")
     ap.add_argument("--load-mode", choices=("auto", "resident", "nvme_streaming"), default="resident")
     ap.add_argument("--core-offload", choices=("auto", "none", "layer"), default="auto")
     ap.add_argument("--seed", type=int, default=42)
@@ -161,6 +163,8 @@ def main() -> None:
         step_times.append(dt)
         logging.info("  Step %02d/%02d: %.2fs | VRAM peak=%.2f GiB", step_i, total_steps, dt, torch.cuda.max_memory_allocated(dev) / (1024 ** 3))
 
+    v_cfg = float(cfg.sampling.video_guidance_scale if args.video_cfg is None else args.video_cfg)
+    a_cfg = float(cfg.sampling.audio_guidance_scale if args.audio_cfg is None else args.audio_cfg)
     t_gen0 = time.perf_counter()
     v_lat, a_lat = denoise_euler(
         handle.model,
@@ -170,9 +174,9 @@ def main() -> None:
         steps=args.steps,
         video_shift=cfg.sampling.video_shift,
         audio_shift=cfg.sampling.audio_shift,
-        neg_seq=neg_seq if (args.video_cfg != 1.0 or args.audio_cfg != 1.0) else None,
-        video_cfg_scale=args.video_cfg,
-        audio_cfg_scale=args.audio_cfg,
+        neg_seq=neg_seq if (v_cfg != 1.0 or a_cfg != 1.0) else None,
+        video_cfg_scale=v_cfg,
+        audio_cfg_scale=a_cfg,
         step_callback=_on_step,
     )
     t_gen = time.perf_counter() - t_gen0
@@ -191,8 +195,17 @@ def main() -> None:
     gc.collect()
     torch.cuda.empty_cache()
 
-    # 3. Decode Audio via REAL Stable Audio Open VAE
-    audio_vae = Magi2AudioVAE.from_checkpoint(args.ckpt_root / "stable-audio-open-1.0", vae_type="stable_audio_open", device=dev)
+    # 3. Decode Audio via REAL Audio VAE (EAR-VAE for Flagship, Stable Audio Open for Preview)
+    if cfg.audio_vae_type == "ear_vae":
+        av_path = args.ear_vae_path or (args.ckpt_root / "ear_vae.pyt")
+        st_path = args.audio_stats_path or (args.ckpt_root / "audio_latent_stats.safetensors")
+        audio_vae = Magi2AudioVAE.from_checkpoint(
+            av_path, vae_type="ear_vae", stats_path=st_path if st_path.is_file() else None, device=dev
+        )
+    else:
+        audio_vae = Magi2AudioVAE.from_checkpoint(
+            args.ckpt_root / "stable-audio-open-1.0", vae_type="stable_audio_open", device=dev
+        )
     wav = audio_vae.decode(a_lat_cpu.to(dev))
     if wav.ndim == 3:
         wav = wav[0]
