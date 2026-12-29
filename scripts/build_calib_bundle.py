@@ -341,15 +341,24 @@ def main() -> None:
     )
 
     # 1. Text embeddings via real Qwen3.5-27B (or reused from existing preview bundle for refiner!)
+    text_cache_path = args.out.parent / "qwen35_text_cache.pt"
     if args.reuse_text_feats is not None and args.reuse_text_feats.is_file():
         prev = torch.load(str(args.reuse_text_feats), map_location="cpu", weights_only=True)
         text_feats = [t.to(torch.bfloat16) for t in prev["text_feat"][:num_clips]]
         neg_text_feat = prev.get("neg_text_feat")
         logging.info("Reused %d Qwen3.5 text embeddings from %s", len(text_feats), args.reuse_text_feats)
+    elif text_cache_path.is_file():
+        prev = torch.load(str(text_cache_path), map_location="cpu", weights_only=True)
+        text_feats = [t.to(torch.bfloat16) for t in prev["text_feat"][:num_clips]]
+        neg_text_feat = prev.get("neg_text_feat")
+        logging.info("Reused %d cached Qwen3.5 text embeddings from %s", len(text_feats), text_cache_path)
     else:
         encoded = _encode_texts_qwen35(args.ckpt_root / "text_encoder", [*prompts, DEFAULT_NEGATIVE_PROMPT], device=dev)
         text_feats = encoded[:num_clips]
         neg_text_feat = encoded[-1]
+        text_cache_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({"text_feat": text_feats, "neg_text_feat": neg_text_feat}, str(text_cache_path))
+        logging.info("Cached Qwen3.5 text embeddings to %s", text_cache_path)
 
     # 2. Audio latents via REAL Stable Audio Open VAE (`stable-audio-open-1.0/model.safetensors`)!
     audio_vae_path = args.ckpt_root / "stable-audio-open-1.0"

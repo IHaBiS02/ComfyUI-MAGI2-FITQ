@@ -16,6 +16,7 @@ import math
 from pathlib import Path
 from typing import Any, Literal, Optional
 
+from safetensors import safe_open
 from safetensors.torch import load_file
 import torch
 from torch import nn
@@ -483,7 +484,15 @@ class Magi2AudioVAE:
 
         cfg_path = p / "model_config.json" if p.is_dir() else p.parent / "model_config.json"
         cfg: dict[str, Any] = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
-        ae = cfg.get("model", {})
+        model_sec = cfg.get("model", {})
+        # Official `sand-ai/MAGI-2-preview/stable-audio-open-1.0/model_config.json` nests the
+        # autoencoder under `model.pretransform.config` (full diffusion_cond checkpoint).
+        ae = (
+            model_sec["pretransform"]["config"]
+            if isinstance(model_sec.get("pretransform"), dict)
+            and isinstance(model_sec["pretransform"].get("config"), dict)
+            else model_sec
+        )
         enc_cfg = ae.get("encoder", {}).get("config", {})
         dec_cfg = ae.get("decoder", {}).get("config", {})
         enc_strides = enc_cfg.get("strides", [2, 4, 4, 8, 8])
@@ -516,10 +525,29 @@ class Magi2AudioVAE:
                     weight_file = p / cand
                     break
         if weight_file.suffix == ".safetensors":
-            sd = load_file(str(weight_file))
+            # Stream only `pretransform.model.*` when loading full Stable Audio Open checkpoints
+            # (avoids loading ~4 GB of unused diffusion transformer weights into host RAM).
+            with safe_open(str(weight_file), framework="pt", device="cpu") as fh:
+                all_keys = list(fh.keys())
+                if any(k.startswith("pretransform.model.") for k in all_keys):
+                    sd = {
+                        k[len("pretransform.model.") :]: fh.get_tensor(k)
+                        for k in all_keys
+                        if k.startswith("pretransform.model.")
+                    }
+                else:
+                    sd = {k: fh.get_tensor(k) for k in all_keys}
         else:
             raw = _safe_torch_load(weight_file)
-            sd = raw.get("state_dict", raw) if isinstance(raw, dict) else raw
+            sd_raw = raw.get("state_dict", raw) if isinstance(raw, dict) else raw
+            if any(k.startswith("pretransform.model.") for k in sd_raw):
+                sd = {
+                    k[len("pretransform.model.") :]: v
+                    for k, v in sd_raw.items()
+                    if k.startswith("pretransform.model.")
+                }
+            else:
+                sd = sd_raw
         incompatible = model.load_state_dict(sd, strict=False)
         if incompatible.missing_keys:
             raise ValueError(
