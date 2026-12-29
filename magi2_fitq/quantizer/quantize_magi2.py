@@ -1628,6 +1628,8 @@ def quantize_magi2_checkpoint(
                     for s_fp, y_fp in zip(samples_fp_p, y_fp_true)
                 ]
                 del cap_fp, y_fp_true, moe_in_fp_list, _merge_in_fp_list, layer_mod
+                if exec_dev.type == "cuda":
+                    torch.cuda.empty_cache()
             else:
                 for local_mod in sorted(selected_p.keys()):
                     ck, tensor = selected_p[local_mod]
@@ -2175,6 +2177,8 @@ def quantize_magi2_checkpoint(
                         )
                 samples_fp, samples_q = next_fp, next_q
                 del post_attn_cache, cap_fp, y_fp_true, canon_core, selected, layer_mod
+                if exec_dev.type == "cuda":
+                    torch.cuda.empty_cache()
                 layer_dt = time.perf_counter() - layer_t0
                 total_dt = time.perf_counter() - started
                 eta_s = (total_dt / (l_idx + 1)) * (config.num_layers - l_idx - 1)

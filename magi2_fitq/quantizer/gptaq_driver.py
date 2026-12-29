@@ -291,6 +291,7 @@ def capture_layer_inputs(
                     local_attn_spec=s_item.local_attn_spec,
                 )
                 y_out_list.append(y.detach().cpu())
+                del x_in, y
             finally:
                 for hk in hooks:
                     hk.remove()
@@ -335,27 +336,37 @@ def capture_layer_inputs(
                 x, rope, ctx, local_attn_spec=s_item.local_attn_spec
             )
 
+            s_after_attn_cpu = s_after_attn.detach().cpu()
+            h_post_m_cpu = None if h_post_m is None else h_post_m.detach().cpu()
+            h_res_m_cpu = None if h_res_m is None else h_res_m.detach().cpu()
+            del x, rope, s_after_attn, h_post_m, h_res_m
+
             x_norm = moe_layer.pre_norm(mlp_in, ctx.sizes)
-            moe_in = moe_layer.split_linear(x_norm)
+            del mlp_in
+            moe_in_cpu = moe_layer.split_linear(x_norm).detach().cpu()
             shared_act = swiglu7(
                 moe_layer.shared_gate_up_proj(x_norm),
                 layout=moe_layer.swiglu_layout,
                 alpha=moe_layer.swiglu_alpha,
                 limit=moe_layer.swiglu_limit,
                 bias=moe_layer.swiglu_bias,
-                out_dtype=mlp_in.dtype,
+                out_dtype=comp_dtype,
             )
             shared_out = moe_layer.shared_down_proj(shared_act)
+            del shared_act
             spec_act = swiglu7(
                 moe_layer.modality_gate_up_proj(x_norm, ctx.sizes),
                 layout=moe_layer.swiglu_layout,
                 alpha=moe_layer.swiglu_alpha,
                 limit=moe_layer.swiglu_limit,
                 bias=moe_layer.swiglu_bias,
-                out_dtype=mlp_in.dtype,
+                out_dtype=comp_dtype,
             )
             spec_out = moe_layer.modality_down_proj(spec_act, ctx.sizes)
+            del spec_act, x_norm
             shared_plus_spec = (shared_out + spec_out).detach().cpu()
+            ctx_sizes_list = list(ctx.sizes)
+            del shared_out, spec_out, ctx
         finally:
             for hk in hooks:
                 hk.remove()
@@ -364,14 +375,13 @@ def capture_layer_inputs(
             chunks = cur_chunks.get(name)
             if chunks:
                 captured[name].append(chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0))
-        moe_in_cpu = moe_in.detach().cpu()
         moe_in_list.append(moe_in_cpu)
         cached_state.append((
-            s_after_attn.detach().cpu(),
-            None if h_post_m is None else h_post_m.detach().cpu(),
-            None if h_res_m is None else h_res_m.detach().cpu(),
+            s_after_attn_cpu,
+            h_post_m_cpu,
+            h_res_m_cpu,
             shared_plus_spec,
-            list(ctx.sizes),
+            ctx_sizes_list,
         ))
 
     routed_accum = [
@@ -397,6 +407,7 @@ def capture_layer_inputs(
                 swiglu_limit=moe.swiglu_limit,
                 swiglu_bias=moe.swiglu_bias,
             ).detach().cpu()
+            del xh
         del w13_h, w2_h
 
     post_fn = FlagshipHyperConnection.post if layer.mhc_style == "flagship" else preview_mhc_post
@@ -419,7 +430,9 @@ def capture_layer_inputs(
                 h_res_m_c.to(device=dev, dtype=comp_dtype),
             )
             y_out = y_s.reshape(y_s.shape[0], -1)
+            del y_s
         y_out_list.append(y_out.detach().cpu())
+        del routed_out, mlp_out, y_out
 
     return captured, y_out_list, moe_in_list, merge_in_list
 
