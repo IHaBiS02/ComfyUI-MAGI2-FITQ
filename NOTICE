@@ -13,6 +13,8 @@ Third-Party Attributions:
    Model architecture definitions, Multi-Head Latent MoE routing, SwiGLU7, mHC,
    FourierRoPE, and audio/video VAE layouts follow SandAI-org/MAGI-2 and
    SandAI-org/MAGI-2-preview (Apache-2.0, Copyright 2025-2026 SandAI).
-4. Audio VAEs:
+4. Audio & Video VAEs / Text Encoder:
    - EAR_VAE (Eps-Acoustic-Revolution-Lab, Apache-2.0)
-   - Stable Audio Open VAE / Oobleck (Stability AI / GAIR-NLP daVinci-MagiHuman, MIT / Apache-2.0)
+   - Stable Audio Open VAE / Oobleck architecture (Stability AI `stable-audio-tools` / GAIR-NLP daVinci-MagiHuman, MIT / Apache-2.0; note: upstream Stable Audio Open model weights are not distributed in this repository and remain subject to upstream model terms)
+   - Wan2.2 48-channel VAE latent normalization constants (Alibaba Wan-AI/Wan2.2-TI2V-5B, Apache-2.0)
+   - Qwen3.5-27B text encoder quantization target (Qwen/Qwen3.5-27B, Apache-2.0)
