@@ -1792,13 +1792,28 @@ def quantize_moe_layer_sequential_gptaq(
                         device=head_dev,
                         interop=interop,
                     )
-                    # Free W13 decoded GPU bank immediately before batched W2 LDLQ encoding (~512 MiB on Flagship).
+                    # Free W13 decoded GPU bank and head activations immediately before batched W2 LDLQ (~1.6 GiB on Flagship).
                     del w13_s8, eff13, raw_eff13, sign13_dev
                     w13_s8 = eff13 = raw_eff13 = sign13_dev = None
+                    if xq_head_dev is not None:
+                        del xq_head_dev
+                        xq_head_dev = None
                     h_head_w2_norm = _normalize_head_hessian(h_head_w2, float(counts.sum().item()))
+                    h_head_w2_norm_gpu = (
+                        h_head_w2_norm.to(device=h_w2_fast_sum.device, dtype=torch.float32)
+                        if h_w2_fast_sum.is_cuda
+                        else None
+                    )
 
                     def _w2_hc_provider(e_idx: int) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
                         assert h_w2_fast_sum is not None
+                        if h_head_w2_norm_gpu is not None:
+                            n_e = float(counts[e_idx].item())
+                            if n_e <= 0.0:
+                                return h_head_w2_norm_gpu, None
+                            w_e = n_e / (n_e + float(min_tokens_shrink))
+                            he2 = h_w2_fast_sum[e_idx].mul(w_e / n_e).add(h_head_w2_norm_gpu, alpha=(1.0 - w_e))
+                            return he2, None
                         he2, _ = shrink_single_expert_hessian(
                             h_w2_fast_sum[e_idx].detach().cpu(),
                             None,

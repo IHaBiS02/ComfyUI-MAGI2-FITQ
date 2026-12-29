@@ -368,6 +368,17 @@ def magi2_refiner_config() -> Magi2Config:
         local_attn_layers=tuple(range(30)),
         post_norm_layers=(),
         frame_receptive_field=11,
+        refiner_attn_mode="block_grid",
+        refiner_window=Magi2RefinerWindowConfig(
+            mode="block_grid",
+            block_t_size=8,
+            block_h_size=4,
+            block_w_size=4,
+            block_t_radius=2,
+            block_h_radius=2,
+            block_w_radius=2,
+            win_size=384,
+        ),
         mhc=Magi2MHCConfig(enabled=False, style="none", num_stream=1),
         moe=Magi2MoEConfig(enabled=False, moe_layers=()),
         sampling=Magi2SamplingConfig(
