@@ -26,9 +26,11 @@ from .model.sampling import (
     Magi2References,
     Magi2Sequence,
     denoise_euler,
+    denoise_unipc,
     ensure_preview_figure_tokens,
     extract_preview_figure_special_tokens,
     latent_lengths,
+    refine_preview_latent,
     sample_stream_noise,
 )
 from .model.turbo_vaed import Magi2VideoVAE
@@ -480,6 +482,9 @@ class MAGI2Sampler:
                 "negative": ("MAGI2_COND",),
                 "use_model_defaults": ("BOOLEAN", {"default": True}),
                 "use_ref_for_uncond": (["auto", "true", "false"], {"default": "auto"}),
+                "scheduler": (["euler", "unipc"], {"default": "euler"}),
+                "cfg_trick_frames": ("INT", {"default": 0, "min": 0, "max": 256}),
+                "cfg_trick_value": ("FLOAT", {"default": 2.0, "min": 1.0, "max": 15.0, "step": 0.1}),
             },
         }
 
@@ -501,6 +506,9 @@ class MAGI2Sampler:
         negative: dict[str, Any] | None = None,
         use_model_defaults: bool = True,
         use_ref_for_uncond: str = "auto",
+        scheduler: str = "euler",
+        cfg_trick_frames: int = 0,
+        cfg_trick_value: float = 2.0,
     ) -> tuple[dict[str, Any]]:
         model = magi2_model.model
         cfg = magi2_model.config
@@ -591,7 +599,8 @@ class MAGI2Sampler:
                 device=dev,
             )
 
-        out_v, out_a = denoise_euler(
+        denoise_fn = denoise_unipc if scheduler == "unipc" else denoise_euler
+        out_v, out_a = denoise_fn(
             model,
             pos_seq,
             video=video,
@@ -603,12 +612,93 @@ class MAGI2Sampler:
             neg_seq=neg_seq,
             video_cfg_scale=float(video_cfg),
             audio_cfg_scale=float(audio_cfg),
+            video_cfg_trick_frames=int(cfg_trick_frames),
+            video_cfg_trick_value=float(cfg_trick_value),
         )
         return (
             {
                 **av_latent,
                 "video": out_v.detach().cpu(),
                 "audio": out_a.detach().cpu(),
+            },
+        )
+
+
+class MAGI2Refiner:
+    """Official SandAI Stage-2 MAGI-2-Refiner (2x temporal + spatial upscale + ZeroSNR noise + UniPC)."""
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "refiner_model": ("MAGI2_MODEL",),
+                "positive": ("MAGI2_COND",),
+                "av_latent": ("MAGI2_LATENT",),
+                "refiner_width": ("INT", {"default": 1280, "min": 128, "max": 2048, "step": 16}),
+                "refiner_height": ("INT", {"default": 720, "min": 128, "max": 2048, "step": 16}),
+                "steps": ("INT", {"default": 5, "min": 1, "max": 50}),
+                "shift": ("FLOAT", {"default": 5.0, "min": 0.1, "max": 20.0, "step": 0.1}),
+                "noise_value": ("INT", {"default": 220, "min": 0, "max": 999}),
+                "video_cfg": ("FLOAT", {"default": 2.0, "min": 1.0, "max": 15.0, "step": 0.1}),
+                "seed": ("INT", {"default": 42, "min": 0, "max": 2**31 - 1}),
+            },
+            "optional": {
+                "negative": ("MAGI2_COND",),
+                "cfg_trick_frames": ("INT", {"default": 13, "min": 0, "max": 256}),
+                "cfg_trick_value": ("FLOAT", {"default": 2.0, "min": 1.0, "max": 15.0, "step": 0.1}),
+            },
+        }
+
+    RETURN_TYPES = ("MAGI2_LATENT",)
+    RETURN_NAMES = ("av_latent",)
+    FUNCTION = "refine"
+    CATEGORY = "MAGI2-FITQ"
+
+    def refine(
+        self,
+        refiner_model: Magi2ModelHandle,
+        positive: dict[str, Any],
+        av_latent: dict[str, Any],
+        refiner_width: int,
+        refiner_height: int,
+        steps: int,
+        shift: float,
+        noise_value: int,
+        video_cfg: float,
+        seed: int,
+        negative: dict[str, Any] | None = None,
+        cfg_trick_frames: int = 13,
+        cfg_trick_value: float = 2.0,
+    ) -> tuple[dict[str, Any]]:
+        model = refiner_model.model
+        cfg = refiner_model.config
+        dev = model.sampling_device
+        stage1_v = av_latent["video"].to(dev)
+        neg_text = None if negative is None else negative["text"]
+        refined_v = refine_preview_latent(
+            model,
+            stage1_v,
+            pos_text=positive["text"],
+            neg_text=neg_text,
+            refiner_height=int(refiner_height),
+            refiner_width=int(refiner_width),
+            steps=int(steps),
+            shift=float(shift),
+            noise_value=int(noise_value),
+            video_cfg_scale=float(video_cfg),
+            video_cfg_trick_frames=int(cfg_trick_frames),
+            video_cfg_trick_value=float(cfg_trick_value),
+            seed=int(seed),
+        )
+        t_ref, h_ref, w_ref = int(refined_v.shape[1]), int(refined_v.shape[2]), int(refined_v.shape[3])
+        return (
+            {
+                **av_latent,
+                "video": refined_v.detach().cpu(),
+                "grid": (t_ref, h_ref, w_ref),
+                "fps": float(cfg.sampling.default_fps),
+                "width": int(w_ref * cfg.sampling.vae_stride[2]),
+                "height": int(h_ref * cfg.sampling.vae_stride[1]),
             },
         )
 
@@ -716,6 +806,7 @@ NODE_CLASS_MAPPINGS = {
     "MAGI2PreviewFigureTokens": MAGI2PreviewFigureTokens,
     "MAGI2Conditioning": MAGI2Conditioning,
     "MAGI2Sampler": MAGI2Sampler,
+    "MAGI2Refiner": MAGI2Refiner,
     "MAGI2AVDecode": MAGI2AVDecode,
 }
 
@@ -727,6 +818,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MAGI2EmptyAVLatent": "MAGI-2 Empty Audio+Video Latent",
     "MAGI2PreviewFigureTokens": "MAGI-2 Preview Figure Special Tokens",
     "MAGI2Conditioning": "MAGI-2 Conditioning (Qwen3.5 + I2V/R2V)",
-    "MAGI2Sampler": "MAGI-2 Dual-Shift Flow Sampler",
+    "MAGI2Sampler": "MAGI-2 Dual-Shift Flow Sampler (Euler / UniPC)",
+    "MAGI2Refiner": "MAGI-2 Stage-2 Refiner (720p / 25fps)",
     "MAGI2AVDecode": "MAGI-2 Audio+Video Decode",
 }

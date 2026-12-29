@@ -10,7 +10,9 @@ import json
 import math
 from typing import Any, Callable, Optional
 
+import numpy as np
 import torch
+import torch.nn.functional as F
 
 from ..config import Magi2Config
 from .dit import Magi2Transformer
@@ -716,6 +718,251 @@ class Magi2Sequence:
         return video_v, audio_v
 
 
+def _build_video_cfg_tensor(
+    t_len: int,
+    video_cfg_scale: float,
+    *,
+    cfg_trick_frames: int = 0,
+    cfg_trick_value: float = 2.0,
+    device: torch.device,
+) -> torch.Tensor:
+    """Per-frame video CFG tensor matching SandAI `Magi2PreviewSampler.precalculate_cfg`."""
+    v_cfg = torch.full((1, t_len, 1, 1), float(video_cfg_scale), device=device, dtype=torch.float32)
+    if int(cfg_trick_frames) > 0:
+        n_trick = min(t_len, int(cfg_trick_frames))
+        v_cfg[:, :n_trick] = min(float(cfg_trick_value), float(video_cfg_scale))
+    return v_cfg
+
+
+class FlowUniPCMultistepScheduler:
+    """Self-contained pure-PyTorch Flow-Matching UniPC (bh2) scheduler matching SandAI MAGI-2-preview."""
+
+    def __init__(
+        self,
+        num_train_timesteps: int = 1000,
+        solver_order: int = 2,
+        shift: float = 5.0,
+        solver_type: str = "bh2",
+        predict_x0: bool = True,
+        lower_order_final: bool = True,
+    ) -> None:
+        if solver_type not in ("bh1", "bh2"):
+            raise ValueError(f"Unsupported solver_type {solver_type!r}; expected 'bh1' or 'bh2'")
+        self.num_train_timesteps = int(num_train_timesteps)
+        self.solver_order = max(1, int(solver_order))
+        self.shift = float(shift)
+        self.solver_type = solver_type
+        self.predict_x0 = bool(predict_x0)
+        self.lower_order_final = bool(lower_order_final)
+
+        alphas = np.linspace(1.0, 1.0 / self.num_train_timesteps, self.num_train_timesteps)[::-1].copy()
+        base_sigmas = 1.0 - alphas
+        self.sigma_max = float(base_sigmas[0])
+        self.sigma_min = float(base_sigmas[-1])
+        self.sigmas: torch.Tensor = torch.empty(0, dtype=torch.float32)
+        self.timesteps: torch.Tensor = torch.empty(0, dtype=torch.int64)
+        self.num_inference_steps: int = 0
+        self.model_outputs: list[Optional[torch.Tensor]] = [None] * self.solver_order
+        self.lower_order_nums: int = 0
+        self.this_order: int = 1
+        self.last_sample: Optional[torch.Tensor] = None
+        self.step_index: int = 0
+
+    def set_timesteps(self, num_inference_steps: int, *, shift: Optional[float] = None) -> None:
+        steps = max(1, int(num_inference_steps))
+        s_val = self.shift if shift is None else float(shift)
+        raw = np.linspace(self.sigma_max, self.sigma_min, steps + 1).copy()[:-1]
+        shifted = s_val * raw / (1.0 + (s_val - 1.0) * raw)
+        timesteps = (shifted * self.num_train_timesteps).astype(np.int64)
+        sigmas = np.concatenate([shifted, [0.0]]).astype(np.float32)
+        self.sigmas = torch.from_numpy(sigmas)
+        self.timesteps = torch.from_numpy(timesteps)
+        self.num_inference_steps = steps
+        self.model_outputs = [None] * self.solver_order
+        self.lower_order_nums = 0
+        self.this_order = 1
+        self.last_sample = None
+        self.step_index = 0
+
+    @staticmethod
+    def _alpha_sigma(sigma: float) -> tuple[float, float]:
+        return 1.0 - sigma, sigma
+
+    def _convert_model_output(self, model_output: torch.Tensor, sample: torch.Tensor) -> torch.Tensor:
+        sigma_t = float(self.sigmas[self.step_index].item())
+        if self.predict_x0:
+            return sample.float() - sigma_t * model_output.float()
+        return sample.float() - (1.0 - sigma_t) * model_output.float()
+
+    def _uni_p_update(self, sample: torch.Tensor, order: int) -> torch.Tensor:
+        m0 = self.model_outputs[-1]
+        assert m0 is not None
+        x = sample.float()
+        sigma_t = float(self.sigmas[self.step_index + 1].item())
+        sigma_s0 = float(self.sigmas[self.step_index].item())
+        if sigma_t <= 1e-12:
+            # Exact analytical limit as sigma_t -> 0+ with lower_order_final (order == 1).
+            return m0.to(sample.dtype) if self.predict_x0 else (x - sigma_s0 * m0).to(sample.dtype)
+
+        alpha_t, sigma_t = self._alpha_sigma(sigma_t)
+        alpha_s0, sigma_s0 = self._alpha_sigma(sigma_s0)
+        lambda_t = math.log(alpha_t) - math.log(sigma_t)
+        lambda_s0 = math.log(alpha_s0) - math.log(sigma_s0)
+        h = lambda_t - lambda_s0
+        device = x.device
+
+        rks: list[float] = []
+        d1s: list[torch.Tensor] = []
+        for i in range(1, order):
+            si = self.step_index - i
+            mi = self.model_outputs[-(i + 1)]
+            assert mi is not None
+            alpha_si, sigma_si = self._alpha_sigma(float(self.sigmas[si].item()))
+            lambda_si = math.log(alpha_si) - math.log(sigma_si)
+            rk = (lambda_si - lambda_s0) / h
+            rks.append(rk)
+            d1s.append((mi - m0) / rk)
+        rks.append(1.0)
+        rks_t = torch.tensor(rks, dtype=torch.float64, device=device)
+
+        hh = -h if self.predict_x0 else h
+        h_phi_1 = math.expm1(hh)
+        h_phi_k = h_phi_1 / hh - 1.0
+        b_h = hh if self.solver_type == "bh1" else h_phi_1
+
+        r_rows = []
+        b_vals = []
+        fact_i = 1.0
+        for i in range(1, order + 1):
+            r_rows.append(torch.pow(rks_t, i - 1))
+            b_vals.append(h_phi_k * fact_i / b_h)
+            fact_i *= float(i + 1)
+            h_phi_k = h_phi_k / hh - 1.0 / fact_i
+
+        r_mat = torch.stack(r_rows)
+        b_vec = torch.tensor(b_vals, dtype=torch.float64, device=device)
+
+        if d1s:
+            d1_stack = torch.stack(d1s, dim=0)  # [K, ...]
+            if order == 2:
+                rhos_p = torch.tensor([0.5], dtype=torch.float32, device=device)
+            else:
+                rhos_p = torch.linalg.solve(r_mat[:-1, :-1], b_vec[:-1]).to(dtype=torch.float32)
+            pred_res = torch.tensordot(rhos_p, d1_stack, dims=([0], [0]))
+        else:
+            pred_res = 0.0
+
+        if self.predict_x0:
+            x_t = (sigma_t / sigma_s0) * x - (alpha_t * h_phi_1) * m0 - (alpha_t * b_h) * pred_res
+        else:
+            x_t = (alpha_t / alpha_s0) * x - (sigma_t * h_phi_1) * m0 - (sigma_t * b_h) * pred_res
+        return x_t.to(sample.dtype)
+
+    def _uni_c_update(self, model_t: torch.Tensor, last_sample: torch.Tensor, order: int) -> torch.Tensor:
+        m0 = self.model_outputs[-1]
+        assert m0 is not None
+        x = last_sample.float()
+        sigma_t = float(self.sigmas[self.step_index].item())
+        sigma_s0 = float(self.sigmas[self.step_index - 1].item())
+        alpha_t, sigma_t = self._alpha_sigma(sigma_t)
+        alpha_s0, sigma_s0 = self._alpha_sigma(sigma_s0)
+        lambda_t = math.log(alpha_t) - math.log(sigma_t)
+        lambda_s0 = math.log(alpha_s0) - math.log(sigma_s0)
+        h = lambda_t - lambda_s0
+        device = x.device
+
+        rks: list[float] = []
+        d1s: list[torch.Tensor] = []
+        for i in range(1, order):
+            si = self.step_index - (i + 1)
+            mi = self.model_outputs[-(i + 1)]
+            assert mi is not None
+            alpha_si, sigma_si = self._alpha_sigma(float(self.sigmas[si].item()))
+            lambda_si = math.log(alpha_si) - math.log(sigma_si)
+            rk = (lambda_si - lambda_s0) / h
+            rks.append(rk)
+            d1s.append((mi - m0) / rk)
+        rks.append(1.0)
+        rks_t = torch.tensor(rks, dtype=torch.float64, device=device)
+
+        hh = -h if self.predict_x0 else h
+        h_phi_1 = math.expm1(hh)
+        h_phi_k = h_phi_1 / hh - 1.0
+        b_h = hh if self.solver_type == "bh1" else h_phi_1
+
+        r_rows = []
+        b_vals = []
+        fact_i = 1.0
+        for i in range(1, order + 1):
+            r_rows.append(torch.pow(rks_t, i - 1))
+            b_vals.append(h_phi_k * fact_i / b_h)
+            fact_i *= float(i + 1)
+            h_phi_k = h_phi_k / hh - 1.0 / fact_i
+
+        r_mat = torch.stack(r_rows)
+        b_vec = torch.tensor(b_vals, dtype=torch.float64, device=device)
+        if order == 1:
+            rhos_c = torch.tensor([0.5], dtype=torch.float32, device=device)
+        else:
+            rhos_c = torch.linalg.solve(r_mat, b_vec).to(dtype=torch.float32)
+
+        corr_res: Any = 0.0
+        if d1s:
+            d1_stack = torch.stack(d1s, dim=0)
+            corr_res = torch.tensordot(rhos_c[:-1], d1_stack, dims=([0], [0]))
+        d1_t = model_t - m0
+        if self.predict_x0:
+            x_t = (sigma_t / sigma_s0) * x - (alpha_t * h_phi_1) * m0 - (alpha_t * b_h) * (corr_res + rhos_c[-1] * d1_t)
+        else:
+            x_t = (alpha_t / alpha_s0) * x - (sigma_t * h_phi_1) * m0 - (sigma_t * b_h) * (corr_res + rhos_c[-1] * d1_t)
+        return x_t.to(last_sample.dtype)
+
+    def step(self, model_output: torch.Tensor, sample: torch.Tensor) -> torch.Tensor:
+        use_corrector = self.step_index > 0 and self.last_sample is not None
+        model_conv = self._convert_model_output(model_output, sample)
+        if use_corrector:
+            assert self.last_sample is not None
+            sample = self._uni_c_update(model_conv, self.last_sample, self.this_order)
+
+        for i in range(self.solver_order - 1):
+            self.model_outputs[i] = self.model_outputs[i + 1]
+        self.model_outputs[-1] = model_conv
+
+        if self.lower_order_final:
+            this_order = min(self.solver_order, self.num_inference_steps - self.step_index)
+        else:
+            this_order = self.solver_order
+        self.this_order = max(1, min(this_order, self.lower_order_nums + 1))
+
+        self.last_sample = sample
+        prev_sample = self._uni_p_update(sample, self.this_order)
+        if self.lower_order_nums < self.solver_order:
+            self.lower_order_nums += 1
+        self.step_index += 1
+        return prev_sample
+
+
+def zero_snr_ddpm_sigmas(
+    num_timesteps: int = 1000,
+    *,
+    linear_start: float = 0.00085,
+    linear_end: float = 0.0120,
+    shift_scale: float = 1.0,
+    flip: bool = True,
+) -> torch.Tensor:
+    """Exact SandAI `ZeroSNRDDPMDiscretization` schedule used by MAGI-2-Refiner."""
+    betas = torch.linspace(linear_start ** 0.5, linear_end ** 0.5, num_timesteps, dtype=torch.float64) ** 2
+    alphas = 1.0 - betas.numpy()
+    alphas_cumprod = np.cumprod(alphas, axis=0)
+    alphas_cumprod = alphas_cumprod / (shift_scale + (1.0 - shift_scale) * alphas_cumprod)
+    ac_sqrt = torch.tensor(alphas_cumprod, dtype=torch.float32).sqrt()
+    ac0 = ac_sqrt[0].clone()
+    act = ac_sqrt[-1].clone()
+    ac_sqrt = (ac_sqrt - act) * (ac0 / (ac0 - act))
+    sigmas = torch.flip(ac_sqrt, (0,))
+    return torch.flip(sigmas, (0,)) if flip else sigmas
+
+
 @torch.no_grad()
 def denoise_euler(
     model: Magi2Transformer,
@@ -730,6 +977,8 @@ def denoise_euler(
     neg_seq: Optional[Magi2Sequence] = None,
     video_cfg_scale: float = 1.0,
     audio_cfg_scale: float = 1.0,
+    video_cfg_trick_frames: int = 0,
+    video_cfg_trick_value: float = 2.0,
     step_callback: Optional[Callable[[int, int], None]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Euler Flow-Matching denoiser supporting Flagship CFG-free and Preview dual-CFG modes."""
@@ -738,6 +987,13 @@ def denoise_euler(
     audio_ts = shift_schedule(schedule, audio_shift)
     t_len = video.shape[1]
     use_cfg = neg_seq is not None and (video_cfg_scale != 1.0 or audio_cfg_scale != 1.0)
+    v_cfg_t = _build_video_cfg_tensor(
+        t_len,
+        video_cfg_scale,
+        cfg_trick_frames=video_cfg_trick_frames,
+        cfg_trick_value=video_cfg_trick_value,
+        device=video.device,
+    )
 
     def _hold(v: torch.Tensor) -> torch.Tensor:
         if first_frame is None:
@@ -754,7 +1010,7 @@ def denoise_euler(
         v_vid, v_aud = pos_seq.forward(model, video, vt, audio, at)
         if use_cfg and neg_seq is not None:
             u_vid, u_aud = neg_seq.forward(model, video, vt, audio, at)
-            v_vid = u_vid + float(video_cfg_scale) * (v_vid - u_vid)
+            v_vid = u_vid + v_cfg_t.to(v_vid.dtype) * (v_vid - u_vid)
             v_aud = u_aud + float(audio_cfg_scale) * (v_aud - u_aud)
 
         dt_v = (video_ts[step_idx] - video_ts[step_idx + 1]).to(video.device)
@@ -765,3 +1021,150 @@ def denoise_euler(
             step_callback(step_idx + 1, steps)
 
     return video, audio
+
+
+@torch.no_grad()
+def denoise_unipc(
+    model: Magi2Transformer,
+    pos_seq: Magi2Sequence,
+    *,
+    video: torch.Tensor,
+    audio: torch.Tensor,
+    first_frame: Optional[torch.Tensor] = None,
+    steps: int = 50,
+    video_shift: float = 5.0,
+    audio_shift: float = 5.0,
+    solver_order: int = 2,
+    neg_seq: Optional[Magi2Sequence] = None,
+    video_cfg_scale: float = 5.0,
+    audio_cfg_scale: float = 5.0,
+    video_cfg_trick_frames: int = 13,
+    video_cfg_trick_value: float = 2.0,
+    step_callback: Optional[Callable[[int, int], None]] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Official SandAI FlowUniPCMultistepScheduler (bh2) denoiser for MAGI-2-preview & Refiner."""
+    v_sched = FlowUniPCMultistepScheduler(solver_order=solver_order, shift=video_shift)
+    v_sched.set_timesteps(steps, shift=video_shift)
+    a_sched = FlowUniPCMultistepScheduler(solver_order=solver_order, shift=audio_shift)
+    a_sched.set_timesteps(steps, shift=audio_shift)
+
+    t_len = video.shape[1]
+    has_audio = audio.numel() > 0
+    use_cfg = neg_seq is not None and (video_cfg_scale != 1.0 or (has_audio and audio_cfg_scale != 1.0))
+    v_cfg_t = _build_video_cfg_tensor(
+        t_len,
+        video_cfg_scale,
+        cfg_trick_frames=video_cfg_trick_frames,
+        cfg_trick_value=video_cfg_trick_value,
+        device=video.device,
+    )
+
+    def _hold(v: torch.Tensor) -> torch.Tensor:
+        if first_frame is None:
+            return v
+        return torch.cat([first_frame.to(v), v[:, 1:]], dim=1)
+
+    for step_idx in range(steps):
+        video = _hold(video)
+        # Match SandAI `Magi2PreviewSampler.prepare_model_input`: t_normalized = int64_timestep / 1000.0
+        vt_norm = float(v_sched.timesteps[step_idx].item()) / float(v_sched.num_train_timesteps)
+        at_norm = float(a_sched.timesteps[step_idx].item()) / float(a_sched.num_train_timesteps)
+        vt = torch.full((t_len,), vt_norm, device=video.device, dtype=torch.float32)
+        if first_frame is not None:
+            vt[0] = 0.0
+
+        v_vid, v_aud = pos_seq.forward(model, video, vt, audio, at_norm)
+        if use_cfg and neg_seq is not None:
+            u_vid, u_aud = neg_seq.forward(model, video, vt, audio, at_norm)
+            v_vid = u_vid + v_cfg_t.to(v_vid.dtype) * (v_vid - u_vid)
+            if has_audio:
+                v_aud = u_aud + float(audio_cfg_scale) * (v_aud - u_aud)
+
+        video = _hold(v_sched.step(v_vid, video))
+        if has_audio:
+            audio = a_sched.step(v_aud, audio)
+        if step_callback is not None:
+            step_callback(step_idx + 1, steps)
+
+    return video, audio
+
+
+@torch.no_grad()
+def refine_preview_latent(
+    refiner_model: Magi2Transformer,
+    stage1_video: torch.Tensor,
+    *,
+    pos_text: torch.Tensor,
+    neg_text: Optional[torch.Tensor] = None,
+    refiner_height: int = 720,
+    refiner_width: int = 1280,
+    steps: int = 5,
+    shift: float = 5.0,
+    noise_value: int = 220,
+    video_cfg_scale: float = 2.0,
+    video_cfg_trick_frames: int = 13,
+    video_cfg_trick_value: float = 2.0,
+    seed: int = 42,
+    step_callback: Optional[Callable[[int, int], None]] = None,
+) -> torch.Tensor:
+    """Official SandAI Stage-2 MAGI-2-Refiner (2x temporal + spatial trilinear upscale + ZeroSNR noise + UniPC)."""
+    cfg = refiner_model.config
+    dev = stage1_video.device
+    h_stride = int(cfg.sampling.vae_stride[1])
+    w_stride = int(cfg.sampling.vae_stride[2])
+    h_lat = max(1, int(refiner_height) // h_stride)
+    w_lat = max(1, int(refiner_width) // w_stride)
+    t_lat = int(stage1_video.shape[1]) * 2 - 1
+
+    upsampled = F.interpolate(
+        stage1_video.float().unsqueeze(0),
+        size=(t_lat, h_lat, w_lat),
+        mode="trilinear",
+        align_corners=True,
+    )[0]
+
+    if int(noise_value) != 0:
+        sigmas = zero_snr_ddpm_sigmas(1000, flip=True)
+        sigma = float(sigmas[int(noise_value)].item())
+        noise = sample_stream_noise(tuple(upsampled.shape), seed=seed, stream="refiner_video", device=dev)
+        upsampled = upsampled * sigma + noise * math.sqrt(max(0.0, 1.0 - sigma * sigma))
+
+    empty_audio = torch.zeros((0, cfg.audio_in_channels), device=dev, dtype=torch.float32)
+    grid = (t_lat, h_lat, w_lat)
+    pos_seq = Magi2Sequence(
+        cfg,
+        grid=grid,
+        fps=float(cfg.sampling.default_fps),
+        audio_len=0,
+        text=pos_text.to(dev),
+        refs=Magi2References(),
+        device=dev,
+    )
+    neg_seq = None
+    if neg_text is not None:
+        neg_seq = Magi2Sequence(
+            cfg,
+            grid=grid,
+            fps=float(cfg.sampling.default_fps),
+            audio_len=0,
+            text=neg_text.to(dev),
+            refs=Magi2References(),
+            device=dev,
+        )
+
+    refined_v, _ = denoise_unipc(
+        refiner_model,
+        pos_seq,
+        video=upsampled,
+        audio=empty_audio,
+        steps=steps,
+        video_shift=shift,
+        audio_shift=shift,
+        neg_seq=neg_seq,
+        video_cfg_scale=video_cfg_scale,
+        audio_cfg_scale=1.0,
+        video_cfg_trick_frames=video_cfg_trick_frames,
+        video_cfg_trick_value=video_cfg_trick_value,
+        step_callback=step_callback,
+    )
+    return refined_v
