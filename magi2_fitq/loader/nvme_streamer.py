@@ -85,10 +85,22 @@ def _pread_exact_into(
         done += len(chunk)
 
 
+def _parse_json_no_duplicates(raw_text: str) -> Any:
+    def _reject_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate key in safetensors header: {k!r}")
+            out[k] = v
+        return out
+
+    return json.loads(raw_text, object_pairs_hook=_reject_dups)
+
+
 class _PinnedSafeTensorsReader:
     """Descriptor-pinned, zero-mmap `os.pread` safetensors reader immune to path replacement.
 
-    Verifies `(st_dev, st_ino, st_size, st_mtime_ns)` before and after reading so both
+    Verifies `(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)` before and after reading so both
     directory replacement and in-place shard mutation are caught deterministically.
     """
 
@@ -123,12 +135,21 @@ class _PinnedSafeTensorsReader:
 
         hdr_buf = bytearray(header_len)
         _pread_exact_into(fd, memoryview(hdr_buf), 8, stop_event=stop_event)
-        raw_hdr = json.loads(hdr_buf.decode("utf-8"))
+        raw_hdr = _parse_json_no_duplicates(hdr_buf.decode("utf-8"))
         if not isinstance(raw_hdr, dict):
             raise ValueError("Corrupt safetensors header (expected JSON object)")
         self.data_base = 8 + header_len
+        raw_meta = raw_hdr.get("__metadata__")
+        if raw_meta is None:
+            self.metadata: dict[str, str] = {}
+        elif isinstance(raw_meta, dict) and all(isinstance(mk, str) and isinstance(mv, str) for mk, mv in raw_meta.items()):
+            self.metadata = dict(raw_meta)
+        else:
+            raise ValueError("Corrupt safetensors __metadata__ (expected mapping of str -> str)")
         self._entries: dict[str, tuple[torch.dtype, tuple[int, ...], int, int]] = {}
+        self._dtype_names: dict[str, str] = {}
         data_limit = self.file_size - self.data_base
+        spans: list[tuple[int, int, str]] = []
         for k, meta in raw_hdr.items():
             if k == "__metadata__":
                 continue
@@ -153,9 +174,40 @@ class _PinnedSafeTensorsReader:
                     f"Safetensors byte span mismatch for {k!r}: span={end - start} != expected {expected_nbytes}"
                 )
             self._entries[k] = (dt, shape, start, end)
+            self._dtype_names[k] = str(dt_name)
+            if end > start:
+                spans.append((start, end, k))
+        spans.sort(key=lambda item: (item[0], item[1]))
+        for i in range(1, len(spans)):
+            if spans[i][0] < spans[i - 1][1]:
+                raise ValueError(
+                    f"Overlapping safetensors data spans between {spans[i - 1][2]!r} "
+                    f"[{spans[i - 1][0]}, {spans[i - 1][1]}) and {spans[i][2]!r} [{spans[i][0]}, {spans[i][1]})"
+                )
 
     def keys(self) -> list[str]:
         return list(self._entries.keys())
+
+    def get_meta(self, key: str) -> tuple[str, tuple[int, ...], int, int]:
+        """Return `(safetensors_dtype_str, shape, start_offset, end_offset)` without reading tensor payload."""
+        _, shape, start, end = self._entries[key]
+        return self._dtype_names[key], shape, start, end
+
+    def read_raw_span(self, key: str) -> bytes:
+        _, _, start, end = self._entries[key]
+        nbytes = end - start
+        if nbytes == 0:
+            return b""
+        buf = bytearray(nbytes)
+        _pread_exact_into(self.fd, memoryview(buf), self.data_base + start, stop_event=self.stop_event)
+        return bytes(buf)
+
+    def advise_dontneed_range(self, start: int, end: int) -> None:
+        if end > start and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+            try:
+                os.posix_fadvise(self.fd, self.data_base + start, end - start, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
 
     def get_tensor(self, key: str) -> torch.Tensor:
         dt, shape, start, end = self._entries[key]
@@ -182,33 +234,70 @@ def _read_heads_from_pinned_fd(
     *,
     expected_stat: Optional[tuple[int, int, int, int, int]] = None,
     expected_sha256: Optional[str] = None,
+    expected_layer_digest: Optional[str] = None,
     expected_num_experts: Optional[int] = None,
     expected_d_head: Optional[int] = None,
     expected_d_expert: Optional[int] = None,
     stop_event: Optional[threading.Event] = None,
+    reader: Optional[_PinnedSafeTensorsReader] = None,
+    key_prefix: Optional[str] = None,
 ) -> list[Fitq2HeadWeights]:
     """Read MoE layer heads directly from a pinned file descriptor (1x private RAM, zero path reopen).
 
     Always enforces `(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)` before & after reading;
-    when `expected_sha256` is supplied (checkpoints loaded with `verify_hashes=True`), also verifies
-    cryptographic SHA-256 content integrity on the pinned descriptor.
+    when `expected_sha256` (sharded file) or `expected_layer_digest` (unified single file) is supplied,
+    also verifies cryptographic SHA-256 content integrity on the pinned descriptor.
     """
-    reader = _PinnedSafeTensorsReader(fd, expected_stat=expected_stat, stop_event=stop_event)
-    if hasattr(os, "POSIX_FADV_SEQUENTIAL"):
-        _advise_fd(fd, reader.file_size, os.POSIX_FADV_SEQUENTIAL)
-    if expected_sha256 is not None:
-        got_sha = sha256_fd(fd)
-        if got_sha != expected_sha256:
-            raise RuntimeError(
-                f"Pinned MoE shard for layer {layer_idx} failed SHA-256 integrity check on read "
-                f"({got_sha[:12]} != {expected_sha256[:12]})"
-            )
+    if reader is None:
+        reader = _PinnedSafeTensorsReader(fd, expected_stat=expected_stat, stop_event=stop_event)
+    else:
+        reader.verify_unchanged()
+
+    if key_prefix is None:
+        if hasattr(os, "POSIX_FADV_SEQUENTIAL"):
+            _advise_fd(fd, reader.file_size, os.POSIX_FADV_SEQUENTIAL)
+        if expected_sha256 is not None:
+            got_sha = sha256_fd(fd)
+            if got_sha != expected_sha256:
+                raise RuntimeError(
+                    f"Pinned MoE shard for layer {layer_idx} failed SHA-256 integrity check on read "
+                    f"({got_sha[:12]} != {expected_sha256[:12]})"
+                )
+        keys_to_read = sorted(reader.keys())
+    else:
+        keys_to_read = sorted(k for k in reader.keys() if k.startswith(key_prefix))
+
+    h_check = hashlib.sha256() if expected_layer_digest is not None else None
     tensors: dict[str, torch.Tensor] = {}
-    for k in reader.keys():
+    span_starts: list[int] = []
+    span_ends: list[int] = []
+    for k in keys_to_read:
         if stop_event is not None and stop_event.is_set():
             raise InterruptedError(f"Aborted pinned shard load for layer {layer_idx}")
-        tensors[k] = reader.get_tensor(k)
+        dt_str, shp, st_off, en_off = reader.get_meta(k)
+        span_starts.append(st_off)
+        span_ends.append(en_off)
+        if h_check is not None:
+            raw_bytes = reader.read_raw_span(k)
+            h_check.update(k.encode("utf-8"))
+            h_check.update(b"\x00")
+            h_check.update(raw_bytes)
+            dt_t = _ST_DTYPE_TO_TORCH[dt_str]
+            tensors[k] = (
+                torch.empty(shp, dtype=dt_t)
+                if len(raw_bytes) == 0
+                else torch.frombuffer(bytearray(raw_bytes), dtype=dt_t).reshape(shp)
+            )
+        else:
+            tensors[k] = reader.get_tensor(k)
     reader.verify_unchanged()
+    if h_check is not None:
+        got_dig = h_check.hexdigest()
+        if got_dig != expected_layer_digest:
+            raise RuntimeError(
+                f"Pinned MoE layer {layer_idx} failed per-layer SHA-256 verification "
+                f"({got_dig[:12]} != {expected_layer_digest[:12]})"
+            )
     heads = _parse_heads_from_dict(
         tensors,
         layer_idx,
@@ -218,13 +307,16 @@ def _read_heads_from_pinned_fd(
         expected_d_expert=expected_d_expert,
     )
     del tensors
-    if hasattr(os, "POSIX_FADV_DONTNEED"):
-        _advise_fd(fd, reader.file_size, os.POSIX_FADV_DONTNEED)
+    if key_prefix is None:
+        if hasattr(os, "POSIX_FADV_DONTNEED"):
+            _advise_fd(fd, reader.file_size, os.POSIX_FADV_DONTNEED)
+    elif span_starts and span_ends:
+        reader.advise_dontneed_range(min(span_starts), max(span_ends))
     return heads
 
 
 def _close_pinned_resources(shard_fds: dict[int, int], lock_box: list[Optional[int]]) -> None:
-    for fd in list(shard_fds.values()):
+    for fd in set(shard_fds.values()):
         try:
             os.close(fd)
         except OSError:
@@ -295,6 +387,7 @@ def _read_heads_eager_evict(
     expected_d_head: Optional[int] = None,
     expected_d_expert: Optional[int] = None,
     stop_event: Optional[threading.Event] = None,
+    key_prefix: Optional[str] = None,
 ) -> list[Fitq2HeadWeights]:
     """Eagerly materialize shard tensors into private RAM, checking `stop_event` and optional SHA-256.
 
@@ -302,7 +395,7 @@ def _read_heads_eager_evict(
     reads the exact file bytes once into memory, verifies their SHA-256 digest, and parses tensors directly
     from that verified in-memory buffer so verified and consumed bytes are identical.
     """
-    if expected_sha256 is not None:
+    if expected_sha256 is not None and key_prefix is None:
         h = hashlib.sha256()
         chunks: list[bytes] = []
         with open(path, "rb") as fh:
@@ -338,11 +431,13 @@ def _read_heads_eager_evict(
     fd = os.open(str(path), os.O_RDONLY)
     try:
         size = os.fstat(fd).st_size
-        if hasattr(os, "POSIX_FADV_SEQUENTIAL"):
+        if key_prefix is None and hasattr(os, "POSIX_FADV_SEQUENTIAL"):
             _advise_fd(fd, size, os.POSIX_FADV_SEQUENTIAL)
         tensors = {}
         with safe_open(str(path), framework="pt", device="cpu") as fh:
             for k in fh.keys():
+                if key_prefix is not None and not k.startswith(key_prefix):
+                    continue
                 if stop_event is not None and stop_event.is_set():
                     raise InterruptedError(f"Aborted shard load of {path}")
                 # `.clone()` forces eager physical read into anonymous RAM so page eviction is decoupled from mmap.
@@ -356,7 +451,7 @@ def _read_heads_eager_evict(
             expected_d_expert=expected_d_expert,
         )
         del tensors
-        if hasattr(os, "POSIX_FADV_DONTNEED"):
+        if key_prefix is None and hasattr(os, "POSIX_FADV_DONTNEED"):
             _advise_fd(fd, size, os.POSIX_FADV_DONTNEED)
         return heads
     finally:
@@ -387,7 +482,11 @@ class Magi2MoELayerStreamer:
         pinned_shard_fds: Optional[Mapping[int, int]] = None,
         pinned_shard_stats: Optional[Mapping[int, tuple[int, int, int, int, int]]] = None,
         expected_shard_sha256: Optional[Mapping[int, str]] = None,
+        expected_layer_digests: Optional[Mapping[int, str]] = None,
+        unified_single_file: bool = False,
         shared_lock_fd: Optional[int] = None,
+        owns_fds: bool = True,
+        owns_lock: bool = True,
         expected_num_experts: Optional[int] = None,
         expected_d_head: Optional[int] = None,
         expected_d_expert: Optional[int] = None,
@@ -404,6 +503,10 @@ class Magi2MoELayerStreamer:
         self.expected_d_head = expected_d_head
         self.expected_d_expert = expected_d_expert
         self.interop = interop or get_fitq_interop()
+        self._owns_fds = bool(owns_fds)
+        self._owns_lock = bool(owns_lock)
+        self._unified_single_file = bool(unified_single_file)
+        self._unified_reader: Optional[_PinnedSafeTensorsReader] = None
 
         self._shard_paths: dict[int, Path] = {}
         self._shard_fds: dict[int, int] = {}
@@ -411,7 +514,10 @@ class Magi2MoELayerStreamer:
         self._expected_shard_sha256: dict[int, str] = (
             {int(k): str(v) for k, v in expected_shard_sha256.items()} if expected_shard_sha256 else {}
         )
-        self._lock_box: list[Optional[int]] = [shared_lock_fd]
+        self._expected_layer_digests: dict[int, str] = (
+            {int(k): str(v) for k, v in expected_layer_digests.items()} if expected_layer_digests else {}
+        )
+        self._lock_box: list[Optional[int]] = [shared_lock_fd if self._owns_lock else None]
         self._resource_finalizer: Optional[weakref.finalize] = None
 
         if pinned_shard_fds is not None:
@@ -420,65 +526,125 @@ class Magi2MoELayerStreamer:
                 raise ValueError(
                     f"Incomplete pinned_shard_fds mapping for Magi2MoELayerStreamer: missing layers {missing_pinned}"
                 )
+        elif not self._owns_fds and _SUPPORTS_PREAD:
+            raise ValueError(
+                "Magi2MoELayerStreamer: owns_fds=False requires caller-supplied pinned_shard_fds "
+                "(otherwise internally opened descriptors would leak)."
+            )
 
         acquired_lock_here = False
         internally_opened_fds: list[int] = []
         dir_fd: Optional[int] = None
         try:
             d_resolved = self.checkpoint_dir.resolve()
-            if self._lock_box[0] is None and pinned_shard_fds is None:
+            if self._lock_box[0] is None and pinned_shard_fds is None and self._owns_lock:
                 self._lock_box[0] = acquire_checkpoint_lock(d_resolved, exclusive=False)
                 acquired_lock_here = True
 
-            if pinned_shard_fds is None and verified_shard_paths is None and _SUPPORTS_DIRFD_OPEN and _SUPPORTS_PREAD:
+            if (
+                not self._unified_single_file
+                and pinned_shard_fds is None
+                and verified_shard_paths is None
+                and _SUPPORTS_DIRFD_OPEN
+                and _SUPPORTS_PREAD
+            ):
                 dir_fd = os.open(str(d_resolved), os.O_RDONLY | os.O_DIRECTORY)
 
             total_bytes = 0
             nofollow = getattr(os, "O_NOFOLLOW", 0)
-            for l_idx in self.moe_layers:
-                if l_idx in self._shard_fds:
-                    raise ValueError(f"Duplicate pinned descriptor for MoE layer {l_idx}")
-                if verified_shard_paths is not None and l_idx in verified_shard_paths:
-                    p = Path(verified_shard_paths[l_idx])
-                else:
-                    p = self.checkpoint_dir / moe_shard_name(l_idx)
-                self._shard_paths[l_idx] = p
-                if pinned_shard_fds is not None:
-                    fd = int(pinned_shard_fds[l_idx])
-                    st = os.fstat(fd)
-                    self._shard_fds[l_idx] = fd
-                    self._shard_stats[l_idx] = (
-                        pinned_shard_stats[l_idx]
-                        if (pinned_shard_stats is not None and l_idx in pinned_shard_stats)
-                        else _stat_identity(st)
+            if self._unified_single_file:
+                single_path = d_resolved
+                single_fd: Optional[int] = None
+                single_stat: Optional[tuple[int, int, int, int, int]] = None
+                if pinned_shard_fds is not None and self.moe_layers:
+                    single_fd = int(pinned_shard_fds[self.moe_layers[0]])
+                    single_stat = (
+                        pinned_shard_stats[self.moe_layers[0]]
+                        if (pinned_shard_stats is not None and self.moe_layers[0] in pinned_shard_stats)
+                        else _stat_identity(os.fstat(single_fd))
                     )
-                    total_bytes += int(st.st_size)
+                elif _SUPPORTS_PREAD:
+                    if not single_path.is_file():
+                        raise FileNotFoundError(f"Missing unified safetensors checkpoint {single_path}")
+                    single_fd = os.open(str(single_path), os.O_RDONLY | nofollow)
+                    try:
+                        st = os.fstat(single_fd)
+                        if not stat.S_ISREG(st.st_mode):
+                            raise ValueError(f"Unified checkpoint is not a regular file: {single_path}")
+                        single_stat = _stat_identity(st)
+                    except BaseException:
+                        os.close(single_fd)
+                        raise
+                    internally_opened_fds.append(single_fd)
+                elif not single_path.is_file():
+                    raise FileNotFoundError(f"Missing unified safetensors checkpoint {single_path}")
+
+                for l_idx in self.moe_layers:
+                    self._shard_paths[l_idx] = single_path
+                    if single_fd is not None:
+                        self._shard_fds[l_idx] = single_fd
+                        assert single_stat is not None
+                        self._shard_stats[l_idx] = single_stat
+
+                self._stop_event = threading.Event()
+                if single_fd is not None and _SUPPORTS_PREAD:
+                    self._unified_reader = _PinnedSafeTensorsReader(
+                        single_fd, expected_stat=single_stat, stop_event=self._stop_event
+                    )
+                    for l_idx in self.moe_layers:
+                        pref = f"block.layers.{l_idx}.mlp.heads."
+                        for k in self._unified_reader.keys():
+                            if k.startswith(pref):
+                                _, _, s0, s1 = self._unified_reader.get_meta(k)
+                                total_bytes += (s1 - s0)
                 else:
-                    if _SUPPORTS_PREAD:
-                        if dir_fd is not None:
+                    total_bytes = int(single_path.stat().st_size)
+            else:
+                self._stop_event = threading.Event()
+                for l_idx in self.moe_layers:
+                    if l_idx in self._shard_fds:
+                        raise ValueError(f"Duplicate pinned descriptor for MoE layer {l_idx}")
+                    if verified_shard_paths is not None and l_idx in verified_shard_paths:
+                        p = Path(verified_shard_paths[l_idx])
+                    else:
+                        p = self.checkpoint_dir / moe_shard_name(l_idx)
+                    self._shard_paths[l_idx] = p
+                    if pinned_shard_fds is not None:
+                        fd = int(pinned_shard_fds[l_idx])
+                        st = os.fstat(fd)
+                        self._shard_fds[l_idx] = fd
+                        self._shard_stats[l_idx] = (
+                            pinned_shard_stats[l_idx]
+                            if (pinned_shard_stats is not None and l_idx in pinned_shard_stats)
+                            else _stat_identity(st)
+                        )
+                        total_bytes += int(st.st_size)
+                    else:
+                        if _SUPPORTS_PREAD:
+                            if dir_fd is not None:
+                                try:
+                                    fd = os.open(moe_shard_name(l_idx), os.O_RDONLY | nofollow, dir_fd=dir_fd)
+                                except FileNotFoundError as exc:
+                                    raise FileNotFoundError(f"Missing MoE shard {p}") from exc
+                            else:
+                                if not p.is_file():
+                                    raise FileNotFoundError(f"Missing MoE shard {p}")
+                                fd = os.open(str(p), os.O_RDONLY | nofollow)
                             try:
-                                fd = os.open(moe_shard_name(l_idx), os.O_RDONLY | nofollow, dir_fd=dir_fd)
-                            except FileNotFoundError as exc:
-                                raise FileNotFoundError(f"Missing MoE shard {p}") from exc
+                                st = os.fstat(fd)
+                                if not stat.S_ISREG(st.st_mode):
+                                    raise ValueError(f"MoE shard is not a regular file: {p}")
+                            except BaseException:
+                                os.close(fd)
+                                raise
+                            internally_opened_fds.append(fd)
+                            self._shard_fds[l_idx] = fd
+                            self._shard_stats[l_idx] = _stat_identity(st)
+                            total_bytes += int(st.st_size)
                         else:
                             if not p.is_file():
                                 raise FileNotFoundError(f"Missing MoE shard {p}")
-                            fd = os.open(str(p), os.O_RDONLY | nofollow)
-                        try:
-                            st = os.fstat(fd)
-                            if not stat.S_ISREG(st.st_mode):
-                                raise ValueError(f"MoE shard is not a regular file: {p}")
-                        except BaseException:
-                            os.close(fd)
-                            raise
-                        internally_opened_fds.append(fd)
-                        self._shard_fds[l_idx] = fd
-                        self._shard_stats[l_idx] = _stat_identity(st)
-                        total_bytes += int(st.st_size)
-                    else:
-                        if not p.is_file():
-                            raise FileNotFoundError(f"Missing MoE shard {p}")
-                        total_bytes += p.stat().st_size
+                            total_bytes += p.stat().st_size
             self.total_moe_bytes = total_bytes
 
             if mode == "auto":
@@ -495,8 +661,9 @@ class Magi2MoELayerStreamer:
 
             self._lock = threading.Lock()
             self._acquire_lock = threading.Lock()
-            self._stop_event = threading.Event()
+            self._closing = False
             self._closed = False
+            self._closed_event = threading.Event()
             self._resident_banks: dict[int, FITQMHLMoEBank] = {}
             self._executor: Optional[ThreadPoolExecutor] = None
             self._prefetch_layer: Optional[int] = None
@@ -515,26 +682,31 @@ class Magi2MoELayerStreamer:
                     and avail_for_pin >= int(total_bytes * 1.5 + (8 << 30))
                 )
                 for l_idx in self.moe_layers:
+                    kp = f"block.layers.{l_idx}.mlp.heads." if self._unified_single_file else None
                     if l_idx in self._shard_fds and _SUPPORTS_PREAD:
                         heads = _read_heads_from_pinned_fd(
                             self._shard_fds[l_idx],
                             l_idx,
                             self.num_heads,
                             expected_stat=self._shard_stats.get(l_idx),
-                            expected_sha256=self._expected_shard_sha256.get(l_idx),
+                            expected_sha256=None if self._unified_single_file else self._expected_shard_sha256.get(l_idx),
+                            expected_layer_digest=self._expected_layer_digests.get(l_idx),
                             expected_num_experts=self.expected_num_experts,
                             expected_d_head=self.expected_d_head,
                             expected_d_expert=self.expected_d_expert,
+                            reader=self._unified_reader,
+                            key_prefix=kp,
                         )
-                    elif l_idx in self._expected_shard_sha256:
+                    elif self._unified_single_file or l_idx in self._expected_shard_sha256:
                         heads = _read_heads_eager_evict(
                             self._shard_paths[l_idx],
                             l_idx,
                             self.num_heads,
-                            expected_sha256=self._expected_shard_sha256[l_idx],
+                            expected_sha256=None if self._unified_single_file else self._expected_shard_sha256.get(l_idx),
                             expected_num_experts=self.expected_num_experts,
                             expected_d_head=self.expected_d_head,
                             expected_d_expert=self.expected_d_expert,
+                            key_prefix=kp,
                         )
                     else:
                         heads = read_moe_layer_shard(
@@ -553,14 +725,24 @@ class Magi2MoELayerStreamer:
                     self._resident_banks[l_idx] = FITQMHLMoEBank(
                         heads, head_buffer_slots=self.head_buffer_slots, interop=self.interop
                     )
-                # All weights are now resident in private RAM; release shard fds and shared reader lock.
-                _close_pinned_resources(self._shard_fds, self._lock_box)
+                self._unified_reader = None
+                # All weights are now resident in private RAM; release owned shard fds and owned shared lock.
+                if self._owns_fds:
+                    _close_pinned_resources(self._shard_fds, self._lock_box if self._owns_lock else [None])
+                else:
+                    self._shard_fds.clear()
+                    if self._owns_lock:
+                        _close_pinned_resources({}, self._lock_box)
             else:
                 if self.prefetch_next and len(self.moe_layers) > 1:
                     self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="magi2-nvme")
-                self._resource_finalizer = weakref.finalize(
-                    self, _close_pinned_resources, self._shard_fds, self._lock_box
-                )
+                if self._owns_fds or self._owns_lock:
+                    self._resource_finalizer = weakref.finalize(
+                        self,
+                        _close_pinned_resources,
+                        self._shard_fds if self._owns_fds else {},
+                        self._lock_box if self._owns_lock else [None],
+                    )
         except BaseException:
             # Close every descriptor acquired internally on ANY constructor failure (leave caller-passed fds to caller).
             for fd in internally_opened_fds:
@@ -583,28 +765,33 @@ class Magi2MoELayerStreamer:
 
     def _load_heads_from_disk(self, layer_idx: int) -> list[Fitq2HeadWeights]:
         fd = self._shard_fds.get(layer_idx)
+        kp = f"block.layers.{layer_idx}.mlp.heads." if self._unified_single_file else None
         if fd is not None and _SUPPORTS_PREAD:
             heads = _read_heads_from_pinned_fd(
                 fd,
                 layer_idx,
                 self.num_heads,
                 expected_stat=self._shard_stats.get(layer_idx),
-                expected_sha256=self._expected_shard_sha256.get(layer_idx),
+                expected_sha256=None if self._unified_single_file else self._expected_shard_sha256.get(layer_idx),
+                expected_layer_digest=self._expected_layer_digests.get(layer_idx),
                 expected_num_experts=self.expected_num_experts,
                 expected_d_head=self.expected_d_head,
                 expected_d_expert=self.expected_d_expert,
                 stop_event=self._stop_event,
+                reader=self._unified_reader,
+                key_prefix=kp,
             )
         else:
             heads = _read_heads_eager_evict(
                 self._shard_paths[layer_idx],
                 layer_idx,
                 self.num_heads,
-                expected_sha256=self._expected_shard_sha256.get(layer_idx),
+                expected_sha256=None if self._unified_single_file else self._expected_shard_sha256.get(layer_idx),
                 expected_num_experts=self.expected_num_experts,
                 expected_d_head=self.expected_d_head,
                 expected_d_expert=self.expected_d_expert,
                 stop_event=self._stop_event,
+                key_prefix=kp,
             )
         with self._lock:
             self.stats["disk_reads"] += 1
@@ -630,7 +817,7 @@ class Magi2MoELayerStreamer:
 
     def _schedule_prefetch(self, layer_idx: int) -> None:
         with self._lock:
-            if self._closed or self._executor is None or self.mode != "nvme_streaming":
+            if self._closing or self._closed or self._executor is None or self.mode != "nvme_streaming":
                 return
             if self._prefetch_layer == layer_idx and self._prefetch_future is not None:
                 return
@@ -639,7 +826,7 @@ class Magi2MoELayerStreamer:
             self._prefetch_future = None
         self._drain_future(old_future, wait=True)
         with self._lock:
-            if self._closed or self._executor is None:
+            if self._closing or self._closed or self._executor is None:
                 return
             self._prefetch_layer = layer_idx
             self._prefetch_future = self._executor.submit(self._load_heads_from_disk, layer_idx)
@@ -648,7 +835,7 @@ class Magi2MoELayerStreamer:
     def acquire_layer(self, layer_idx: int) -> Iterator[FITQMHLMoEBank]:
         """Yield a `FITQMHLMoEBank` for `layer_idx`, prefetching the next layer and releasing after use."""
         with self._lock:
-            if self._closed:
+            if self._closing or self._closed:
                 raise RuntimeError("Magi2MoELayerStreamer is closed")
             resident_bank = self._resident_banks[layer_idx] if self.mode == "resident" else None
 
@@ -662,7 +849,7 @@ class Magi2MoELayerStreamer:
             had_error = False
             try:
                 with self._lock:
-                    if self._closed:
+                    if self._closing or self._closed:
                         raise RuntimeError("Magi2MoELayerStreamer is closed")
                     if self._prefetch_layer == layer_idx and self._prefetch_future is not None:
                         fut: Optional[Future[list[Fitq2HeadWeights]]] = self._prefetch_future
@@ -700,24 +887,43 @@ class Magi2MoELayerStreamer:
                     gc.collect()
 
     def close(self) -> None:
+        is_owner = False
+        fut = None
+        executor = None
         with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            self._stop_event.set()
-            fut = self._prefetch_future
-            self._prefetch_layer = None
-            self._prefetch_future = None
-            executor = self._executor
-            self._executor = None
-        self._drain_future(fut, wait=True)
-        if executor is not None:
-            executor.shutdown(wait=True, cancel_futures=True)
-        with self._lock:
-            self._resident_banks.clear()
-        if self._resource_finalizer is not None:
-            self._resource_finalizer.detach()
-        _close_pinned_resources(self._shard_fds, self._lock_box)
+            if not self._closing:
+                self._closing = True
+                self._stop_event.set()
+                fut = self._prefetch_future
+                self._prefetch_layer = None
+                self._prefetch_future = None
+                executor = self._executor
+                self._executor = None
+                is_owner = True
+        if not is_owner:
+            # Wait for the active closer to finish draining prefetch + `_acquire_lock` before returning so
+            # CheckpointResources can never close borrowed FDs while reads are still draining.
+            self._closed_event.wait()
+            return
+        try:
+            self._drain_future(fut, wait=True)
+            if executor is not None:
+                executor.shutdown(wait=True, cancel_futures=True)
+            with self._acquire_lock:
+                with self._lock:
+                    self._closed = True
+                    self._resident_banks.clear()
+                    self._unified_reader = None
+                if self._resource_finalizer is not None:
+                    self._resource_finalizer.detach()
+                if self._owns_fds:
+                    _close_pinned_resources(self._shard_fds, self._lock_box if self._owns_lock else [None])
+                else:
+                    self._shard_fds.clear()
+                    if self._owns_lock:
+                        _close_pinned_resources({}, self._lock_box)
+        finally:
+            self._closed_event.set()
 
     def __enter__(self) -> "Magi2MoELayerStreamer":
         return self

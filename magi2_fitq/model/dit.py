@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 from torch import nn
@@ -21,7 +21,9 @@ from .mhc import (
     FlagshipHyperConnection,
     ForwardContext,
     ModalityRMSNorm,
+    _slice_modality_sizes,
     preview_mhc_post,
+    preview_mhc_post_inplace_chunked,
     preview_mhc_pre_branch,
     rms_norm,
 )
@@ -93,6 +95,88 @@ class Magi2PreAdapter(nn.Module):
                     out[r_idx] = F.linear(x[r_idx, : linear.in_features].float(), l_w, l_b).to(out_dtype)
         return out
 
+    def forward_activation_offload(
+        self,
+        x_cpu: torch.Tensor,
+        text_cpu: torch.Tensor,
+        coords_cpu: torch.Tensor,
+        modality_cpu: torch.Tensor,
+        time_features_cpu: Optional[torch.Tensor],
+        ctx: ForwardContext,
+        exec_device: torch.device,
+        *,
+        out_dtype: torch.dtype = torch.bfloat16,
+        chunk_rows: int = 1024,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Low-VRAM PreAdapter: keeps `text_embedder` on CPU (480 MiB FP32 on Flagship), stages VIDEO/AUDIO
+        in `chunk_rows` chunks on `exec_device`, writes directly into modality-sorted CPU `hidden_sorted_cpu`,
+        injects `time_features_cpu`, and computes `rope_cpu` on CPU.
+        """
+        x_c = x_cpu.detach().cpu()
+        text_c = text_cpu.detach().cpu()
+        coords_c = coords_cpu.detach().cpu()
+        mod_c = modality_cpu.detach().cpu()
+        perm_c = ctx.perm.detach().cpu()
+        inv_perm_c = ctx.inv_perm.detach().cpu()
+        step = max(1, int(chunk_rows))
+
+        with torch.inference_mode(False), torch.no_grad():
+            hidden_sorted_cpu = torch.zeros((int(x_c.shape[0]), self.width), dtype=out_dtype, device="cpu")
+
+            # TEXT stays strictly on CPU (avoids staging 480 MiB FP32 text_embedder onto 4 GB VRAM!).
+            text_rows = (mod_c == TEXT).nonzero(as_tuple=False).flatten()
+            if text_rows.numel() > 0:
+                t_w = self.text_embedder.weight.detach().to(device="cpu", dtype=torch.float32)
+                t_b = (
+                    None
+                    if self.text_embedder.bias is None
+                    else self.text_embedder.bias.detach().to(device="cpu", dtype=torch.float32)
+                )
+                for r0 in range(0, int(text_rows.numel()), step):
+                    r1 = min(r0 + step, int(text_rows.numel()))
+                    dest_sorted = inv_perm_c[text_rows[r0:r1]]
+                    yb = F.linear(text_c[r0:r1].float(), t_w, t_b).to(out_dtype)
+                    hidden_sorted_cpu[dest_sorted] = yb
+                    del yb
+                del t_w, t_b
+
+            # AUDIO & VIDEO run in bounded FP32 chunks on exec_device with transactional staging.
+            for mod_id, linear in ((AUDIO, self.audio_embedder), (VIDEO, self.video_embedder)):
+                rows = (mod_c == mod_id).nonzero(as_tuple=False).flatten()
+                if rows.numel() == 0:
+                    continue
+                l_w = None
+                l_b = None
+                try:
+                    l_w = linear.weight.detach().to(device=exec_device, dtype=torch.float32)
+                    l_b = (
+                        None
+                        if linear.bias is None
+                        else linear.bias.detach().to(device=exec_device, dtype=torch.float32)
+                    )
+                    for r0 in range(0, int(rows.numel()), step):
+                        r1 = min(r0 + step, int(rows.numel()))
+                        r_idx = rows[r0:r1]
+                        xb = x_c[r_idx, : linear.in_features].to(device=exec_device, dtype=torch.float32)
+                        yb = F.linear(xb, l_w, l_b).to(device="cpu", dtype=out_dtype)
+                        dest_sorted = inv_perm_c[r_idx]
+                        hidden_sorted_cpu[dest_sorted] = yb
+                        del xb, yb
+                finally:
+                    l_w = None
+                    l_b = None
+
+            if time_features_cpu is not None and time_features_cpu.shape[-1] > 0:
+                tf_c = time_features_cpu.detach().cpu()
+                td = int(tf_c.shape[-1])
+                hidden_sorted_cpu[:, :td] = tf_c[perm_c].to(dtype=out_dtype)
+                del tf_c
+
+            if self.rope.bands.device.type != "cpu":
+                self.rope.to(torch.device("cpu"))
+            rope_cpu = self.rope(coords_c)
+            return hidden_sorted_cpu, rope_cpu
+
 
 class Magi2PostAdapter(nn.Module):
     """FP32 output heads for video and audio streams (with optional learned final norms, row-chunked)."""
@@ -136,6 +220,64 @@ class Magi2PostAdapter(nn.Module):
                     h_norm = rms_norm(h, None, [], 1e-6, torch.float32)
                 out[r_idx, : linear.out_features] = F.linear(h_norm.float(), l_w)
         return out
+
+    def forward_activation_offload(
+        self,
+        hidden_sorted_cpu: torch.Tensor,
+        modality_cpu: torch.Tensor,
+        ctx: ForwardContext,
+        exec_device: torch.device,
+        *,
+        chunk_rows: int = 1024,
+    ) -> torch.Tensor:
+        """Low-VRAM PostAdapter: gathers from modality-sorted CPU `hidden_sorted_cpu` via `ctx.inv_perm`
+        in `chunk_rows` chunks, runs FP32 norm+linear on `exec_device`, and returns CPU `[T, out_dim]`
+        with exact zeros for TEXT rows and unused output channels.
+        """
+        rows = int(hidden_sorted_cpu.shape[0])
+        out_cpu = torch.zeros((rows, self.out_dim), dtype=torch.float32, device="cpu")
+        if rows == 0:
+            return out_cpu
+        mod_c = modality_cpu.detach().cpu()
+        inv_perm_c = ctx.inv_perm.detach().cpu()
+        step = max(1, int(chunk_rows))
+
+        with torch.inference_mode(False), torch.no_grad():
+            for mod_id, norm, linear in (
+                (VIDEO, self.final_norm_video, self.final_linear_video),
+                (AUDIO, self.final_norm_audio, self.final_linear_audio),
+            ):
+                orig_rows = (mod_c == mod_id).nonzero(as_tuple=False).flatten()
+                if orig_rows.numel() == 0:
+                    continue
+                l_w = None
+                n_w = None
+                try:
+                    l_w = linear.weight.detach().to(device=exec_device, dtype=torch.float32)
+                    n_w = (
+                        None
+                        if norm is None
+                        else norm.weight.detach().to(device=exec_device, dtype=torch.float32)
+                    )
+                    for r0 in range(0, int(orig_rows.numel()), step):
+                        r1 = min(r0 + step, int(orig_rows.numel()))
+                        r_orig = orig_rows[r0:r1]
+                        r_sorted = inv_perm_c[r_orig]
+                        hb = hidden_sorted_cpu[r_sorted].to(device=exec_device)
+                        if norm is not None:
+                            h_norm = rms_norm(
+                                hb, n_w, [hb.shape[0]], norm.eps, torch.float32, weight_bias=norm.weight_bias
+                            )
+                        else:
+                            h_norm = rms_norm(hb, None, [], 1e-6, torch.float32)
+                        del hb
+                        yb = F.linear(h_norm.float(), l_w)
+                        out_cpu[r_orig, : linear.out_features] = yb.to(device="cpu", dtype=torch.float32)
+                        del h_norm, yb
+                finally:
+                    l_w = None
+                    n_w = None
+        return out_cpu
 
 
 class Magi2TransformerLayer(nn.Module):
@@ -231,10 +373,16 @@ class Magi2TransformerLayer(nn.Module):
             self.mhc_attn = None
             self.mhc_mlp = None
 
-    def mhc_pre_attn(self, s: torch.Tensor, ctx: ForwardContext) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def mhc_pre_attn(
+        self,
+        s: torch.Tensor,
+        ctx: ForwardContext,
+        *,
+        chunk_rows: Optional[int] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.mhc_style == "flagship":
             assert self.mhc_attn is not None
-            return self.mhc_attn.pre(s, ctx)
+            return self.mhc_attn.pre(s, ctx, chunk_rows=chunk_rows)
         return preview_mhc_pre_branch(
             s,
             ctx,
@@ -250,12 +398,19 @@ class Magi2TransformerLayer(nn.Module):
             matmul_scale=self._mhc_matmul_scale,
             sinkhorn_iters=self._mhc_sinkhorn_iters,
             sinkhorn_eps=self._mhc_sinkhorn_eps,
+            chunk_rows=chunk_rows,
         )
 
-    def mhc_pre_mlp(self, s: torch.Tensor, ctx: ForwardContext) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def mhc_pre_mlp(
+        self,
+        s: torch.Tensor,
+        ctx: ForwardContext,
+        *,
+        chunk_rows: Optional[int] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.mhc_style == "flagship":
             assert self.mhc_mlp is not None
-            return self.mhc_mlp.pre(s, ctx)
+            return self.mhc_mlp.pre(s, ctx, chunk_rows=chunk_rows)
         return preview_mhc_pre_branch(
             s,
             ctx,
@@ -271,6 +426,7 @@ class Magi2TransformerLayer(nn.Module):
             matmul_scale=self._mhc_matmul_scale,
             sinkhorn_iters=self._mhc_sinkhorn_iters,
             sinkhorn_eps=self._mhc_sinkhorn_eps,
+            chunk_rows=chunk_rows,
         )
 
     def finish_attention_residual(
@@ -350,6 +506,136 @@ class Magi2TransformerLayer(nn.Module):
         )
         return self.forward_mlp_from_residual(state, h_post_m, h_res_m, mlp_in, ctx)
 
+    def forward_activation_offload(
+        self,
+        hidden_cpu: torch.Tensor,
+        rope_cpu: torch.Tensor,
+        ctx: ForwardContext,
+        exec_device: torch.device,
+        *,
+        local_attn_spec: Optional[LocalAttnSpec] = None,
+        allow_unmasked_local: bool = False,
+        offload_config: Optional[dict[str, int]] = None,
+    ) -> torch.Tensor:
+        """Single-buffer CPU `hidden_cpu` transformer layer following strict allocation-lifetime schedule."""
+        cfg = offload_config or {}
+        attn_proj_chunk = int(cfg.get("attn_proj_chunk_rows", 2048))
+        flash_q_chunk = int(cfg.get("flash_q_chunk_rows", 4096))
+        online_q_tile = int(cfg.get("online_q_tile", 128))
+        online_kv_tile = int(cfg.get("online_kv_tile", 512))
+        dense_mlp_chunk = int(cfg.get("dense_mlp_chunk_rows", 1024))
+        shared_mlp_chunk = int(cfg.get("shared_mlp_chunk_rows", 2048))
+        mhc_chunk = int(cfg.get("mhc_chunk_rows", 2048))
+        moe_ws_bytes = int(cfg.get("moe_workspace_bytes", 256 << 20))
+        max_kv_vram_bytes = int(cfg.get("max_kv_vram_bytes", 512 << 20))
+
+        with torch.inference_mode(False), torch.no_grad():
+            rows = int(hidden_cpu.shape[0])
+            if not self.mhc_enabled:
+                attn_out = self.attention.forward_activation_offload(
+                    hidden_cpu,
+                    rope_cpu,
+                    ctx,
+                    exec_device,
+                    local_attn_spec=local_attn_spec,
+                    allow_unmasked_local=allow_unmasked_local,
+                    proj_chunk_rows=attn_proj_chunk,
+                    flash_q_chunk_rows=flash_q_chunk,
+                    online_q_tile=online_q_tile,
+                    online_kv_tile=online_kv_tile,
+                    max_kv_vram_bytes=max_kv_vram_bytes,
+                )
+                for t0 in range(0, rows, mhc_chunk):
+                    t1 = min(t0 + mhc_chunk, rows)
+                    if self.attn_post_norm is not None:
+                        blk_sizes = (
+                            _slice_modality_sizes(ctx.sizes, t0, t1)
+                            if self.attn_post_norm.num_modality > 1
+                            else [t1 - t0]
+                        )
+                        normed = self.attn_post_norm(attn_out[t0:t1], blk_sizes)
+                        hidden_cpu[t0:t1].add_(normed.to(hidden_cpu.dtype))
+                        del normed
+                    else:
+                        hidden_cpu[t0:t1].add_(attn_out[t0:t1].to(hidden_cpu.dtype))
+                del attn_out
+
+                if self.is_moe:
+                    assert isinstance(self.mlp, Magi2MoELayer)
+                    mlp_out = self.mlp.forward_activation_offload(
+                        hidden_cpu,
+                        ctx,
+                        exec_device,
+                        shared_chunk_rows=shared_mlp_chunk,
+                        moe_workspace_bytes=moe_ws_bytes,
+                    )
+                else:
+                    assert isinstance(self.mlp, Magi2DenseMLP)
+                    mlp_out = self.mlp.forward_activation_offload(
+                        hidden_cpu, ctx, exec_device, chunk_rows=dense_mlp_chunk
+                    )
+                for t0 in range(0, rows, mhc_chunk):
+                    t1 = min(t0 + mhc_chunk, rows)
+                    if self.mlp_post_norm is not None:
+                        blk_sizes = (
+                            _slice_modality_sizes(ctx.sizes, t0, t1)
+                            if self.mlp_post_norm.num_modality > 1
+                            else [t1 - t0]
+                        )
+                        normed = self.mlp_post_norm(mlp_out[t0:t1], blk_sizes)
+                        hidden_cpu[t0:t1].add_(normed.to(hidden_cpu.dtype))
+                        del normed
+                    else:
+                        hidden_cpu[t0:t1].add_(mlp_out[t0:t1].to(hidden_cpu.dtype))
+                del mlp_out
+                return hidden_cpu
+
+            # Flagship / Preview 4-stream mHC with zero duplicate full-sequence hidden buffer!
+            s = hidden_cpu.view(rows, self.num_stream, -1)
+            post_inplace = (
+                FlagshipHyperConnection.post_inplace_chunked
+                if self.mhc_style == "flagship"
+                else preview_mhc_post_inplace_chunked
+            )
+
+            h_post_a, h_res_a, inp_a = self.mhc_pre_attn(s, ctx, chunk_rows=mhc_chunk)
+            attn_out = self.attention.forward_activation_offload(
+                inp_a,
+                rope_cpu,
+                ctx,
+                exec_device,
+                local_attn_spec=local_attn_spec,
+                allow_unmasked_local=allow_unmasked_local,
+                proj_chunk_rows=attn_proj_chunk,
+                flash_q_chunk_rows=flash_q_chunk,
+                online_q_tile=online_q_tile,
+                online_kv_tile=online_kv_tile,
+                max_kv_vram_bytes=max_kv_vram_bytes,
+            )
+            del inp_a
+            post_inplace(s, attn_out, h_post_a, h_res_a, chunk_rows=mhc_chunk)
+            del attn_out, h_post_a, h_res_a
+
+            h_post_m, h_res_m, inp_m = self.mhc_pre_mlp(s, ctx, chunk_rows=mhc_chunk)
+            if self.is_moe:
+                assert isinstance(self.mlp, Magi2MoELayer)
+                mlp_out = self.mlp.forward_activation_offload(
+                    inp_m,
+                    ctx,
+                    exec_device,
+                    shared_chunk_rows=shared_mlp_chunk,
+                    moe_workspace_bytes=moe_ws_bytes,
+                )
+            else:
+                assert isinstance(self.mlp, Magi2DenseMLP)
+                mlp_out = self.mlp.forward_activation_offload(
+                    inp_m, ctx, exec_device, chunk_rows=dense_mlp_chunk
+                )
+            del inp_m
+            post_inplace(s, mlp_out, h_post_m, h_res_m, chunk_rows=mhc_chunk)
+            del mlp_out, h_post_m, h_res_m, s
+            return hidden_cpu
+
 
 class _BlockContainer(nn.Module):
     def __init__(
@@ -427,6 +713,21 @@ class Magi2Transformer(nn.Module):
         self.config = config
         self.compute_dtype = dtype
         self._core_offload_device: Optional[torch.device] = None
+        self._activation_offload: bool = False
+        self._core_streamer: Optional[Any] = None
+        self._streamed_core_layers: set[int] = set()
+        self._offload_config: dict[str, int] = {
+            "adapter_chunk_rows": 1024,
+            "attn_proj_chunk_rows": 2048,
+            "flash_q_chunk_rows": 4096,
+            "online_q_tile": 128,
+            "online_kv_tile": 512,
+            "dense_mlp_chunk_rows": 1024,
+            "shared_mlp_chunk_rows": 2048,
+            "mhc_chunk_rows": 2048,
+            "moe_workspace_bytes": 256 << 20,
+            "max_kv_vram_bytes": 512 << 20,
+        }
         self.pre_adapter = Magi2PreAdapter(config)
         self.post_adapter = Magi2PostAdapter(config)
         self.block = _BlockContainer(
@@ -438,14 +739,32 @@ class Magi2Transformer(nn.Module):
         return self._core_offload_device is not None
 
     @property
+    def activation_offload_enabled(self) -> bool:
+        return self._activation_offload
+
+    @property
+    def core_streaming_enabled(self) -> bool:
+        return self._core_streamer is not None
+
+    @property
     def execution_device(self) -> torch.device:
         if self._core_offload_device is not None:
             return self._core_offload_device
         for p in self.parameters():
-            return p.device
+            if p.device.type != "meta":
+                return p.device
         for b in self.buffers():
-            return b.device
+            if b.device.type != "meta":
+                return b.device
         return torch.device("cpu")
+
+    @property
+    def activation_device(self) -> torch.device:
+        return torch.device("cpu") if self._activation_offload else self.execution_device
+
+    @property
+    def sampling_device(self) -> torch.device:
+        return self.activation_device
 
     def _unwrap_fitq_layouts_for_offload(self) -> None:
         """Convert any `FITQLayout` QuantizedTensor linears into `Fitq2LinearModule` so per-layer CPU<->GPU moves are non-blocking."""
@@ -493,45 +812,99 @@ class Magi2Transformer(nn.Module):
         if dev.type == "cuda" and dev.index is None:
             dev = torch.device("cuda", torch.cuda.current_device())
         with torch.inference_mode(False), torch.no_grad():
-            self._unwrap_fitq_layouts_for_offload()
-            super().to(torch.device("cpu"))
+            if self._core_streamer is not None:
+                self.pre_adapter.to(torch.device("cpu"))
+                self.post_adapter.to(torch.device("cpu"))
+            else:
+                self._unwrap_fitq_layouts_for_offload()
+                super().to(torch.device("cpu"))
         self._core_offload_device = dev
 
     def disable_core_offload(self) -> None:
         self._core_offload_device = None
+
+    def enable_activation_offload(self, exec_device: torch.device | str) -> None:
+        """Keep full-sequence activations & master weights on CPU while running chunked compute on `exec_device`."""
+        dev = torch.device(exec_device)
+        if dev.type == "cuda" and dev.index is None:
+            dev = torch.device("cuda", torch.cuda.current_device())
+        with torch.inference_mode(False), torch.no_grad():
+            if self._core_streamer is not None:
+                self.pre_adapter.to(torch.device("cpu"))
+                self.post_adapter.to(torch.device("cpu"))
+            else:
+                self._unwrap_fitq_layouts_for_offload()
+                super().to(torch.device("cpu"))
+        self._core_offload_device = dev if dev.type != "cpu" else None
+        self._activation_offload = True
+
+    def disable_activation_offload(self) -> None:
+        self._activation_offload = False
+
+    def attach_core_streamer(
+        self,
+        core_streamer: Optional[Any],
+        *,
+        streamed_layers: Optional[set[int]] = None,
+    ) -> None:
+        """Attach an on-demand `Magi2CoreLayerStreamer` whose layers remain dormant meta shells on `self.block`."""
+        self._core_streamer = core_streamer
+        if core_streamer is not None:
+            self._streamed_core_layers = (
+                set(range(self.config.num_layers)) if streamed_layers is None else set(streamed_layers)
+            )
+        else:
+            self._streamed_core_layers.clear()
 
     def reset_buffers(self) -> None:
         self.pre_adapter.rope.reset_buffers()
 
     def to(self, *args, **kwargs):
         device, dtype, _, _ = torch._C._nn._parse_to(*args, **kwargs)
+        if self._core_streamer is not None:
+            if device is None and dtype is None:
+                return self
+            raise RuntimeError(
+                "Cannot call .to(device/dtype) directly on a core-streamed Magi2Transformer "
+                "(transformer layers are dormant meta shells streamed on demand from disk)."
+            )
         res = super().to(*args, **kwargs)
         if dtype is not None and dtype.is_floating_point:
             res.compute_dtype = dtype
         if device is not None:
             res._core_offload_device = None
+            if device.type != "cpu":
+                res._activation_offload = False
         return res
 
     def float(self):
+        if self._core_streamer is not None:
+            raise RuntimeError("Cannot call .float() directly on a core-streamed Magi2Transformer")
         res = super().float()
         res.compute_dtype = torch.float32
         return res
 
     def half(self):
+        if self._core_streamer is not None:
+            raise RuntimeError("Cannot call .half() directly on a core-streamed Magi2Transformer")
         res = super().half()
         res.compute_dtype = torch.float16
         return res
 
     def bfloat16(self):
+        if self._core_streamer is not None:
+            raise RuntimeError("Cannot call .bfloat16() directly on a core-streamed Magi2Transformer")
         res = super().bfloat16()
         res.compute_dtype = torch.bfloat16
         return res
 
     def attach_moe_streamer(self, streamer) -> None:
-        """Bind a layer streamer to every MoE layer in this transformer."""
+        """Bind a layer streamer to every MoE layer (and to the active core streamer if attached)."""
         for layer in self.block.layers:
             if layer.is_moe:
                 layer.mlp.moe_mlp.attach_streamer(streamer)
+        if self._core_streamer is not None:
+            self._core_streamer.attach_moe_streamer(streamer)
 
     def prepare_block0_inputs(
         self,
@@ -574,6 +947,57 @@ class Magi2Transformer(nn.Module):
         """Build O(1)-memory `LocalAttnSpec` for Refiner local-attention layers (ZERO `[S, S]` allocation)."""
         return build_local_attn_spec_for_config(self.config, coords, modality, valid)
 
+    def _run_one_offloaded_layer(
+        self,
+        layer_idx: int,
+        hidden_cpu: torch.Tensor,
+        rope_cpu: torch.Tensor,
+        ctx: ForwardContext,
+        exec_device: torch.device,
+        local_spec: Optional[LocalAttnSpec],
+    ) -> torch.Tensor:
+        """Execute one activation-offloaded layer in its own frame so streamed `layer_mod` drops immediately."""
+        if self._core_streamer is not None:
+            with self._core_streamer.acquire_layer(layer_idx) as layer_mod:
+                return layer_mod.forward_activation_offload(
+                    hidden_cpu,
+                    rope_cpu,
+                    ctx,
+                    exec_device,
+                    local_attn_spec=local_spec,
+                    offload_config=self._offload_config,
+                )
+        return self.block.layers[layer_idx].forward_activation_offload(
+            hidden_cpu,
+            rope_cpu,
+            ctx,
+            exec_device,
+            local_attn_spec=local_spec,
+            offload_config=self._offload_config,
+        )
+
+    def _run_one_streamed_layer_eager(
+        self,
+        layer_idx: int,
+        hidden: torch.Tensor,
+        rope: torch.Tensor,
+        ctx: ForwardContext,
+        exec_device: torch.device,
+        local_spec: Optional[LocalAttnSpec],
+    ) -> torch.Tensor:
+        """Execute one NVMe-streamed core layer in eager (non-activation-offloaded) mode, dropping `layer_mod` on exit."""
+        assert self._core_streamer is not None
+        with self._core_streamer.acquire_layer(layer_idx) as layer_mod:
+            if exec_device.type != "cpu":
+                try:
+                    with torch.inference_mode(False), torch.no_grad():
+                        layer_mod.to(exec_device)
+                    return layer_mod(hidden, rope, ctx, local_attn_spec=local_spec)
+                finally:
+                    with torch.inference_mode(False), torch.no_grad():
+                        layer_mod.to(torch.device("cpu"))
+            return layer_mod(hidden, rope, ctx, local_attn_spec=local_spec)
+
     @torch.no_grad()
     def forward(
         self,
@@ -584,7 +1008,66 @@ class Magi2Transformer(nn.Module):
         time_features: torch.Tensor,
         valid: int,
     ) -> torch.Tensor:
+        # Mode (a): Activation offload (with or without on-demand core layer streaming)
+        if self._activation_offload:
+            exec_dev = self.execution_device
+            with torch.inference_mode(False), torch.no_grad():
+                x_cpu = x.detach().cpu()
+                text_cpu = text.detach().cpu()
+                coords_cpu = coords.detach().cpu()
+                modality_cpu = modality.detach().cpu()
+                tf_cpu = None if time_features is None else time_features.detach().cpu()
+                ctx = ForwardContext(modality_cpu, valid)
+                local_spec = self.build_local_attn_spec(coords_cpu, modality_cpu, valid)
+                hidden_cpu, rope_cpu = self.pre_adapter.forward_activation_offload(
+                    x_cpu,
+                    text_cpu,
+                    coords_cpu,
+                    modality_cpu,
+                    tf_cpu,
+                    ctx,
+                    exec_dev,
+                    out_dtype=self.compute_dtype,
+                    chunk_rows=self._offload_config["adapter_chunk_rows"],
+                )
+                del x_cpu, text_cpu, coords_cpu, tf_cpu
+                for layer_idx in range(self.config.num_layers):
+                    hidden_cpu = self._run_one_offloaded_layer(
+                        layer_idx, hidden_cpu, rope_cpu, ctx, exec_dev, local_spec
+                    )
+                del rope_cpu
+                out_cpu = self.post_adapter.forward_activation_offload(
+                    hidden_cpu,
+                    modality_cpu,
+                    ctx,
+                    exec_dev,
+                    chunk_rows=self._offload_config["adapter_chunk_rows"],
+                )
+                del hidden_cpu
+                return out_cpu
+
+        # Mode (b): On-demand core streaming WITHOUT activation offload
         offload_dev = self._core_offload_device
+        if self._core_streamer is not None:
+            exec_dev = self.execution_device
+            with torch.inference_mode(False), torch.no_grad():
+                hidden, rope, ctx = self.prepare_block0_inputs(x, text, coords, modality, time_features, valid)
+                local_spec = self.build_local_attn_spec(coords, modality, valid)
+                for layer_idx in range(self.config.num_layers):
+                    hidden = self._run_one_streamed_layer_eager(
+                        layer_idx, hidden, rope, ctx, exec_dev, local_spec
+                    )
+                hidden = hidden[ctx.inv_perm]
+                if offload_dev is not None:
+                    modality_dev = modality.to(offload_dev)
+                    try:
+                        self.post_adapter.to(offload_dev)
+                        return self.post_adapter(hidden, modality_dev)
+                    finally:
+                        self.post_adapter.to(torch.device("cpu"))
+                return self.post_adapter(hidden, modality)
+
+        # Mode (c) & Mode (d): Existing layer core offload or full resident forward
         hidden, rope, ctx = self.prepare_block0_inputs(x, text, coords, modality, time_features, valid)
         local_spec = self.build_local_attn_spec(coords, modality, valid)
         if offload_dev is not None:

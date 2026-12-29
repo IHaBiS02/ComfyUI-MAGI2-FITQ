@@ -267,19 +267,19 @@ def capture_layer_inputs(
 
     if not layer.is_moe or head_loader_fn is None:
         for s_item in samples:
-            cur: dict[str, torch.Tensor] = {}
+            cur_chunks: dict[str, list[torch.Tensor]] = {}
             hooks = []
             for name, mod in targets.items():
                 def _mk(key: str):
                     def _hk(_m, inputs):
-                        cur[key] = inputs[0].detach().cpu()
+                        cur_chunks.setdefault(key, []).append(inputs[0].detach().cpu())
                     return _hk
                 hooks.append(mod.register_forward_pre_hook(_mk(name)))
             if layer.is_moe:
                 def _hk_moe(_m, inputs):
-                    cur["__moe_in__"] = inputs[0].detach().cpu()
+                    cur_chunks.setdefault("__moe_in__", []).append(inputs[0].detach().cpu())
                 def _hk_merge(_m, inputs):
-                    cur["__merge_in__"] = inputs[0].detach().cpu()
+                    cur_chunks.setdefault("__merge_in__", []).append(inputs[0].detach().cpu())
                 hooks.append(layer.mlp.moe_mlp.register_forward_pre_hook(_hk_moe))
                 hooks.append(layer.mlp.merge_linear.register_forward_pre_hook(_hk_merge))
             try:
@@ -295,12 +295,15 @@ def capture_layer_inputs(
                 for hk in hooks:
                     hk.remove()
             for name in targets:
-                if name in cur:
-                    captured[name].append(cur[name])
-            if "__moe_in__" in cur:
-                moe_in_list.append(cur["__moe_in__"])
-            if "__merge_in__" in cur:
-                merge_in_list.append(cur["__merge_in__"])
+                chunks = cur_chunks.get(name)
+                if chunks:
+                    captured[name].append(chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0))
+            if "__moe_in__" in cur_chunks:
+                ch = cur_chunks["__moe_in__"]
+                moe_in_list.append(ch[0] if len(ch) == 1 else torch.cat(ch, dim=0))
+            if "__merge_in__" in cur_chunks:
+                ch = cur_chunks["__merge_in__"]
+                merge_in_list.append(ch[0] if len(ch) == 1 else torch.cat(ch, dim=0))
         return captured, y_out_list, moe_in_list, merge_in_list
 
     # Streaming head-by-head reference MoE execution: only 1 head in RAM at a time!
@@ -314,14 +317,14 @@ def capture_layer_inputs(
 
     cached_state = []
     for s_item in samples:
-        cur: dict[str, torch.Tensor] = {}
+        cur_chunks: dict[str, list[torch.Tensor]] = {}
         hooks = []
         for name, mod in targets.items():
             if name == "mlp.merge_linear":
                 continue
             def _mk2(key: str):
                 def _hk(_m, inputs):
-                    cur[key] = inputs[0].detach().cpu()
+                    cur_chunks.setdefault(key, []).append(inputs[0].detach().cpu())
                 return _hk
             hooks.append(mod.register_forward_pre_hook(_mk2(name)))
         try:
@@ -358,8 +361,9 @@ def capture_layer_inputs(
                 hk.remove()
 
         for name in targets:
-            if name in cur:
-                captured[name].append(cur[name])
+            chunks = cur_chunks.get(name)
+            if chunks:
+                captured[name].append(chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0))
         moe_in_cpu = moe_in.detach().cpu()
         moe_in_list.append(moe_in_cpu)
         cached_state.append((

@@ -11,6 +11,10 @@ import json
 import logging
 import math
 from pathlib import Path
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None  # type: ignore[assignment]
 import sys
 import time
 import wave
@@ -106,6 +110,9 @@ def main() -> None:
     ap.add_argument("--audio-stats-path", type=Path, default=None, help="Optional audio_latent_stats.safetensors for Flagship 482B")
     ap.add_argument("--load-mode", choices=("auto", "resident", "nvme_streaming"), default="auto")
     ap.add_argument("--core-offload", choices=("auto", "none", "layer"), default="auto")
+    ap.add_argument("--activation-offload", choices=("auto", "none", "cpu"), default="auto")
+    ap.add_argument("--core-streaming", choices=("auto", "resident", "nvme_streaming"), default="auto")
+    ap.add_argument("--head-buffer-slots", type=int, choices=(1, 2), default=2)
     ap.add_argument("--allow-unsafe-pickle", action="store_true",
                     help="Allow weights_only=False pickle loading for legacy trusted Wan2.2/EAR-VAE .pth/.pyt checkpoints")
     ap.add_argument("--allow-missing-video-vae", action="store_true",
@@ -181,7 +188,9 @@ def main() -> None:
         args.checkpoint,
         load_mode=args.load_mode,
         core_offload=args.core_offload,
-        head_buffer_slots=2,
+        activation_offload=args.activation_offload,
+        core_streaming=args.core_streaming,
+        head_buffer_slots=int(args.head_buffer_slots),
         device=dev,
         dtype=torch.bfloat16,
         verify_hashes=False,
@@ -190,21 +199,31 @@ def main() -> None:
     cfg = handle.config
     resolved_load_mode = handle.load_mode
     resolved_core_offload = handle.core_offload
+    resolved_activation_offload = handle.activation_offload
+    resolved_core_streaming = handle.core_streaming
+    samp_dev = handle.model.sampling_device
     logging.info(
-        "Loaded %s (%s) in %.2fs | load_mode=%s | core_offload=%s",
-        args.checkpoint.name, cfg.variant, t_load, resolved_load_mode, resolved_core_offload,
+        "Loaded %s (%s) in %.2fs | load_mode=%s | core_offload=%s | activation_offload=%s | core_streaming=%s | sampling_device=%s",
+        args.checkpoint.name,
+        cfg.variant,
+        t_load,
+        resolved_load_mode,
+        resolved_core_offload,
+        resolved_activation_offload,
+        resolved_core_streaming,
+        samp_dev,
     )
 
     fps = float(cfg.sampling.default_fps)
     stride_t, stride_h, stride_w = cfg.sampling.vae_stride
     vid_t, aud_len = latent_lengths(args.seconds, fps, cfg)
     grid = (vid_t, args.height // stride_h, args.width // stride_w)
-    v_noise = sample_stream_noise((cfg.video_in_channels, *grid), seed=args.seed, stream="base_video", device=dev)
-    a_noise = sample_stream_noise((aud_len, cfg.audio_in_channels), seed=args.seed, stream="base_audio", device=dev)
+    v_noise = sample_stream_noise((cfg.video_in_channels, *grid), seed=args.seed, stream="base_video", device=samp_dev)
+    a_noise = sample_stream_noise((aud_len, cfg.audio_in_channels), seed=args.seed, stream="base_audio", device=samp_dev)
 
-    pos_seq = Magi2Sequence(cfg, grid=grid, fps=fps, audio_len=aud_len, text=pos_text.to(dev), refs=Magi2References(), device=dev)
+    pos_seq = Magi2Sequence(cfg, grid=grid, fps=fps, audio_len=aud_len, text=pos_text.to(samp_dev), refs=Magi2References(), device=samp_dev)
     neg_seq = (
-        Magi2Sequence(cfg, grid=grid, fps=fps, audio_len=aud_len, text=neg_text.to(dev), refs=Magi2References(), device=dev)
+        Magi2Sequence(cfg, grid=grid, fps=fps, audio_len=aud_len, text=neg_text.to(samp_dev), refs=Magi2References(), device=samp_dev)
         if (use_cfg and neg_text is not None)
         else None
     )
@@ -217,8 +236,13 @@ def main() -> None:
         dt = now - t_last[0]
         t_last[0] = now
         step_times.append(dt)
-        peak_str = f"{torch.cuda.max_memory_allocated(dev) / (1024 ** 3):.2f} GiB" if is_cuda else "CPU"
-        logging.info("  Step %02d/%02d: %.2fs | VRAM peak=%s", step_i, total_steps, dt, peak_str)
+        if is_cuda:
+            peak_alloc = torch.cuda.max_memory_allocated(dev) / (1024 ** 3)
+            peak_resv = torch.cuda.max_memory_reserved(dev) / (1024 ** 3)
+            peak_str = f"alloc={peak_alloc:.2f} GiB resv={peak_resv:.2f} GiB"
+        else:
+            peak_str = "CPU"
+        logging.info("  Step %02d/%02d: %.2fs | VRAM peak=(%s)", step_i, total_steps, dt, peak_str)
 
     t_gen0 = time.perf_counter()
     v_lat, a_lat = denoise_euler(
@@ -235,14 +259,28 @@ def main() -> None:
         step_callback=_on_step,
     )
     t_gen = time.perf_counter() - t_gen0
-    peak_vram_gb = (torch.cuda.max_memory_allocated(dev) / (1024 ** 3)) if is_cuda else 0.0
+    peak_vram_allocated_gb = (torch.cuda.max_memory_allocated(dev) / (1024 ** 3)) if is_cuda else 0.0
+    peak_vram_reserved_gb = (torch.cuda.max_memory_reserved(dev) / (1024 ** 3)) if is_cuda else 0.0
+    if resource is not None:
+        ru_maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        peak_rss_gib = (ru_maxrss / (1024 ** 3)) if sys.platform == "darwin" else (ru_maxrss / (1024 ** 2))
+    else:
+        peak_rss_gib = 0.0
     v_lat_cpu = v_lat.detach().float().cpu()
     a_lat_cpu = a_lat.detach().float().cpu()
     v_finite = bool(torch.isfinite(v_lat_cpu).all())
     a_finite = bool(torch.isfinite(a_lat_cpu).all())
     logging.info(
-        "Generation finished in %.2fs (%.2fs/step) | peak_vram=%.2f GiB | v_finite=%s (std=%.3f) a_finite=%s (std=%.3f)",
-        t_gen, t_gen / max(1, steps), peak_vram_gb, v_finite, float(v_lat_cpu.std()), a_finite, float(a_lat_cpu.std()),
+        "Generation finished in %.2fs (%.2fs/step) | peak_vram_alloc=%.2f GiB | peak_vram_resv=%.2f GiB | peak_rss=%.2f GiB | v_finite=%s (std=%.3f) a_finite=%s (std=%.3f)",
+        t_gen,
+        t_gen / max(1, steps),
+        peak_vram_allocated_gb,
+        peak_vram_reserved_gb,
+        peak_rss_gib,
+        v_finite,
+        float(v_lat_cpu.std()),
+        a_finite,
+        float(a_lat_cpu.std()),
     )
 
     handle.close()
@@ -337,13 +375,18 @@ def main() -> None:
         "variant": cfg.variant,
         "load_mode": resolved_load_mode,
         "core_offload": resolved_core_offload,
+        "activation_offload": resolved_activation_offload,
+        "core_streaming": resolved_core_streaming,
         "grid": list(grid),
         "audio_len": aud_len,
         "steps": steps,
         "load_seconds": round(t_load, 2),
         "gen_seconds": round(t_gen, 2),
         "sec_per_step": round(t_gen / max(1, steps), 2),
-        "peak_vram_gib": round(peak_vram_gb, 2),
+        "peak_vram_gib": round(peak_vram_allocated_gb, 2),
+        "peak_vram_allocated_gib": round(peak_vram_allocated_gb, 2),
+        "peak_vram_reserved_gib": round(peak_vram_reserved_gb, 2),
+        "peak_rss_gib": round(peak_rss_gib, 2),
         "video_latent": {"finite": v_finite, "mean": round(float(v_lat_cpu.mean()), 4), "std": round(float(v_lat_cpu.std()), 4)},
         "audio_latent": {"finite": a_finite, "mean": round(float(a_lat_cpu.mean()), 4), "std": round(float(a_lat_cpu.std()), 4)},
         "audio_wav": audio_stats,

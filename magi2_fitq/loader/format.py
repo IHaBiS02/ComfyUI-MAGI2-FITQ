@@ -10,8 +10,11 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import stat
+import struct
 import sys
+import tempfile
 from typing import Any, Mapping, Optional
 
 from safetensors import safe_open
@@ -25,10 +28,24 @@ from ..kernels.fitq2_moe_bank import Fitq2HeadWeights
 MANIFEST_NAME = "magi2_fitq_manifest.json"
 CORE_SHARD_NAME = "core.safetensors"
 FORMAT_VERSION = "magi2-fitq2-v1"
+UNIFIED_SINGLE_FILE_LAYOUT = "unified_single_file"
+
+_MOE_HEAD_PREFIX_RE = re.compile(r"^block\.layers\.(\d+)\.mlp\.heads\.")
 
 
 def moe_shard_name(layer_idx: int) -> str:
     return f"moe_layer_{int(layer_idx):02d}.safetensors"
+
+
+def parse_moe_head_bank_layer(key: str) -> Optional[int]:
+    """Return layer index if `key` belongs to a routed MoE head bank (`block.layers.{L}.mlp.heads.*`), else None."""
+    m = _MOE_HEAD_PREFIX_RE.match(key)
+    return int(m.group(1)) if m is not None else None
+
+
+def is_moe_head_bank_key(key: str) -> bool:
+    """Return True iff `key` belongs to a routed MoE head bank (`block.layers.{L}.mlp.heads.*`)."""
+    return _MOE_HEAD_PREFIX_RE.match(key) is not None
 
 
 def _safe_shard_path(base_dir: Path, filename: str) -> Path:
@@ -635,3 +652,489 @@ def verify_manifest(
         "verified_moe_paths": {k: str(v) for k, v in sorted(moe_paths.items())},
         "errors": errors,
     }
+
+
+def _publish_temp_file_atomic(tmp_path: Path, out_path: Path, *, overwrite: bool) -> None:
+    """Publish a uniquely-created temp file with atomic no-clobber (`overwrite=False`) or `os.replace`."""
+    if out_path.is_symlink():
+        raise ValueError(f"Refusing to publish over symlink: {out_path}")
+    if out_path.exists() and out_path.is_dir():
+        raise ValueError(f"Output path is a directory, expected file path: {out_path}")
+    if overwrite:
+        os.replace(tmp_path, out_path)
+        return
+    try:
+        os.link(tmp_path, out_path)
+    except FileExistsError as exc:
+        raise FileExistsError(
+            f"Destination file already exists: {out_path}; pass overwrite=True to replace."
+        ) from exc
+    except OSError as exc:
+        if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
+            raise
+        if out_path.exists():
+            raise FileExistsError(
+                f"Destination file already exists: {out_path}; pass overwrite=True to replace."
+            ) from exc
+        os.replace(tmp_path, out_path)
+        return
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+
+
+def _merge_safetensors_streaming(
+    part_paths: list[Path],
+    out_path: Path,
+    metadata: dict[str, str],
+    *,
+    pinned_part_fds: Optional[list[tuple[int, tuple[int, int, int, int, int]]]] = None,
+    overwrite: bool = True,
+) -> str:
+    """Merge multiple safetensors files into one safetensors file using O(1) RAM (8 MiB stream buffer).
+
+    Uses strict safetensors header validation (header size bounds, duplicate-key rejection, dtype/shape
+    byte-count verification, non-overlapping spans), descriptor-pinned `os.pread` copies when `os.pread`
+    is available, exclusive `tempfile.mkstemp`, streaming SHA-256 computation, pre-publication header
+    validation of the finished temp file, and atomic no-clobber publication when `overwrite=False`.
+    Returns the hex SHA-256 digest of the published file.
+    """
+    from .nvme_streamer import (
+        _MAX_SAFETENSORS_HEADER_BYTES,
+        _ST_DTYPE_TO_TORCH,
+        _SUPPORTS_PREAD,
+        _PinnedSafeTensorsReader,
+        _parse_json_no_duplicates,
+        _stat_identity,
+    )
+
+    if out_path.is_symlink():
+        raise ValueError(f"Refusing to write merged safetensors to symlink: {out_path}")
+    if out_path.exists() and out_path.is_dir():
+        raise ValueError(f"Output path is a directory, expected file path: {out_path}")
+    if not overwrite and out_path.exists():
+        raise FileExistsError(
+            f"Output safetensors already exists: {out_path}; pass overwrite=True to replace."
+        )
+
+    header: dict[str, Any] = {"__metadata__": {str(k): str(v) for k, v in metadata.items()}}
+    # Each span: (part_idx, file_offset, nbytes)
+    spans: list[tuple[int, int, int]] = []
+    out_cursor = 0
+
+    opened_internal_fds: list[int] = []
+    pinned_readers: list[_PinnedSafeTensorsReader] = []
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    use_pinned = _SUPPORTS_PREAD and (pinned_part_fds is not None or True)
+
+    try:
+        if use_pinned:
+            fd_pairs: list[tuple[int, Optional[tuple[int, int, int, int, int]]]] = []
+            if pinned_part_fds is not None:
+                if len(pinned_part_fds) != len(part_paths):
+                    raise ValueError(
+                        f"pinned_part_fds length ({len(pinned_part_fds)}) != part_paths length ({len(part_paths)})"
+                    )
+                for fd_p, st_p in pinned_part_fds:
+                    fd_pairs.append((int(fd_p), st_p))
+            else:
+                for part in part_paths:
+                    fd_i = os.open(str(part), os.O_RDONLY | nofollow)
+                    try:
+                        st_i = os.fstat(fd_i)
+                        if not stat.S_ISREG(st_i.st_mode):
+                            raise ValueError(f"Safetensors part is not a regular file: {part}")
+                    except BaseException:
+                        os.close(fd_i)
+                        raise
+                    opened_internal_fds.append(fd_i)
+                    fd_pairs.append((fd_i, _stat_identity(st_i)))
+
+            for part_idx, (fd_p, st_p) in enumerate(fd_pairs):
+                reader = _PinnedSafeTensorsReader(fd_p, expected_stat=st_p)
+                pinned_readers.append(reader)
+                entries = [(k, reader.get_meta(k)) for k in reader.keys()]
+                entries.sort(key=lambda kv: kv[1][2])
+                for key, (dt_name, shape, s0, s1) in entries:
+                    if key in header:
+                        raise ValueError(f"Duplicate tensor key during streaming safetensors merge: {key!r}")
+                    nbytes = s1 - s0
+                    header[key] = {
+                        "dtype": dt_name,
+                        "shape": list(shape),
+                        "data_offsets": [out_cursor, out_cursor + nbytes],
+                    }
+                    spans.append((part_idx, reader.data_base + s0, nbytes))
+                    out_cursor += nbytes
+        else:
+            for part_idx, part in enumerate(part_paths):
+                part_size = part.stat().st_size
+                with open(part, "rb") as fh:
+                    hdr_len_raw = fh.read(8)
+                    if len(hdr_len_raw) != 8:
+                        raise ValueError(f"Corrupt safetensors part file (truncated length): {part}")
+                    hdr_len = struct.unpack("<Q", hdr_len_raw)[0]
+                    if hdr_len <= 0 or hdr_len > _MAX_SAFETENSORS_HEADER_BYTES or 8 + hdr_len > part_size:
+                        raise ValueError(
+                            f"Invalid safetensors header length {hdr_len} in {part} (size={part_size})"
+                        )
+                    part_hdr = _parse_json_no_duplicates(fh.read(hdr_len).decode("utf-8"))
+                    if not isinstance(part_hdr, dict):
+                        raise ValueError(f"Corrupt safetensors header in {part}")
+                    data_base = 8 + hdr_len
+                data_limit = part_size - data_base
+                raw_entries = [(k, v) for k, v in part_hdr.items() if k != "__metadata__"]
+                validated: list[tuple[str, str, list[int], int, int]] = []
+                for key, info in raw_entries:
+                    if not isinstance(info, dict):
+                        raise ValueError(f"Corrupt safetensors metadata for {key!r} in {part}")
+                    dt_name = info.get("dtype")
+                    if dt_name not in _ST_DTYPE_TO_TORCH:
+                        raise ValueError(f"Unsupported safetensors dtype {dt_name!r} for {key!r} in {part}")
+                    raw_shape = info.get("shape")
+                    if not isinstance(raw_shape, list):
+                        raise ValueError(f"Invalid safetensors shape for {key!r} in {part}")
+                    shape = [require_strict_int(d, f"{key}.shape[{i}]", min_val=0) for i, d in enumerate(raw_shape)]
+                    offsets = info.get("data_offsets")
+                    if not isinstance(offsets, list) or len(offsets) != 2:
+                        raise ValueError(f"Invalid safetensors data_offsets for {key!r} in {part}")
+                    s0 = require_strict_int(offsets[0], f"{key}.data_offsets[0]", min_val=0)
+                    s1 = require_strict_int(offsets[1], f"{key}.data_offsets[1]", min_val=s0, max_val=data_limit)
+                    exp_nb = int(math.prod(shape)) * int(_ST_DTYPE_TO_TORCH[dt_name].itemsize)
+                    if (s1 - s0) != exp_nb:
+                        raise ValueError(f"Safetensors byte span mismatch for {key!r} in {part}: {s1 - s0} != {exp_nb}")
+                    validated.append((key, str(dt_name), shape, s0, s1))
+                validated.sort(key=lambda item: (item[3], item[4]))
+                prev_end = 0
+                for key, dt_name, shape, s0, s1 in validated:
+                    if s0 < prev_end:
+                        raise ValueError(f"Overlapping safetensors spans in {part} near {key!r}")
+                    prev_end = s1
+                    if key in header:
+                        raise ValueError(f"Duplicate tensor key during streaming safetensors merge: {key!r}")
+                    nbytes = s1 - s0
+                    header[key] = {
+                        "dtype": dt_name,
+                        "shape": shape,
+                        "data_offsets": [out_cursor, out_cursor + nbytes],
+                    }
+                    spans.append((part_idx, data_base + s0, nbytes))
+                    out_cursor += nbytes
+
+        header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        pad = (-len(header_bytes)) % 8
+        if pad:
+            header_bytes += b" " * pad
+        hdr_prefix = struct.pack("<Q", len(header_bytes))
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            dir=str(out_path.parent),
+            prefix=f".{out_path.name}.tmp-",
+            suffix=".safetensors",
+        )
+        tmp_path = Path(tmp_name)
+        buf_size = 8 << 20
+        hasher = hashlib.sha256()
+        try:
+            with os.fdopen(tmp_fd, "wb") as out_fh:
+                tmp_fd = -1
+                out_fh.write(hdr_prefix)
+                hasher.update(hdr_prefix)
+                out_fh.write(header_bytes)
+                hasher.update(header_bytes)
+
+                if use_pinned:
+                    for part_idx, file_off, rem in spans:
+                        reader = pinned_readers[part_idx]
+                        off = file_off
+                        left = rem
+                        while left > 0:
+                            chunk = os.pread(reader.fd, min(buf_size, left), off)
+                            if not chunk:
+                                raise EOFError(
+                                    f"Unexpected short read streaming pinned part {part_paths[part_idx]} "
+                                    f"(remaining {left} of {rem} bytes)"
+                                )
+                            out_fh.write(chunk)
+                            hasher.update(chunk)
+                            off += len(chunk)
+                            left -= len(chunk)
+                    for reader in pinned_readers:
+                        reader.verify_unchanged()
+                else:
+                    idx = 0
+                    while idx < len(spans):
+                        p_idx = spans[idx][0]
+                        part = part_paths[p_idx]
+                        with open(part, "rb") as in_fh:
+                            while idx < len(spans) and spans[idx][0] == p_idx:
+                                _, file_off, rem = spans[idx]
+                                in_fh.seek(file_off)
+                                while rem > 0:
+                                    chunk = in_fh.read(min(buf_size, rem))
+                                    if not chunk:
+                                        raise IOError(f"Unexpected EOF streaming {part}")
+                                    out_fh.write(chunk)
+                                    hasher.update(chunk)
+                                    rem -= len(chunk)
+                                idx += 1
+                out_fh.flush()
+                try:
+                    os.fsync(out_fh.fileno())
+                except OSError:
+                    pass
+
+            # Validate the completed temporary safetensors file header strictly before publication!
+            expected_tensor_count = len(header) - 1
+            if _SUPPORTS_PREAD:
+                vfd = os.open(str(tmp_path), os.O_RDONLY | nofollow)
+                try:
+                    v_reader = _PinnedSafeTensorsReader(vfd)
+                    if len(v_reader.keys()) != expected_tensor_count:
+                        raise RuntimeError(
+                            f"Merged safetensors temp file key count mismatch: "
+                            f"{len(v_reader.keys())} != {expected_tensor_count}"
+                        )
+                finally:
+                    os.close(vfd)
+            else:
+                with safe_open(str(tmp_path), framework="pt", device="cpu") as v_fh:
+                    if len(list(v_fh.keys())) != expected_tensor_count:
+                        raise RuntimeError("Merged safetensors temp file key count mismatch")
+
+            _publish_temp_file_atomic(tmp_path, out_path, overwrite=overwrite)
+            return hasher.hexdigest()
+        except BaseException:
+            if tmp_fd >= 0:
+                try:
+                    os.close(tmp_fd)
+                except OSError:
+                    pass
+            tmp_path.unlink(missing_ok=True)
+            raise
+    finally:
+        for fd_i in opened_internal_fds:
+            try:
+                os.close(fd_i)
+            except OSError:
+                pass
+
+
+def merge_sharded_to_single_safetensors(
+    checkpoint_dir: str | Path,
+    output_file: str | Path,
+    *,
+    overwrite: bool = False,
+    verify_hashes: bool = False,
+    write_sha256_sidecar: bool = False,
+) -> dict[str, Any]:
+    """Merge a verified sharded MAGI-2 FITQ 2.0 directory into ONE unified `.safetensors` file using O(1) RAM.
+
+    Acquires a shared source checkpoint lock + exclusive destination lock, pins all source shards via
+    `O_NOFOLLOW` + `S_ISREG`, verifies manifest/hashes and copies bytes strictly through those pinned
+    descriptors (immune to pathname replacement), validates the completed temporary file, and publishes
+    atomically with no-clobber semantics when `overwrite=False`.
+    """
+    from .nvme_streamer import _SUPPORTS_DIRFD_OPEN, _SUPPORTS_PREAD, _stat_identity
+
+    src_dir = Path(checkpoint_dir)
+    if not src_dir.is_dir():
+        raise FileNotFoundError(f"Source checkpoint directory does not exist: {src_dir}")
+    src_dir_res = src_dir.resolve()
+
+    out_path = Path(output_file)
+    if out_path.is_symlink():
+        raise ValueError(f"Refusing to write unified safetensors to symlink: {out_path}")
+    if out_path.exists():
+        if out_path.is_dir():
+            raise ValueError(f"Output path is a directory, expected file path: {out_path}")
+        if not overwrite:
+            raise FileExistsError(
+                f"Unified safetensors output already exists: {out_path}; pass overwrite=True to replace."
+            )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_res = out_path.parent.resolve() / out_path.name
+    src_lock_path = src_dir_res.parent / f".{src_dir_res.name}.publish.lock"
+    if out_res == src_dir_res or out_res == src_lock_path:
+        raise ValueError(f"Refusing to overwrite source checkpoint path or lock file: {out_path}")
+    try:
+        out_res.relative_to(src_dir_res)
+        raise ValueError(
+            f"Refusing to write unified safetensors inside source checkpoint directory {src_dir_res}: {out_path}"
+        )
+    except ValueError as exc:
+        if "Refusing to write" in str(exc):
+            raise
+
+    sidecar_path = Path(f"{out_path}.sha256")
+    if write_sha256_sidecar:
+        if sidecar_path.is_symlink() or (sidecar_path.exists() and sidecar_path.is_dir()):
+            raise ValueError(f"Invalid SHA-256 sidecar path: {sidecar_path}")
+        if sidecar_path.exists() and not overwrite:
+            raise FileExistsError(
+                f"SHA-256 sidecar already exists: {sidecar_path}; pass overwrite=True to replace."
+            )
+
+    src_lock_fd: Optional[int] = None
+    dst_lock_fd: Optional[int] = None
+    dir_fd: Optional[int] = None
+    core_fd: Optional[int] = None
+    moe_fds: dict[int, int] = {}
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    use_pinned = _SUPPORTS_PREAD
+    use_dirfd = _SUPPORTS_DIRFD_OPEN and use_pinned
+
+    def _open_reg(name_or_path: str | Path, *, parent_dir_fd: Optional[int] = None) -> tuple[int, tuple[int, int, int, int, int]]:
+        fd = (
+            os.open(str(name_or_path), os.O_RDONLY | nofollow, dir_fd=parent_dir_fd)
+            if parent_dir_fd is not None
+            else os.open(str(name_or_path), os.O_RDONLY | nofollow)
+        )
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Checkpoint shard is not a regular file: {name_or_path}")
+            return fd, _stat_identity(st)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    try:
+        src_lock_fd = acquire_checkpoint_lock(src_dir_res, exclusive=False)
+        dst_lock_fd = acquire_checkpoint_lock(out_res, exclusive=True)
+
+        core_stat: Optional[tuple[int, int, int, int, int]] = None
+        moe_stats: dict[int, tuple[int, int, int, int, int]] = {}
+
+        if use_dirfd:
+            dir_fd = os.open(str(src_dir_res), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                mfd_j = os.open(MANIFEST_NAME, os.O_RDONLY | nofollow, dir_fd=dir_fd)
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(f"Missing {MANIFEST_NAME} in {src_dir}") from exc
+            try:
+                manifest_doc = json.loads(read_fd_bytes(mfd_j).decode("utf-8"))
+            finally:
+                os.close(mfd_j)
+            if not isinstance(manifest_doc, dict) or "model_config" not in manifest_doc:
+                raise ValueError(f"Malformed {MANIFEST_NAME} in {src_dir}")
+            cfg = config_from_dict(manifest_doc["model_config"])
+            core_fd, core_stat = _open_reg(CORE_SHARD_NAME, parent_dir_fd=dir_fd)
+            if cfg.moe.enabled and cfg.moe.moe_layers:
+                for l_idx in cfg.moe.moe_layers:
+                    li = int(l_idx)
+                    mfd, mst = _open_reg(moe_shard_name(li), parent_dir_fd=dir_fd)
+                    moe_fds[li] = mfd
+                    moe_stats[li] = mst
+            os.close(dir_fd)
+            dir_fd = None
+        else:
+            man_path = src_dir / MANIFEST_NAME
+            if not man_path.is_file() or man_path.is_symlink():
+                raise FileNotFoundError(f"Missing {MANIFEST_NAME} in {src_dir}")
+            manifest_doc = json.loads(man_path.read_text(encoding="utf-8"))
+            if not isinstance(manifest_doc, dict) or "model_config" not in manifest_doc:
+                raise ValueError(f"Malformed {MANIFEST_NAME} in {src_dir}")
+            cfg = config_from_dict(manifest_doc["model_config"])
+            if use_pinned:
+                core_fd, core_stat = _open_reg(src_dir_res / CORE_SHARD_NAME)
+                if cfg.moe.enabled and cfg.moe.moe_layers:
+                    for l_idx in cfg.moe.moe_layers:
+                        li = int(l_idx)
+                        mfd, mst = _open_reg(src_dir_res / moe_shard_name(li))
+                        moe_fds[li] = mfd
+                        moe_stats[li] = mst
+
+        rep = verify_manifest(
+            src_dir,
+            verify_hashes=verify_hashes,
+            manifest_doc=manifest_doc,
+            pinned_core_fd=core_fd,
+            pinned_moe_fds=moe_fds if use_pinned else None,
+            require_pinned=use_pinned,
+        )
+        if not rep["ok"]:
+            raise ValueError(f"Refusing to merge invalid sharded checkpoint {src_dir}: {rep['errors']}")
+
+        core_path = Path(rep["verified_core_path"])
+        moe_paths = {int(k): Path(v) for k, v in rep["verified_moe_paths"].items()}
+        sorted_moe_layers = sorted(moe_paths)
+        part_paths = [core_path] + [moe_paths[l_idx] for l_idx in sorted_moe_layers]
+        pinned_parts = None
+        if use_pinned:
+            assert core_fd is not None and core_stat is not None
+            pinned_parts = [(core_fd, core_stat)] + [(moe_fds[l_idx], moe_stats[l_idx]) for l_idx in sorted_moe_layers]
+
+        quant_summary = manifest_doc.get("quant_summary")
+        if not isinstance(quant_summary, dict):
+            quant_summary = {}
+
+        metadata = {
+            "format": FORMAT_VERSION,
+            "layout": UNIFIED_SINGLE_FILE_LAYOUT,
+            "variant": cfg.variant,
+            "model_config": json.dumps(cfg.to_dict(), sort_keys=True, separators=(",", ":")),
+            "quant_summary": json.dumps(quant_summary, sort_keys=True, separators=(",", ":")),
+        }
+        out_sha256 = _merge_safetensors_streaming(
+            part_paths,
+            out_path,
+            metadata=metadata,
+            pinned_part_fds=pinned_parts,
+            overwrite=overwrite,
+        )
+
+        sidecar_written: Optional[str] = None
+        if write_sha256_sidecar:
+            s_fd, s_tmp = tempfile.mkstemp(dir=str(sidecar_path.parent), prefix=f".{sidecar_path.name}.tmp-")
+            s_tmp_path = Path(s_tmp)
+            try:
+                with os.fdopen(s_fd, "w", encoding="utf-8") as sfh:
+                    s_fd = -1
+                    sfh.write(f"{out_sha256}  {out_path.name}\n")
+                    sfh.flush()
+                _publish_temp_file_atomic(s_tmp_path, sidecar_path, overwrite=overwrite)
+                sidecar_written = str(sidecar_path)
+            except BaseException:
+                if s_fd >= 0:
+                    try:
+                        os.close(s_fd)
+                    except OSError:
+                        pass
+                s_tmp_path.unlink(missing_ok=True)
+                raise
+
+        out_doc: dict[str, Any] = {
+            "output_file": str(out_path),
+            "variant": cfg.variant,
+            "format": FORMAT_VERSION,
+            "layout": UNIFIED_SINGLE_FILE_LAYOUT,
+            "num_parts": len(part_paths),
+            "num_moe_shards": len(moe_paths),
+            "bytes": int(out_path.stat().st_size),
+            "sha256": out_sha256,
+        }
+        if sidecar_written is not None:
+            out_doc["sha256_file"] = sidecar_written
+        return out_doc
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+        if core_fd is not None:
+            try:
+                os.close(core_fd)
+            except OSError:
+                pass
+        for fd_m in moe_fds.values():
+            try:
+                os.close(fd_m)
+            except OSError:
+                pass
+        release_checkpoint_lock(dst_lock_fd)
+        release_checkpoint_lock(src_lock_fd)

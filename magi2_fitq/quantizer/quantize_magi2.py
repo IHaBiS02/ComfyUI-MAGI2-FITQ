@@ -19,7 +19,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Literal, Mapping, Optional, Sequence
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence
 import uuid
 
 from safetensors import safe_open
@@ -28,12 +28,15 @@ import torch
 
 from ..config import Magi2Config, config_from_dict, load_config_from_dir
 from ..fitq_interop import FitqInterop, get_fitq_interop
+from ..kernels.triton_grouped_int8 import route_head_tokens
 from ..loader.format import (
     CORE_SHARD_NAME,
     FORMAT_VERSION,
     MANIFEST_NAME,
     _encode_json_u8,
+    _merge_safetensors_streaming,
     acquire_checkpoint_lock,
+    merge_sharded_to_single_safetensors,
     moe_shard_name,
     read_fd_bytes,
     release_checkpoint_lock,
@@ -54,12 +57,13 @@ from ..loader.key_mapper import (
 from ..loader.model_loader import _attach_fitq2_linear, validate_checkpoint_structure
 from ..model.attention import validate_local_attn_spec
 from ..model.dit import Magi2PreAdapter, Magi2Transformer, Magi2TransformerLayer, build_local_attn_spec_for_config
-from ..model.mhc import VIDEO, ForwardContext
+from ..model.mhc import VIDEO, ForwardContext, swiglu7_pair
 from .calib_flow import Block0CalibrationSample, DEFAULT_CALIB_SIGMAS, build_flow_matching_block0_samples
 from .gptaq_driver import (
     _infer_layer_dtype,
     _move_layer_core_to_device,
     _prewarm_fitq_cuda_runtime,
+    _syrk_f64_cpu,
     capture_layer_inputs,
     compute_linear_hessian_only,
     compute_linear_stats_from_pairs,
@@ -71,6 +75,7 @@ from .head_ldlq import (
     resolve_encoder_device,
     resolve_encoder_devices,
     select_rot_in,
+    shrink_single_expert_hessian,
 )
 from .sensitivity_bpw import (
     load_code_map_json,
@@ -305,11 +310,13 @@ def estimate_quantized_plan(
         + max(core_hessian_peak_bytes, n_workers * max(w13_hessian_1exp_bytes, w2_hessian_1exp_bytes, w2_fast_bank_bytes))
         + (256 << 20)
     )
-    # Sequence-dependent compute-device scratch for one calibration sample of length `s_toks`:
+    # Sequence-dependent compute-device scratch for one calibration sample of length `s_toks`
+    # (includes chunked 4096-row Dense MLP FP32 SwiGLU7 temporaries):
     qkv_width = (config.num_heads_q + 2 * config.num_heads_kv) * config.head_dim
     sample_act_dev_bytes = (
         2 * s_toks * config.adapter_width * 2  # input + post-attention hidden in BF16
         + s_toks * qkv_width * 2               # attention QKV
+        + min(s_toks, 4096) * int(config.intermediate_size) * 24  # chunked dense SwiGLU7 FP32 scratch
         + (s_toks * config.moe_input_width * 2 if moe_layers else 0)
     )
     per_sample_device_bytes = (
@@ -959,77 +966,6 @@ def _validate_calib_samples_for_config(
                 )
 
 
-def _merge_safetensors_streaming(
-    part_paths: list[Path],
-    out_path: Path,
-    metadata: dict[str, str],
-) -> None:
-    """Merge per-layer safetensors parts into a single safetensors file using O(1) RAM (8 MiB stream buffer)."""
-    header: dict[str, Any] = {"__metadata__": {str(k): str(v) for k, v in metadata.items()}}
-    spans: list[tuple[Path, int, int]] = []
-    out_cursor = 0
-
-    for part in part_paths:
-        part_size = part.stat().st_size
-        with open(part, "rb") as fh:
-            hdr_len_raw = fh.read(8)
-            if len(hdr_len_raw) != 8:
-                raise ValueError(f"Corrupt safetensors part file (truncated length): {part}")
-            hdr_len = struct.unpack("<Q", hdr_len_raw)[0]
-            if hdr_len > part_size - 8:
-                raise ValueError(f"Corrupt safetensors part file (header exceeds file size): {part}")
-            part_hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
-            data_base = 8 + hdr_len
-        entries = [(k, v) for k, v in part_hdr.items() if k != "__metadata__"]
-        entries.sort(key=lambda kv: int(kv[1]["data_offsets"][0]))
-        prev_end = 0
-        for key, info in entries:
-            if key in header:
-                raise ValueError(f"Duplicate core tensor key during streaming assembly: {key!r}")
-            s0, s1 = int(info["data_offsets"][0]), int(info["data_offsets"][1])
-            nbytes = s1 - s0
-            if s0 < prev_end or nbytes < 0 or data_base + s1 > part_size:
-                raise ValueError(f"Invalid tensor byte range [{s0}, {s1}] for {key!r} in {part}")
-            prev_end = s1
-            header[key] = {
-                "dtype": info["dtype"],
-                "shape": info["shape"],
-                "data_offsets": [out_cursor, out_cursor + nbytes],
-            }
-            spans.append((part, data_base + s0, nbytes))
-            out_cursor += nbytes
-
-    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
-    pad = (-len(header_bytes)) % 8
-    if pad:
-        header_bytes += b" " * pad
-
-    tmp_out = out_path.with_suffix(".safetensors.tmp")
-    buf_size = 8 << 20
-    try:
-        with open(tmp_out, "wb") as out_fh:
-            out_fh.write(struct.pack("<Q", len(header_bytes)))
-            out_fh.write(header_bytes)
-            idx = 0
-            while idx < len(spans):
-                part = spans[idx][0]
-                with open(part, "rb") as in_fh:
-                    while idx < len(spans) and spans[idx][0] == part:
-                        _, file_off, rem = spans[idx]
-                        in_fh.seek(file_off)
-                        while rem > 0:
-                            chunk = in_fh.read(min(buf_size, rem))
-                            if not chunk:
-                                raise IOError(f"Unexpected EOF streaming {part}")
-                            out_fh.write(chunk)
-                            rem -= len(chunk)
-                        idx += 1
-        os.replace(tmp_out, out_path)
-    except BaseException:
-        tmp_out.unlink(missing_ok=True)
-        raise
-
-
 def _preflight_source_schema(wmap: Mapping[str, Path], config: Magi2Config) -> dict[str, str]:
     """Validate source safetensors header shapes & dtypes against `meta` model; return canonical core dtype map."""
     by_shard: dict[Path, list[str]] = defaultdict(list)
@@ -1314,7 +1250,7 @@ def _quantize_and_record_core_linear(
 @torch.no_grad()
 def quantize_magi2_checkpoint(
     source_dir: str | Path,
-    output_dir: str | Path,
+    output_dir: str | Path | None = None,
     *,
     preset_name: PresetName = "balanced",
     expert_code: Optional[str] = None,
@@ -1335,6 +1271,10 @@ def quantize_magi2_checkpoint(
     overwrite: bool = False,
     keep_backup: bool = False,
     dry_run: bool = False,
+    probe_only: bool = False,
+    on_moe_shard_written: Optional[Callable[[int, Path, dict[str, Any]], None]] = None,
+    on_before_publish: Optional[Callable[[Path], None]] = None,
+    on_abort: Optional[Callable[[], None]] = None,
     _allow_cpu_encoder: bool = False,
     interop: Optional[FitqInterop] = None,
 ) -> dict[str, Any]:
@@ -1345,12 +1285,16 @@ def quantize_magi2_checkpoint(
       during quantization, and requires `overwrite=True` on exclusively-owned MAGI2-FITQ checkpoints.
     - Explicitly rejects `compute_device='cpu'` before creating output directories (only `--dry-run`
       planning runs on CPU; trellis encoding requires SM80+ CUDA).
-    - Preflights full source safetensors header shapes/dtypes before encoding, serializes core layers
-      incrementally via streaming merge, verifies SHA-256 + complete meta-model structural
-      compatibility on the staging directory, and publishes with interruption-safe rollback.
+    - When `probe_only=True`, requires `save_sensitivity_path`, does NOT create/touch `output_dir`,
+      skips full multi-expert encoding, and runs fast 2-point sensitivity probing (expert 0 per head +
+      selected core linears) before atomically saving the solver-compatible sensitivity JSON.
     """
     src = Path(source_dir)
-    dst = Path(output_dir)
+    if probe_only and save_sensitivity_path is None:
+        raise ValueError("probe_only=True requires save_sensitivity_path to be specified")
+    if not dry_run and not probe_only and output_dir is None:
+        raise ValueError("output_dir is required unless dry_run=True or probe_only=True")
+    dst = Path(output_dir) if output_dir is not None else (src.parent / f"{src.name}-fitq2")
     interop = interop or get_fitq_interop()
     if rot_in_max < 1 or rot_in_max > 4096:
         raise ValueError(f"rot_in_max must be in [1, 4096], got {rot_in_max}")
@@ -1384,8 +1328,9 @@ def quantize_magi2_checkpoint(
     if dry_run:
         return {"dry_run": True, "plan": plan}
 
-    # Validate destination safety, calibration sample contract & CPU encoder guard BEFORE creating any directory.
-    _validate_output_destination(src, dst, overwrite=overwrite)
+    # Validate destination safety (skipped in probe_only mode!), auxiliary output, calibration & CPU guard.
+    if not probe_only:
+        _validate_output_destination(src, dst, overwrite=overwrite)
     if save_sensitivity_path is not None:
         _validate_auxiliary_output_path(src, Path(save_sensitivity_path), overwrite=overwrite, label="save_sensitivity_path")
     if calib_samples is not None:
@@ -1395,7 +1340,7 @@ def quantize_magi2_checkpoint(
     )
     enc_dev = enc_devices[0] if enc_devices else None
     exec_dev = enc_dev if enc_dev is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if len(enc_devices) > 1:
+    if len(enc_devices) > 1 and not probe_only:
         logging.info(
             "Multi-GPU MoE head parallelism enabled across %d GPUs: %s",
             len(enc_devices),
@@ -1427,6 +1372,7 @@ def quantize_magi2_checkpoint(
 
     wmap = _read_hf_weight_map(src)
     source_core_dtypes = _preflight_source_schema(wmap, config)
+    resolved_workers = max(1, len(enc_devices))
     plan = estimate_quantized_plan(
         config,
         preset_name,
@@ -1434,9 +1380,341 @@ def quantize_magi2_checkpoint(
         calib_tokens=plan_calib_tokens,
         max_sample_tokens=plan_max_sample,
         rot_in_max=rot_in_max,
+        num_workers=resolved_workers,
         source_dtypes=source_core_dtypes,
         interop=interop,
     )
+
+    if probe_only:
+        assert save_sensitivity_path is not None and sensitivity_stats is not None
+        started_probe = time.perf_counter()
+        by_layer_p: dict[int, list[str]] = defaultdict(list)
+        non_layer_keys_p: list[str] = []
+        for k in sorted(wmap.keys()):
+            l_idx, _ = parse_layer_key(k)
+            if l_idx is None:
+                non_layer_keys_p.append(k)
+            else:
+                by_layer_p[l_idx].append(k)
+
+        samples_fp_p: Optional[list[Block0CalibrationSample]] = None
+        if calib_samples is not None:
+            samples_fp_p = list(calib_samples)
+        elif calib_samples_path is not None:
+            raw_nl = _load_keys_subset(wmap, non_layer_keys_p)
+            canon_nl = canonicalize_core_layer_state_dict(raw_nl, config.variant)
+            del raw_nl
+            samples_fp_p = _load_calibration_bundle(Path(calib_samples_path), config, canon_nl, device=exec_dev)
+            del canon_nl
+        if samples_fp_p:
+            _validate_calib_samples_for_config(samples_fp_p, config)
+            plan = estimate_quantized_plan(
+                config,
+                preset_name,
+                expert_code_override=expert_code,
+                calib_tokens=sum(int(s.hidden.shape[0]) for s in samples_fp_p),
+                max_sample_tokens=max(int(s.hidden.shape[0]) for s in samples_fp_p),
+                rot_in_max=rot_in_max,
+                num_workers=resolved_workers,
+                source_dtypes=source_core_dtypes,
+                interop=interop,
+            )
+
+        use_calib_p = samples_fp_p is not None and len(samples_fp_p) > 0
+        probe_mode = "probe_teacher_routed" if use_calib_p else "probe_rtn"
+        probe_approx = "bf16_teacher_routed_top_expert" if use_calib_p else "unweighted_expert0_rtn"
+        probe_dev = enc_dev or exec_dev
+
+        for l_idx in range(config.num_layers):
+            layer_t0 = time.perf_counter()
+            l_keys = by_layer_p.get(l_idx, [])
+            core_keys = [k for k in l_keys if not is_routed_expert_key(k)]
+            is_moe_layer = bool(config.moe.enabled and l_idx in config.moe.moe_layers)
+
+            raw_core = _load_keys_subset(wmap, core_keys)
+            canon_core = canonicalize_core_layer_state_dict(raw_core, config.variant)
+            del raw_core
+
+            prefix_l = f"block.layers.{l_idx}."
+            selected_p: dict[str, tuple[str, torch.Tensor]] = {}
+            for ck, tensor in canon_core.items():
+                sel = select_core_linear_code(ck, tuple(tensor.shape), config, preset, code_map=resolved_code_map)
+                if sel is not None:
+                    local_mod = ck[len(prefix_l) : -len(".weight")]
+                    selected_p[local_mod] = (ck, tensor)
+
+            if use_calib_p:
+                assert samples_fp_p is not None
+                layer_mod = _load_single_layer_core_strict(config, l_idx, canon_core, dtype=torch.bfloat16)
+                head_loader_p = (
+                    (lambda h_idx, _l=l_idx: extract_canonical_head_experts_from_weight_map(wmap, _l, h_idx, config))
+                    if is_moe_layer
+                    else None
+                )
+                cap_fp, y_fp_true, moe_in_fp_list, _merge_in_fp_list = capture_layer_inputs(
+                    layer_mod, samples_fp_p, set(selected_p.keys()), device=exec_dev, head_loader_fn=head_loader_p
+                )
+                for local_mod in sorted(selected_p.keys()):
+                    ck, tensor = selected_p[local_mod]
+                    h_mat = compute_linear_hessian_only(cap_fp.pop(local_mod), device=exec_dev)
+                    sensitivity_stats[ck] = probe_core_linear_sensitivity(
+                        tensor, h_mat, rot_in_max=rot_in_max, device=probe_dev, interop=interop
+                    )
+                    del h_mat
+
+                if is_moe_layer:
+                    moe_mod = layer_mod.mlp.moe_mlp
+                    h_cnt = config.moe.num_heads
+                    e_cnt = config.moe.num_experts
+                    d_head = config.moe_d_head
+                    d_exp = config.moe.expert_intermediate_size
+                    comp_dt = _infer_layer_dtype(layer_mod)
+                    rw_all = moe_mod.router.weight.detach().to(device=exec_dev).view(h_cnt, e_cnt, d_head)
+                    eb_all = moe_mod.router.expert_bias.detach().to(device=exec_dev).view(h_cnt, e_cnt)
+
+                    sens_w13_w: list[torch.Tensor] = []
+                    sens_w13_h: list[Optional[torch.Tensor]] = []
+                    sens_w2_w: list[torch.Tensor] = []
+                    sens_w2_h: list[Optional[torch.Tensor]] = []
+                    for h_idx in range(h_cnt):
+                        xh_list = [mi.view(-1, h_cnt, d_head)[:, h_idx] for mi in moe_in_fp_list]
+                        # Route through production `route_head_tokens` to find highest-traffic representative
+                        # expert `top_e` and compute exact shrunk routed Hessians (matching `gptaq_driver.py`!).
+                        h_head_sum = torch.zeros((d_head, d_head), dtype=torch.float64)
+                        head_tokens = 0
+                        counts = torch.zeros((e_cnt,), dtype=torch.int64)
+                        routed_per_sample: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+                        for xh in xh_list:
+                            xh_dev = xh.to(device=exec_dev, dtype=comp_dt)
+                            h_head_sum.add_(_syrk_f64_cpu(xh_dev, device=exec_dev))
+                            head_tokens += int(xh_dev.shape[0])
+                            g_ids, _probs, offs = route_head_tokens(
+                                xh_dev,
+                                rw_all[h_idx],
+                                eb_all[h_idx],
+                                top_k=moe_mod.top_k,
+                                route_scale=moe_mod.route_scale,
+                                score_func=moe_mod.score_func,
+                                route_norm=moe_mod.route_norm,
+                                norm_eps=moe_mod.norm_eps,
+                            )
+                            counts.add_(offs.diff().detach().cpu().to(torch.int64))
+                            routed_per_sample.append((xh, g_ids.detach().cpu(), offs.detach().cpu()))
+                            del xh_dev, g_ids, _probs, offs
+
+                        top_e = int(torch.argmax(counts).item()) if int(counts.sum().item()) > 0 else 0
+                        top_cnt = int(counts[top_e].item())
+                        h_e_sum = torch.zeros((d_head, d_head), dtype=torch.float64)
+                        routed_x_chunks: list[torch.Tensor] = []
+                        for xh, g_ids_c, offs_c in routed_per_sample:
+                            st_e = int(offs_c[top_e].item())
+                            en_e = int(offs_c[top_e + 1].item())
+                            if en_e > st_e:
+                                idx_e = g_ids_c[st_e:en_e].long()
+                                x_sel = xh.index_select(0, idx_e)
+                                routed_x_chunks.append(x_sel)
+                                h_e_sum.add_(_syrk_f64_cpu(x_sel.to(device=exec_dev, dtype=comp_dt), device=exec_dev))
+                        h_head_norm = (
+                            h_head_sum / float(head_tokens)
+                            if head_tokens > 0
+                            else torch.eye(d_head, dtype=torch.float64)
+                        )
+                        h13_mat, _ = shrink_single_expert_hessian(
+                            h_e_sum if top_cnt > 0 else None,
+                            None,
+                            float(top_cnt),
+                            h_head_norm,
+                            min_tokens=min_tokens_shrink,
+                        )
+                        del h_head_sum, h_head_norm, h_e_sum, routed_per_sample
+
+                        w13_h, w2_h = extract_canonical_head_experts_from_weight_map(wmap, l_idx, h_idx, config)
+                        w13_rep = w13_h[top_e].detach().cpu().clone()
+                        w2_rep = w2_h[top_e].detach().cpu().clone()
+                        del w13_h, w2_h
+
+                        h2_mat: Optional[torch.Tensor] = None
+                        if gptaq_w2 == "full":
+                            w13_rep_dev = w13_rep.to(device=exec_dev, dtype=comp_dt)
+                            h2_e_sum = torch.zeros((d_exp, d_exp), dtype=torch.float64)
+                            h2_head_sum = torch.zeros((d_exp, d_exp), dtype=torch.float64)
+                            h2_head_tokens = 0
+                            for x_sel in routed_x_chunks:
+                                for r0 in range(0, int(x_sel.shape[0]), 2048):
+                                    r1 = min(r0 + 2048, int(x_sel.shape[0]))
+                                    xb = x_sel[r0:r1].to(device=exec_dev, dtype=comp_dt)
+                                    gu = torch.matmul(xb, w13_rep_dev.t())
+                                    g_p, u_p = gu.chunk(2, dim=-1)
+                                    act = swiglu7_pair(
+                                        g_p,
+                                        u_p,
+                                        alpha=config.swiglu_alpha,
+                                        limit=config.swiglu_limit,
+                                        bias=config.swiglu_bias,
+                                    ).to(comp_dt)
+                                    h2_e_sum.add_(_syrk_f64_cpu(act, device=exec_dev))
+                                    del xb, gu, g_p, u_p, act
+                            for xh in xh_list:
+                                for r0 in range(0, int(xh.shape[0]), 2048):
+                                    r1 = min(r0 + 2048, int(xh.shape[0]))
+                                    xb = xh[r0:r1].to(device=exec_dev, dtype=comp_dt)
+                                    gu = torch.matmul(xb, w13_rep_dev.t())
+                                    g_p, u_p = gu.chunk(2, dim=-1)
+                                    act = swiglu7_pair(
+                                        g_p,
+                                        u_p,
+                                        alpha=config.swiglu_alpha,
+                                        limit=config.swiglu_limit,
+                                        bias=config.swiglu_bias,
+                                    ).to(comp_dt)
+                                    h2_head_sum.add_(_syrk_f64_cpu(act, device=exec_dev))
+                                    h2_head_tokens += int(act.shape[0])
+                                    del xb, gu, g_p, u_p, act
+                            del w13_rep_dev
+                            h2_head_norm = (
+                                h2_head_sum / float(h2_head_tokens)
+                                if h2_head_tokens > 0
+                                else torch.eye(d_exp, dtype=torch.float64)
+                            )
+                            h2_mat, _ = shrink_single_expert_hessian(
+                                h2_e_sum if top_cnt > 0 else None,
+                                None,
+                                float(top_cnt),
+                                h2_head_norm,
+                                min_tokens=min_tokens_shrink,
+                            )
+                            del h2_e_sum, h2_head_sum, h2_head_norm
+                        del routed_x_chunks
+
+                        sens_w13_w.append(w13_rep)
+                        sens_w13_h.append(h13_mat)
+                        sens_w2_w.append(w2_rep)
+                        sens_w2_h.append(h2_mat)
+
+                    sensitivity_stats[moe_bank_code_key(l_idx, "w13")] = probe_moe_bank_sensitivity(
+                        sens_w13_w,
+                        sens_w13_h,
+                        total_heads=h_cnt,
+                        total_experts=config.moe.num_experts,
+                        n_out=2 * d_exp,
+                        k_in=d_head,
+                        rot_in_max=rot_in_max,
+                        device=probe_dev,
+                        interop=interop,
+                    )
+                    sensitivity_stats[moe_bank_code_key(l_idx, "w2")] = probe_moe_bank_sensitivity(
+                        sens_w2_w,
+                        sens_w2_h if gptaq_w2 == "full" else None,
+                        total_heads=h_cnt,
+                        total_experts=config.moe.num_experts,
+                        n_out=d_head,
+                        k_in=d_exp,
+                        rot_in_max=rot_in_max,
+                        device=probe_dev,
+                        interop=interop,
+                    )
+                    del sens_w13_w, sens_w13_h, sens_w2_w, sens_w2_h, rw_all, eb_all
+
+                samples_fp_p = [
+                    Block0CalibrationSample(
+                        y_fp,
+                        s_fp.rope,
+                        s_fp.modality,
+                        s_fp.valid,
+                        s_fp.sigma_video,
+                        s_fp.sigma_audio,
+                        local_attn_spec=s_fp.local_attn_spec,
+                    )
+                    for s_fp, y_fp in zip(samples_fp_p, y_fp_true)
+                ]
+                del cap_fp, y_fp_true, moe_in_fp_list, _merge_in_fp_list, layer_mod
+            else:
+                for local_mod in sorted(selected_p.keys()):
+                    ck, tensor = selected_p[local_mod]
+                    sensitivity_stats[ck] = probe_core_linear_sensitivity(
+                        tensor, None, rot_in_max=rot_in_max, device=probe_dev, interop=interop
+                    )
+                if is_moe_layer:
+                    h_cnt = config.moe.num_heads
+                    d_head = config.moe_d_head
+                    d_exp = config.moe.expert_intermediate_size
+                    sens_w13_w = []
+                    sens_w2_w = []
+                    for h_idx in range(h_cnt):
+                        w13_h, w2_h = extract_canonical_head_experts_from_weight_map(wmap, l_idx, h_idx, config)
+                        sens_w13_w.append(w13_h[0].detach().cpu().clone())
+                        sens_w2_w.append(w2_h[0].detach().cpu().clone())
+                        del w13_h, w2_h
+                    sensitivity_stats[moe_bank_code_key(l_idx, "w13")] = probe_moe_bank_sensitivity(
+                        sens_w13_w,
+                        None,
+                        total_heads=h_cnt,
+                        total_experts=config.moe.num_experts,
+                        n_out=2 * d_exp,
+                        k_in=d_head,
+                        rot_in_max=rot_in_max,
+                        device=probe_dev,
+                        interop=interop,
+                    )
+                    sensitivity_stats[moe_bank_code_key(l_idx, "w2")] = probe_moe_bank_sensitivity(
+                        sens_w2_w,
+                        None,
+                        total_heads=h_cnt,
+                        total_experts=config.moe.num_experts,
+                        n_out=d_head,
+                        k_in=d_exp,
+                        rot_in_max=rot_in_max,
+                        device=probe_dev,
+                        interop=interop,
+                    )
+                    del sens_w13_w, sens_w2_w
+
+            del canon_core, selected_p
+            logging.info(
+                "Probe-only layer %02d/%02d done in %.1fs (total entries=%d)",
+                l_idx + 1,
+                config.num_layers,
+                time.perf_counter() - layer_t0,
+                len(sensitivity_stats),
+            )
+
+        sens_out = Path(save_sensitivity_path)
+        _validate_auxiliary_output_path(src, sens_out, overwrite=overwrite, label="save_sensitivity_path")
+        sens_out.parent.mkdir(parents=True, exist_ok=True)
+        sens_tmp = sens_out.parent / f".{sens_out.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+        try:
+            sens_tmp.write_text(
+                json.dumps(
+                    {
+                        "variant": config.variant,
+                        "mode": probe_mode,
+                        "probe_approximation": probe_approx,
+                        "gptaq_alpha": float(gptaq_alpha),
+                        "layer_stats": sensitivity_stats,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(sens_tmp, sens_out)
+        finally:
+            sens_tmp.unlink(missing_ok=True)
+        logging.info(
+            "Probe-only sensitivity finished in %.1fs (%d entries, mode=%s) -> %s",
+            time.perf_counter() - started_probe,
+            len(sensitivity_stats),
+            probe_mode,
+            sens_out,
+        )
+        return {
+            "dry_run": False,
+            "probe_only": True,
+            "mode": probe_mode,
+            "sensitivity_path": str(sens_out),
+            "entries": len(sensitivity_stats),
+            "plan": plan,
+        }
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     lock_fd, lock_path = _acquire_destination_lock(dst)
@@ -1481,6 +1759,7 @@ def quantize_magi2_checkpoint(
                 calib_tokens=actual_tokens,
                 max_sample_tokens=actual_max_sample,
                 rot_in_max=rot_in_max,
+                num_workers=resolved_workers,
                 source_dtypes=source_core_dtypes,
                 interop=interop,
             )
@@ -1722,6 +2001,8 @@ def quantize_magi2_checkpoint(
                     moe_shards_meta.append(shard_meta)
                     quant_layers_stats["moe_layers"] += 1
                     del heads
+                    if on_moe_shard_written is not None:
+                        on_moe_shard_written(l_idx, staging_dir / shard_meta["file"], dict(shard_meta))
 
                     if "mlp.shared_down_proj" in selected:
                         sd_in_list = _capture_shared_down_inputs_from_cache(layer_mod, post_attn_cache, exec_dev)
@@ -2074,6 +2355,8 @@ def quantize_magi2_checkpoint(
                 moe_shards_meta.append(shard_meta)
                 quant_layers_stats["moe_layers"] += 1
                 del heads
+                if on_moe_shard_written is not None:
+                    on_moe_shard_written(l_idx, staging_dir / shard_meta["file"], dict(shard_meta))
                 layer_dt = time.perf_counter() - layer_t0
                 total_dt = time.perf_counter() - started
                 eta_s = (total_dt / (l_idx + 1)) * (config.num_layers - l_idx - 1)
@@ -2157,6 +2440,8 @@ def quantize_magi2_checkpoint(
 
         # Re-validate destination immediately before publishing under exclusive lock (eliminates TOCTOU race).
         _validate_output_destination(src, dst, overwrite=overwrite)
+        if on_before_publish is not None:
+            on_before_publish(staging_dir)
 
         if not overwrite:
             if dst.exists():
@@ -2219,6 +2504,11 @@ def quantize_magi2_checkpoint(
             else:
                 os.rename(staging_dir, dst)
     except BaseException:
+        if on_abort is not None:
+            try:
+                on_abort()
+            except Exception:
+                logging.warning("on_abort cleanup callback raised during quantization abort", exc_info=True)
         if staging_dir is not None and staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
         raise
@@ -2420,12 +2710,12 @@ def _capture_attention_inputs(
 
     targets = {name: layer_mod.get_submodule(name) for name in target_names}
     for s_item in samples:
-        cur: dict[str, torch.Tensor] = {}
+        cur_chunks: dict[str, list[torch.Tensor]] = {}
         hooks = []
         for name, mod in targets.items():
             def _mk(key: str):
                 def _hk(_m, inputs):
-                    cur[key] = inputs[0].detach().cpu()
+                    cur_chunks.setdefault(key, []).append(inputs[0].detach().cpu())
                 return _hk
             hooks.append(mod.register_forward_pre_hook(_mk(name)))
         try:
@@ -2442,8 +2732,9 @@ def _capture_attention_inputs(
             for hk in hooks:
                 hk.remove()
         for name in target_names:
-            if name in cur:
-                captured[name].append(cur[name])
+            chunks = cur_chunks.get(name)
+            if chunks:
+                captured[name].append(chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0))
     return captured
 
 

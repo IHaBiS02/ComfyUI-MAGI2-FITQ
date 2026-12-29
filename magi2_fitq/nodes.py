@@ -84,7 +84,14 @@ class MAGI2ModelLoader:
     def INPUT_TYPES(cls) -> dict[str, Any]:
         return {
             "required": {
-                "checkpoint_dir": ("STRING", {"default": "", "multiline": False}),
+                "checkpoint_dir": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": "Path to a layer-sharded MAGI-2 FITQ 2.0 checkpoint directory OR a single unified .safetensors file.",
+                    },
+                ),
                 "load_mode": (["auto", "nvme_streaming", "resident"], {"default": "auto"}),
                 "head_buffer_slots": ([2, 1], {"default": 2}),
                 "device": (["auto", "cuda", "cpu"], {"default": "auto"}),
@@ -97,6 +104,28 @@ class MAGI2ModelLoader:
                     {
                         "default": "auto",
                         "tooltip": "CPU-to-GPU per-layer Core offloading for low-VRAM GPUs (e.g. 4-12 GB VRAM). 'auto' enables when core + variant headroom exceeds free VRAM.",
+                    },
+                ),
+                "activation_offload": (
+                    ["auto", "none", "cpu"],
+                    {
+                        "default": "auto",
+                        "tooltip": "Keep full-sequence activations and sampling state in host CPU RAM for 4-6 GB VRAM GPUs. 'auto' enables automatically when VRAM is constrained.",
+                    },
+                ),
+                "core_streaming": (
+                    ["auto", "resident", "nvme_streaming"],
+                    {
+                        "default": "auto",
+                        "tooltip": "Stream core transformer layers on demand from disk via os.pread to fit Flagship 482B inside 30 GB host RAM. 'auto' enables when host RAM is tight.",
+                    },
+                ),
+                "expected_sha256": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": "Optional trusted SHA-256 hex digest for verify_hashes=True on a single unified .safetensors file (or place a sibling <file>.sha256 sidecar next to it).",
                     },
                 ),
             },
@@ -116,17 +145,24 @@ class MAGI2ModelLoader:
         dtype: str,
         verify_hashes: bool,
         core_offload: str = "auto",
+        activation_offload: str = "auto",
+        core_streaming: str = "auto",
+        expected_sha256: str = "",
     ) -> tuple[Magi2ModelHandle]:
         get_fitq_interop().ensure_comfy_bridge_installed()
         dt = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[dtype]
+        exp_sha = expected_sha256.strip() or None
         handle = load_magi2_fitq2_checkpoint(
             checkpoint_dir,
             load_mode=load_mode,
             core_offload=core_offload,
+            activation_offload=activation_offload,
+            core_streaming=core_streaming,
             head_buffer_slots=int(head_buffer_slots),
             device=_resolve_device(device),
             dtype=dt,
             verify_hashes=bool(verify_hashes),
+            expected_sha256=exp_sha,
         )
         return (handle,)
 
@@ -482,7 +518,7 @@ class MAGI2Sampler:
                 "(or set both guidance scales to 1.0 for CFG-free sampling)."
             )
 
-        dev = model.execution_device
+        dev = model.sampling_device
         grid = tuple(av_latent["grid"])
         fps = float(av_latent["fps"])
         if not math.isfinite(fps) or fps <= 0.0:

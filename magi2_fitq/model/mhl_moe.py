@@ -17,9 +17,15 @@ from .mhc import (
     ForwardContext,
     GroupedLinear,
     ModalityRMSNorm,
+    _slice_modality_sizes,
+    rms_norm,
+    run_linear_chunked_offload,
     swiglu7,
     swiglu7_pair,
 )
+
+
+_DENSE_MLP_EAGER_CHUNK_ROWS = 4096
 
 
 class Magi2DenseMLP(nn.Module):
@@ -40,16 +46,168 @@ class Magi2DenseMLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
-        x_norm = self.pre_norm(x, ctx.sizes)
-        h = swiglu7(
-            self.gate_up_proj(x_norm, ctx.sizes),
-            layout=self.swiglu_layout,
-            alpha=self.swiglu_alpha,
-            limit=self.swiglu_limit,
-            bias=self.swiglu_bias,
-            out_dtype=x.dtype,
-        )
-        return self.down_proj(h, ctx.sizes)
+        rows = int(x.shape[0])
+        if rows <= _DENSE_MLP_EAGER_CHUNK_ROWS:
+            x_norm = self.pre_norm(x, ctx.sizes)
+            h = swiglu7(
+                self.gate_up_proj(x_norm, ctx.sizes),
+                layout=self.swiglu_layout,
+                alpha=self.swiglu_alpha,
+                limit=self.swiglu_limit,
+                bias=self.swiglu_bias,
+                out_dtype=x.dtype,
+            )
+            return self.down_proj(h, ctx.sizes)
+
+        # Row-chunked eager execution bounds Flagship 57k-token FP32 SwiGLU7 temporaries from ~21 GiB to ~1.5 GiB!
+        out = torch.empty_like(x)
+        for r0 in range(0, rows, _DENSE_MLP_EAGER_CHUNK_ROWS):
+            r1 = min(r0 + _DENSE_MLP_EAGER_CHUNK_ROWS, rows)
+            blk_sizes = _slice_modality_sizes(ctx.sizes, r0, r1)
+            x_norm = self.pre_norm(x[r0:r1], blk_sizes)
+            gu = self.gate_up_proj(x_norm, blk_sizes)
+            del x_norm
+            h = swiglu7(
+                gu,
+                layout=self.swiglu_layout,
+                alpha=self.swiglu_alpha,
+                limit=self.swiglu_limit,
+                bias=self.swiglu_bias,
+                out_dtype=x.dtype,
+            )
+            del gu
+            out[r0:r1] = self.down_proj(h, blk_sizes)
+            del h
+        return out
+
+    def forward_activation_offload(
+        self,
+        x_cpu: torch.Tensor,
+        ctx: ForwardContext,
+        exec_device: torch.device,
+        *,
+        chunk_rows: int = 1024,
+    ) -> torch.Tensor:
+        """Per-modality chunked Dense MLP on `exec_device` keeping Flagship `mm_layers` + SwiGLU7 under ~1 GiB VRAM."""
+        rows = int(x_cpu.shape[0])
+        out_dtype = x_cpu.dtype
+        out_cpu = torch.empty((rows, x_cpu.shape[1]), device="cpu", dtype=out_dtype)
+        if rows == 0:
+            return out_cpu
+
+        is_mm = isinstance(self.gate_up_proj, GroupedLinear) and self.gate_up_proj.num_modality > 1
+        with torch.inference_mode(False), torch.no_grad():
+            pn_w = None
+            try:
+                pn_w = self.pre_norm.weight.detach().to(device=exec_device)
+                if is_mm:
+                    assert isinstance(self.gate_up_proj, GroupedLinear) and isinstance(self.down_proj, GroupedLinear)
+                    gu_w3 = (
+                        None
+                        if self.gate_up_proj.modality_weights is not None
+                        else self.gate_up_proj.weight.detach().view(
+                            self.gate_up_proj.num_modality, self.gate_up_proj.out_features, self.gate_up_proj.in_features
+                        )
+                    )
+                    dn_w3 = (
+                        None
+                        if self.down_proj.modality_weights is not None
+                        else self.down_proj.weight.detach().view(
+                            self.down_proj.num_modality, self.down_proj.out_features, self.down_proj.in_features
+                        )
+                    )
+                    cursor = 0
+                    for m_idx, m_sz in enumerate(ctx.sizes):
+                        if m_sz <= 0:
+                            continue
+                        gu_m = None
+                        dn_m = None
+                        try:
+                            gu_src = self.gate_up_proj.modality_weights[m_idx] if self.gate_up_proj.modality_weights is not None else gu_w3[m_idx]
+                            dn_src = self.down_proj.modality_weights[m_idx] if self.down_proj.modality_weights is not None else dn_w3[m_idx]
+                            gu_m = gu_src.detach().to(device=exec_device)
+                            dn_m = dn_src.detach().to(device=exec_device)
+                            for off in range(0, m_sz, chunk_rows):
+                                r0 = cursor + off
+                                r1 = min(r0 + chunk_rows, cursor + m_sz)
+                                blk_sizes = _slice_modality_sizes(ctx.sizes, r0, r1)
+                                xb = x_cpu[r0:r1].to(device=exec_device)
+                                xn = rms_norm(
+                                    xb,
+                                    pn_w,
+                                    blk_sizes if self.pre_norm.num_modality > 1 else [r1 - r0],
+                                    self.pre_norm.eps,
+                                    out_dtype,
+                                    weight_bias=self.pre_norm.weight_bias,
+                                )
+                                gu = torch.nn.functional.linear(xn, gu_m)
+                                del xb, xn
+                                h = swiglu7(
+                                    gu,
+                                    layout=self.swiglu_layout,
+                                    alpha=self.swiglu_alpha,
+                                    limit=self.swiglu_limit,
+                                    bias=self.swiglu_bias,
+                                    out_dtype=out_dtype,
+                                )
+                                del gu
+                                yb = torch.nn.functional.linear(h, dn_m)
+                                out_cpu[r0:r1].copy_(yb.to("cpu"))
+                                del h, yb
+                        finally:
+                            gu_m = None
+                            dn_m = None
+                        cursor += m_sz
+                else:
+                    # Single-modality dense layer (e.g. Refiner layers 2..27, possibly Fitq2LinearModule!)
+                    gu_orig = dn_orig = None
+                    try:
+                        for t in list(self.gate_up_proj.parameters()) + list(self.gate_up_proj.buffers()):
+                            if t is not None:
+                                gu_orig = t.device
+                                break
+                        for t in list(self.down_proj.parameters()) + list(self.down_proj.buffers()):
+                            if t is not None:
+                                dn_orig = t.device
+                                break
+                        if gu_orig is None or gu_orig != exec_device:
+                            self.gate_up_proj.to(exec_device)
+                        if dn_orig is None or dn_orig != exec_device:
+                            self.down_proj.to(exec_device)
+                        for r0 in range(0, rows, chunk_rows):
+                            r1 = min(r0 + chunk_rows, rows)
+                            blk_sizes = _slice_modality_sizes(ctx.sizes, r0, r1)
+                            xb = x_cpu[r0:r1].to(device=exec_device)
+                            xn = rms_norm(
+                                xb,
+                                pn_w,
+                                blk_sizes if self.pre_norm.num_modality > 1 else [r1 - r0],
+                                self.pre_norm.eps,
+                                out_dtype,
+                                weight_bias=self.pre_norm.weight_bias,
+                            )
+                            gu = self.gate_up_proj(xn)
+                            del xb, xn
+                            h = swiglu7(
+                                gu,
+                                layout=self.swiglu_layout,
+                                alpha=self.swiglu_alpha,
+                                limit=self.swiglu_limit,
+                                bias=self.swiglu_bias,
+                                out_dtype=out_dtype,
+                            )
+                            del gu
+                            yb = self.down_proj(h)
+                            out_cpu[r0:r1].copy_(yb.to("cpu"))
+                            del h, yb
+                    finally:
+                        if gu_orig is not None and gu_orig != exec_device:
+                            self.gate_up_proj.to(gu_orig)
+                        if dn_orig is not None and dn_orig != exec_device:
+                            self.down_proj.to(dn_orig)
+            finally:
+                pn_w = None
+        return out_cpu
 
 
 class MultiHeadMoE(nn.Module):
@@ -204,6 +362,108 @@ class MultiHeadMoE(nn.Module):
             out = self._forward_dense(x_heads)
         return out.reshape(s_len, self.num_heads * self.d_head)
 
+    def forward_activation_offload_inplace(
+        self,
+        x_moe_cpu: torch.Tensor,
+        exec_device: torch.device,
+        *,
+        max_activation_bytes: int = 256 << 20,
+    ) -> torch.Tensor:
+        """Execute routed MoE 1 head at a time on `exec_device`, overwriting CPU `x_moe_cpu [S, H*D]` in-place."""
+        s_len = int(x_moe_cpu.shape[0])
+        if s_len == 0:
+            return x_moe_cpu
+        x_heads_cpu = x_moe_cpu.view(s_len, self.num_heads, self.d_head)
+        if self._layer_streamer is not None:
+            with self._layer_streamer.acquire_layer(self.layer_idx) as bank:
+                bank.forward_cpu_io_inplace(
+                    x_heads_cpu,
+                    self.router.weight,
+                    self.router.expert_bias,
+                    exec_device=exec_device,
+                    top_k=self.top_k,
+                    route_scale=self.route_scale,
+                    score_func=self.score_func,
+                    route_norm=self.route_norm,
+                    norm_eps=self.norm_eps,
+                    swiglu_alpha=self.swiglu_alpha,
+                    swiglu_limit=self.swiglu_limit,
+                    swiglu_bias=self.swiglu_bias,
+                    max_activation_bytes=max_activation_bytes,
+                )
+        elif self._fitq2_bank is not None:
+            self._fitq2_bank.forward_cpu_io_inplace(
+                x_heads_cpu,
+                self.router.weight,
+                self.router.expert_bias,
+                exec_device=exec_device,
+                top_k=self.top_k,
+                route_scale=self.route_scale,
+                score_func=self.score_func,
+                route_norm=self.route_norm,
+                norm_eps=self.norm_eps,
+                swiglu_alpha=self.swiglu_alpha,
+                swiglu_limit=self.swiglu_limit,
+                swiglu_bias=self.swiglu_bias,
+                max_activation_bytes=max_activation_bytes,
+            )
+        else:
+            # Dense BF16/FP32 reference fallback: process 1 head at a time on exec_device
+            if self.W_gate_up is None or self.W_down is None:
+                raise RuntimeError(
+                    f"Layer {self.layer_idx} MultiHeadMoE has neither dense weights, FITQ2 bank, nor streamer attached"
+                )
+            e_cnt = self.num_experts
+            d = self.d_head
+            rw = self.router.weight.detach().view(self.num_heads, e_cnt, d)
+            eb = self.router.expert_bias.detach().view(self.num_heads, e_cnt)
+            with torch.inference_mode(False), torch.no_grad():
+                for h in range(self.num_heads):
+                    xh = rwh = ebh = yh = None
+                    try:
+                        xh = x_heads_cpu[:, h].contiguous().to(device=exec_device)
+                        rwh = rw[h].to(device=exec_device)
+                        ebh = eb[h].to(device=exec_device)
+                        gather_ids, probs_sorted, offsets = route_head_tokens(
+                            xh,
+                            rwh,
+                            ebh,
+                            top_k=self.top_k,
+                            route_scale=self.route_scale,
+                            score_func=self.score_func,
+                            route_norm=self.route_norm,
+                            norm_eps=self.norm_eps,
+                        )
+                        if int(offsets[-1].item()) == 0:
+                            x_heads_cpu[:, h].zero_()
+                            continue
+                        counts = offsets.diff().tolist()
+                        off_list = offsets.tolist()
+                        x_sorted = xh.index_select(0, gather_ids.long())
+                        y_sorted = torch.empty((x_sorted.shape[0], d), device=exec_device, dtype=torch.float32)
+                        base_e = h * e_cnt
+                        for e, cnt in enumerate(counts):
+                            if cnt == 0:
+                                continue
+                            st, en = off_list[e], off_list[e + 1]
+                            rows_e = x_sorted[st:en]
+                            w13 = self.W_gate_up[base_e + e].to(device=exec_device, dtype=rows_e.dtype)
+                            w2 = self.W_down[base_e + e].to(device=exec_device, dtype=rows_e.dtype)
+                            gu = torch.matmul(rows_e, w13.t())
+                            g_part, u_part = gu.chunk(2, dim=-1)
+                            act = swiglu7_pair(
+                                g_part, u_part, alpha=self.swiglu_alpha, limit=self.swiglu_limit, bias=self.swiglu_bias
+                            ).to(rows_e.dtype)
+                            y_sorted[st:en] = torch.matmul(act, w2.t()).float()
+                            del w13, w2, gu, g_part, u_part, act
+                        yh = torch.zeros((s_len, d), device=exec_device, dtype=torch.float32)
+                        yh.index_add_(0, gather_ids.long(), y_sorted * probs_sorted[:, None])
+                        x_heads_cpu[:, h].copy_(yh.to(device="cpu", dtype=x_heads_cpu.dtype))
+                        del x_sorted, y_sorted, gather_ids, probs_sorted, offsets
+                    finally:
+                        yh = xh = rwh = ebh = None
+        return x_moe_cpu
+
 
 class Magi2MoELayer(nn.Module):
     """Full MoE MLP block: `split_linear -> MultiHeadMoE -> merge_linear` + shared + modality-specific experts."""
@@ -263,3 +523,118 @@ class Magi2MoELayer(nn.Module):
         )
         specific = self.modality_down_proj(spec_act, ctx.sizes)
         return routed + (shared + specific)
+
+    def forward_activation_offload(
+        self,
+        x_cpu: torch.Tensor,
+        ctx: ForwardContext,
+        exec_device: torch.device,
+        *,
+        shared_chunk_rows: int = 2048,
+        moe_workspace_bytes: int = 256 << 20,
+    ) -> torch.Tensor:
+        """Ultra-low-VRAM MoE block preserving exact `routed + (shared + specific)` with single CPU `x_moe_cpu` buffer."""
+        rows = int(x_cpu.shape[0])
+        out_dtype = x_cpu.dtype
+        out_dim = int(x_cpu.shape[1])
+        mid_dim = self.moe_mlp.num_heads * self.moe_mlp.d_head
+        mlp_out_cpu = torch.empty((rows, out_dim), device="cpu", dtype=out_dtype)
+        if rows == 0:
+            return mlp_out_cpu
+        x_moe_cpu = torch.empty((rows, mid_dim), device="cpu", dtype=out_dtype)
+
+        with torch.inference_mode(False), torch.no_grad():
+            # Stage 1: Single streaming pass over x_cpu computes pre_norm -> (shared + specific) -> mlp_out_cpu
+            # AND split_linear -> x_moe_cpu (eliminates 672 MiB x_norm_cpu allocation!).
+            pn_w = None
+            mods_to_restore: list[tuple[nn.Module, torch.device]] = []
+            try:
+                pn_w = self.pre_norm.weight.detach().to(device=exec_device)
+                for sub in (
+                    self.split_linear,
+                    self.shared_gate_up_proj,
+                    self.shared_down_proj,
+                    self.modality_gate_up_proj,
+                    self.modality_down_proj,
+                ):
+                    orig_d = None
+                    for t in list(sub.parameters()) + list(sub.buffers()):
+                        if t is not None:
+                            orig_d = t.device
+                            break
+                    if orig_d is not None and orig_d != exec_device:
+                        mods_to_restore.append((sub, orig_d))
+                        sub.to(exec_device)
+
+                for r0 in range(0, rows, shared_chunk_rows):
+                    r1 = min(r0 + shared_chunk_rows, rows)
+                    blk_sizes = _slice_modality_sizes(ctx.sizes, r0, r1)
+                    xb = x_cpu[r0:r1].to(device=exec_device)
+                    xn = rms_norm(
+                        xb,
+                        pn_w,
+                        blk_sizes,
+                        self.pre_norm.eps,
+                        out_dtype,
+                        weight_bias=self.pre_norm.weight_bias,
+                    )
+                    del xb
+                    sp_out = self.split_linear(xn)
+                    x_moe_cpu[r0:r1].copy_(sp_out.to("cpu"))
+                    del sp_out
+
+                    sh_act = swiglu7(
+                        self.shared_gate_up_proj(xn),
+                        layout=self.swiglu_layout,
+                        alpha=self.swiglu_alpha,
+                        limit=self.swiglu_limit,
+                        bias=self.swiglu_bias,
+                        out_dtype=out_dtype,
+                    )
+                    sh_out = self.shared_down_proj(sh_act)
+                    del sh_act
+
+                    md_act = swiglu7(
+                        self.modality_gate_up_proj(xn, blk_sizes),
+                        layout=self.swiglu_layout,
+                        alpha=self.swiglu_alpha,
+                        limit=self.swiglu_limit,
+                        bias=self.swiglu_bias,
+                        out_dtype=out_dtype,
+                    )
+                    md_out = self.modality_down_proj(md_act, blk_sizes)
+                    del md_act, xn
+                    mlp_out_cpu[r0:r1].copy_((sh_out + md_out).to("cpu"))
+                    del sh_out, md_out
+            finally:
+                pn_w = None
+                for sub, orig_d in mods_to_restore:
+                    sub.to(orig_d)
+                mods_to_restore.clear()
+
+            # Stage 2: Routed Multi-Head MoE (1 head at a time on GPU, overwriting x_moe_cpu in-place,
+            # releasing MoE bank immediately on exit!).
+            self.moe_mlp.forward_activation_offload_inplace(
+                x_moe_cpu, exec_device, max_activation_bytes=moe_workspace_bytes
+            )
+
+            # Stage 3: Chunked merge_linear + exact parenthesized `routed + (shared + specific)`
+            mg_orig = None
+            try:
+                for t in list(self.merge_linear.parameters()) + list(self.merge_linear.buffers()):
+                    if t is not None:
+                        mg_orig = t.device
+                        break
+                if mg_orig is None or mg_orig != exec_device:
+                    self.merge_linear.to(exec_device)
+                for r0 in range(0, rows, shared_chunk_rows):
+                    r1 = min(r0 + shared_chunk_rows, rows)
+                    xb = x_moe_cpu[r0:r1].to(device=exec_device)
+                    routed_b = self.merge_linear(xb).to("cpu")
+                    mlp_out_cpu[r0:r1].copy_(routed_b + mlp_out_cpu[r0:r1])
+                    del xb, routed_b
+            finally:
+                if mg_orig is not None and mg_orig != exec_device:
+                    self.merge_linear.to(mg_orig)
+            del x_moe_cpu
+        return mlp_out_cpu

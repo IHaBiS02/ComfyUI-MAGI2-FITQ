@@ -153,15 +153,25 @@ def _decode_bank_s8_centered(
         w_flat = interop.cuda_rt.dequant_s8_centered(spec, flat_streams, e_cnt * n_out, k_in, 0, e_cnt * n_out)
         return w_flat.view(e_cnt, n_out, k_in), scale_mult, rem_centre
 
-    # Exact CPU reference decode using fitq_comfy.spec.decode_tiles
-    words = streams_3d.detach().cpu().contiguous().numpy().view(np.uint32)
-    tiles = interop.spec.decode_tiles(spec, words.reshape(-1, spec.W))
-    q_u8 = tiles.reshape(e_cnt, n_out // 16, k_in // 16, 16, 16).transpose(0, 1, 3, 2, 4).reshape(e_cnt, n_out, k_in)
-    q_i32 = torch.from_numpy(q_u8.astype(np.int32))
-    # Centered integer formula: scale_mult * w_s8 - rem_centre = q - centre
-    # => w_s8 = round((q - centre + rem_centre) / scale_mult)
-    w_s8 = torch.round((q_i32.float() - float(spec.centre) + float(rem_centre)) / float(scale_mult)).to(torch.int8)
-    return w_s8.to(device=streams_3d.device), scale_mult, rem_centre
+    # Bounded expert-by-expert CPU reference decode (avoids 6+ GiB full-bank FP32/INT32 allocation on Flagship!).
+    w_s8_cpu = torch.empty((e_cnt, n_out, k_in), dtype=torch.int8)
+    n_tiles_h = n_out // 16
+    n_tiles_w = k_in // 16
+    centre_f = float(spec.centre)
+    rem_f = float(rem_centre)
+    inv_sm = 1.0 / float(scale_mult)
+    for e in range(e_cnt):
+        words_e = streams_3d[e].detach().cpu().contiguous().numpy().view(np.uint32)
+        tiles_e = interop.spec.decode_tiles(spec, words_e.reshape(-1, spec.W))
+        q_u8_e = (
+            tiles_e.reshape(n_tiles_h, n_tiles_w, 16, 16)
+            .transpose(0, 2, 1, 3)
+            .reshape(n_out, k_in)
+        )
+        w_f = np.rint((q_u8_e.astype(np.float32) - centre_f + rem_f) * inv_sm)
+        w_s8_cpu[e].copy_(torch.from_numpy(np.clip(w_f, -128.0, 127.0).astype(np.int8)))
+        del words_e, tiles_e, q_u8_e, w_f
+    return w_s8_cpu.to(device=streams_3d.device), scale_mult, rem_centre
 
 
 def execute_fitq2_head(
@@ -352,6 +362,7 @@ class FITQMHLMoEBank:
         swiglu_alpha: float = 1.702,
         swiglu_limit: float = 7.0,
         swiglu_bias: float = 1.0,
+        max_activation_bytes: Optional[int] = None,
     ) -> torch.Tensor:
         """Run all `H` independent routing heads (`x_heads [S, H, D]` -> `[S, H, D]`)."""
         s_len, num_heads, d_head = x_heads.shape
@@ -376,22 +387,27 @@ class FITQMHLMoEBank:
         if not use_async:
             for h in range(num_heads):
                 hw = self.heads[h]
-                hw_dev = hw if hw.w13_streams.device == device else hw.to(device)
-                out[:, h] = execute_fitq2_head(
-                    x_heads[:, h],
-                    hw_dev,
-                    rw[h],
-                    None if eb is None else eb[h],
-                    top_k=top_k,
-                    route_scale=route_scale,
-                    score_func=score_func,
-                    route_norm=route_norm,
-                    norm_eps=norm_eps,
-                    swiglu_alpha=swiglu_alpha,
-                    swiglu_limit=swiglu_limit,
-                    swiglu_bias=swiglu_bias,
-                    interop=self.interop,
-                )
+                hw_dev = None
+                try:
+                    hw_dev = hw if hw.w13_streams.device == device else hw.to(device)
+                    out[:, h] = execute_fitq2_head(
+                        x_heads[:, h],
+                        hw_dev,
+                        rw[h],
+                        None if eb is None else eb[h],
+                        top_k=top_k,
+                        route_scale=route_scale,
+                        score_func=score_func,
+                        route_norm=route_norm,
+                        norm_eps=norm_eps,
+                        swiglu_alpha=swiglu_alpha,
+                        swiglu_limit=swiglu_limit,
+                        swiglu_bias=swiglu_bias,
+                        max_activation_bytes=max_activation_bytes,
+                        interop=self.interop,
+                    )
+                finally:
+                    hw_dev = None
             return out
 
         with torch.cuda.device(device):
@@ -440,6 +456,7 @@ class FITQMHLMoEBank:
                         swiglu_alpha=swiglu_alpha,
                         swiglu_limit=swiglu_limit,
                         swiglu_bias=swiglu_bias,
+                        max_activation_bytes=max_activation_bytes,
                         interop=self.interop,
                         predecoded_w13=pre_w13,
                     )
@@ -448,3 +465,72 @@ class FITQMHLMoEBank:
                     compute_stream.wait_event(staged[2])
                 compute_stream.wait_stream(dec_stream)
         return out
+
+    def forward_cpu_io_inplace(
+        self,
+        x_heads_cpu: torch.Tensor,
+        router_weight_cpu: torch.Tensor,
+        expert_bias_cpu: Optional[torch.Tensor],
+        *,
+        exec_device: torch.device,
+        top_k: int,
+        route_scale: float,
+        score_func: Literal["sigmoid", "softmax"] = "sigmoid",
+        route_norm: bool = True,
+        norm_eps: float = 1e-12,
+        swiglu_alpha: float = 1.702,
+        swiglu_limit: float = 7.0,
+        swiglu_bias: float = 1.0,
+        max_activation_bytes: int = 256 << 20,
+    ) -> torch.Tensor:
+        """Ultra-low-VRAM synchronous 1-head-at-a-time execution overwriting CPU `x_heads_cpu [S, H, D]` in-place.
+
+        Keeps only ONE head's input (`56 MiB` Flagship), ONE head's router/bias slice, ONE packed+decoded
+        bank, and `max_activation_bytes` workspace on `exec_device` simultaneously, with transactional cleanup.
+        """
+        s_len, num_heads, d_head = x_heads_cpu.shape
+        if len(self.heads) != num_heads:
+            raise ValueError(f"Expected {num_heads} FITQ2 head banks, got {len(self.heads)}")
+        if s_len == 0:
+            return x_heads_cpu
+        e_cnt = router_weight_cpu.shape[0] // num_heads
+        rw = router_weight_cpu.detach().view(num_heads, e_cnt, d_head)
+        eb = None if expert_bias_cpu is None else expert_bias_cpu.detach().view(num_heads, e_cnt)
+
+        with torch.inference_mode(False), torch.no_grad():
+            for h in range(num_heads):
+                hw_dev = None
+                xh_dev = None
+                rwh_dev = None
+                ebh_dev = None
+                yh_dev = None
+                try:
+                    hw = self.heads[h]
+                    hw_dev = hw if hw.w13_streams.device == exec_device else hw.to(exec_device)
+                    xh_dev = x_heads_cpu[:, h].contiguous().to(device=exec_device)
+                    rwh_dev = rw[h].to(device=exec_device)
+                    ebh_dev = None if eb is None else eb[h].to(device=exec_device)
+                    yh_dev = execute_fitq2_head(
+                        xh_dev,
+                        hw_dev,
+                        rwh_dev,
+                        ebh_dev,
+                        top_k=top_k,
+                        route_scale=route_scale,
+                        score_func=score_func,
+                        route_norm=route_norm,
+                        norm_eps=norm_eps,
+                        swiglu_alpha=swiglu_alpha,
+                        swiglu_limit=swiglu_limit,
+                        swiglu_bias=swiglu_bias,
+                        max_activation_bytes=int(max_activation_bytes),
+                        interop=self.interop,
+                    )
+                    x_heads_cpu[:, h].copy_(yh_dev.to(device="cpu", dtype=x_heads_cpu.dtype))
+                finally:
+                    yh_dev = None
+                    xh_dev = None
+                    rwh_dev = None
+                    ebh_dev = None
+                    hw_dev = None
+        return x_heads_cpu

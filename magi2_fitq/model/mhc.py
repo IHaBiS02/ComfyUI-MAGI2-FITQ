@@ -132,6 +132,108 @@ class GroupedLinear(nn.Module):
         return torch.cat(chunks, dim=0) if chunks else x.new_empty(0, self.out_features)
 
 
+def run_linear_chunked_offload(
+    module: nn.Module,
+    x_cpu: torch.Tensor,
+    sizes: Optional[list[int]],
+    exec_device: torch.device,
+    *,
+    chunk_rows: int = 2048,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Execute a CPU-resident `GroupedLinear`, `nn.Linear`, or `Fitq2LinearModule` on `exec_device` in bounded chunks.
+
+    For multimodal `GroupedLinear` (`num_modality > 1`), stages ONLY ONE modality slice `weight[m]`
+    onto `exec_device` at a time so Flagship 3-modality `mm_layers` stay under ~0.6 GiB weight VRAM.
+    Uses initialized-to-None transactional cleanup and `torch.inference_mode(False)`.
+    """
+    rows = int(x_cpu.shape[0])
+    if isinstance(module, GroupedLinear):
+        out_features = module.out_features
+        num_mod = module.num_modality
+    elif isinstance(module, nn.Linear):
+        out_features = module.out_features
+        num_mod = 1
+    elif hasattr(module, "weight_scale") and module.weight_scale is not None:
+        out_features = int(module.weight_scale.shape[0])
+        num_mod = 1
+    else:
+        raise TypeError(f"Unsupported linear module for chunked offload: {type(module).__name__}")
+
+    res = out if out is not None else torch.empty((rows, out_features), device="cpu", dtype=x_cpu.dtype)
+    if rows == 0:
+        return res
+
+    with torch.inference_mode(False), torch.no_grad():
+        if num_mod == 1:
+            if isinstance(module, (GroupedLinear, nn.Linear)) and not (
+                hasattr(module.weight, "_qdata") and hasattr(module.weight, "_params")
+            ):
+                w_dev = None
+                b_dev = None
+                try:
+                    w_dev = module.weight.detach().to(device=exec_device)
+                    bias = getattr(module, "bias", None)
+                    b_dev = None if bias is None else bias.detach().to(device=exec_device)
+                    for r0 in range(0, rows, chunk_rows):
+                        r1 = min(r0 + chunk_rows, rows)
+                        xb = x_cpu[r0:r1].to(device=exec_device)
+                        yb = F.linear(xb, w_dev, b_dev)
+                        res[r0:r1].copy_(yb.to(device="cpu", dtype=res.dtype))
+                        del xb, yb
+                finally:
+                    w_dev = None
+                    b_dev = None
+                return res
+
+            # Fitq2LinearModule or FITQLayout QuantizedTensor
+            orig_dev = None
+            try:
+                for t in list(module.parameters()) + list(module.buffers()):
+                    if t is not None:
+                        orig_dev = t.device
+                        break
+                if orig_dev is None or orig_dev != exec_device:
+                    module.to(exec_device)
+                for r0 in range(0, rows, chunk_rows):
+                    r1 = min(r0 + chunk_rows, rows)
+                    xb = x_cpu[r0:r1].to(device=exec_device)
+                    yb = module(xb)
+                    res[r0:r1].copy_(yb.to(device="cpu", dtype=res.dtype))
+                    del xb, yb
+            finally:
+                if orig_dev is not None and orig_dev != exec_device:
+                    module.to(orig_dev)
+            return res
+
+        # Multimodal GroupedLinear (num_modality > 1): stage ONE modality slice at a time!
+        assert isinstance(module, GroupedLinear)
+        if sizes is None:
+            raise ValueError("GroupedLinear with num_modality > 1 requires modality slice sizes")
+        weight_3d = None if module.modality_weights is not None else module.weight.detach().view(
+            module.num_modality, module.out_features, module.in_features
+        )
+        cursor = 0
+        for m_idx, m_sz in enumerate(sizes):
+            if m_sz <= 0:
+                continue
+            w_m = None
+            try:
+                w_src = module.modality_weights[m_idx] if module.modality_weights is not None else weight_3d[m_idx]
+                w_m = w_src.detach().to(device=exec_device)
+                for off in range(0, m_sz, chunk_rows):
+                    r0 = cursor + off
+                    r1 = min(r0 + chunk_rows, cursor + m_sz)
+                    xb = x_cpu[r0:r1].to(device=exec_device)
+                    yb = F.linear(xb, w_m)
+                    res[r0:r1].copy_(yb.to(device="cpu", dtype=res.dtype))
+                    del xb, yb
+            finally:
+                w_m = None
+            cursor += m_sz
+    return res
+
+
 def swiglu7_pair(
     gate: torch.Tensor,
     linear: torch.Tensor,
@@ -225,15 +327,22 @@ class FlagshipHyperConnection(nn.Module):
         self.proj = GroupedLinear(num_stream * hidden_size, out_dim, num_modality, dtype=torch.float32)
         self.bias = nn.Parameter(torch.zeros(out_dim, dtype=torch.float32))
 
-    def pre(self, s: torch.Tensor, ctx: ForwardContext) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def pre(
+        self,
+        s: torch.Tensor,
+        ctx: ForwardContext,
+        *,
+        chunk_rows: Optional[int] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         t, n, c = s.shape[0], self.n, s.shape[2]
         h_post = torch.empty((t, n), dtype=s.dtype, device=s.device)
         h_res = torch.empty((t, n, n), dtype=s.dtype, device=s.device)
         mixed = torch.empty((t, c), dtype=s.dtype, device=s.device)
         bias_f = self.bias.float()
         proj_dt = self.proj.weight.dtype
-        for t0 in range(0, t, _MHC_TOKEN_CHUNK):
-            t1 = min(t0 + _MHC_TOKEN_CHUNK, t)
+        step = _MHC_TOKEN_CHUNK if chunk_rows is None else max(1, int(chunk_rows))
+        for t0 in range(0, t, step):
+            t1 = min(t0 + step, t)
             s_blk = s[t0:t1]
             blk_sizes = _slice_modality_sizes(ctx.sizes, t0, t1) if self.proj.num_modality > 1 else [t1 - t0]
             x = rms_norm(s_blk.flatten(1), None, [], 1e-6, torch.float32)
@@ -263,6 +372,25 @@ class FlagshipHyperConnection(nn.Module):
             res_out[t0:t1] = (torch.einsum("tij,tjc->tic", h_res[t0:t1].float(), s[t0:t1].float()) + spread).to(s.dtype)
         return res_out
 
+    @staticmethod
+    def post_inplace_chunked(
+        s: torch.Tensor,
+        out: torch.Tensor,
+        h_post: torch.Tensor,
+        h_res: torch.Tensor,
+        *,
+        chunk_rows: int = 2048,
+    ) -> torch.Tensor:
+        """Overwrite `s [T, n, c]` in-place in bounded chunks (zero duplicate full-sequence hidden buffer)."""
+        t = int(s.shape[0])
+        for t0 in range(0, t, chunk_rows):
+            t1 = min(t0 + chunk_rows, t)
+            spread = torch.einsum("tn,tc->tnc", h_post[t0:t1].float(), out[t0:t1].float())
+            updated = (torch.einsum("tij,tjc->tic", h_res[t0:t1].float(), s[t0:t1].float()) + spread).to(s.dtype)
+            s[t0:t1].copy_(updated)
+            del spread, updated
+        return s
+
 
 def preview_mhc_pre_branch(
     s: torch.Tensor,
@@ -280,6 +408,7 @@ def preview_mhc_pre_branch(
     matmul_scale: float,
     sinkhorn_iters: int = 20,
     sinkhorn_eps: float = 1e-12,
+    chunk_rows: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Stateless Preview mHC pre-branch computation matching SandAI `MHCHandler` (token-chunked for low VRAM)."""
     t, n, c = s.shape[0], num_stream, s.shape[2]
@@ -293,8 +422,9 @@ def preview_mhc_pre_branch(
     b_post_f = bias_post.float().unsqueeze(0)
     a_res_f = alpha_res.float() * matmul_scale
     b_res_f = bias_res.float().unsqueeze(0)
-    for t0 in range(0, t, _MHC_TOKEN_CHUNK):
-        t1 = min(t0 + _MHC_TOKEN_CHUNK, t)
+    step = _MHC_TOKEN_CHUNK if chunk_rows is None else max(1, int(chunk_rows))
+    for t0 in range(0, t, step):
+        t1 = min(t0 + step, t)
         s_blk = s[t0:t1]
         blk_sizes = _slice_modality_sizes(ctx.sizes, t0, t1) if mhc_norm.num_modality > 1 else [t1 - t0]
         normed = mhc_norm(s_blk.reshape(t1 - t0, -1), blk_sizes).float()
@@ -318,6 +448,17 @@ def preview_mhc_post(
     s: torch.Tensor, out: torch.Tensor, h_post: torch.Tensor, h_res: torch.Tensor
 ) -> torch.Tensor:
     return FlagshipHyperConnection.post(s, out, h_post, h_res)
+
+
+def preview_mhc_post_inplace_chunked(
+    s: torch.Tensor,
+    out: torch.Tensor,
+    h_post: torch.Tensor,
+    h_res: torch.Tensor,
+    *,
+    chunk_rows: int = 2048,
+) -> torch.Tensor:
+    return FlagshipHyperConnection.post_inplace_chunked(s, out, h_post, h_res, chunk_rows=chunk_rows)
 
 
 class PreviewLayerMHC(nn.Module):
