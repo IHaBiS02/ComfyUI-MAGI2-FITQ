@@ -187,11 +187,11 @@ def _encode_texts_qwen35(
     text_encoder_dir: Path,
     prompts: list[str],
     *,
-    max_length: int = 512,
+    max_length: int = 7000,
     device: torch.device,
     variant: str = "preview",
 ) -> list[torch.Tensor]:
-    """Encode MAGI-2 prompts via Qwen3.5 (`last_hidden_state` for Preview/Refiner, `hidden_states[-3]` + chat template for Flagship)."""
+    """Encode MAGI-2 prompts via Qwen3.5 using official `hidden_states[-3]` (`skip_layer=2`, layer 61 of 64)."""
     from tokenizers import Regex, pre_tokenizers
     from transformers import AutoTokenizer
 
@@ -289,14 +289,15 @@ def _encode_texts_qwen35(
         out = model(
             input_ids=input_ids,
             attention_mask=attn_mask,
-            output_hidden_states=is_flagship,
+            output_hidden_states=True,
             use_cache=False,
             return_dict=True,
         )
-        if is_flagship:
+        # Official SandAI MAGI-2 (Flagship `FEATURE_LAYER=61`, Preview `skip_layer=2`) both use `hidden_states[-3]`.
+        if out.hidden_states is not None and len(out.hidden_states) >= 3:
             hs = out.hidden_states[-3][0, prompt_start:].detach().to(device="cpu", dtype=torch.bfloat16)
         else:
-            hs = out.last_hidden_state[0].detach().to(device="cpu", dtype=torch.bfloat16)
+            hs = out.last_hidden_state[0, prompt_start:].detach().to(device="cpu", dtype=torch.bfloat16)
         feats.append(hs)
         logging.info("  Encoded prompt %d/%d -> text_feat shape=%s std=%.3f", idx + 1, len(prompts), tuple(hs.shape), float(hs.float().std()))
 
@@ -337,7 +338,7 @@ def _compute_text_cache_digest(
     negative_prompt: str,
     encoder_id: str,
     *,
-    max_length: int = 512,
+    max_length: int = 7000,
     variant: str = "preview",
 ) -> tuple[str, list[str], str]:
     norm_prompts = [p if variant == "flagship" else normalize_preview_prompt(p) for p in prompts]
@@ -345,6 +346,7 @@ def _compute_text_cache_digest(
     payload = json.dumps(
         {
             "variant": str(variant),
+            "feature_layer": -3,
             "prompts": norm_prompts,
             "negative_prompt": norm_neg,
             "encoder_id": encoder_id,
