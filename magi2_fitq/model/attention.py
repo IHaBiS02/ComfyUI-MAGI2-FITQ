@@ -888,11 +888,24 @@ class Magi2Attention(nn.Module):
         h_q, h_kv, d = self.num_heads_q, self.num_heads_kv, self.head_dim
         x_norm = self.pre_norm(x, ctx.sizes)
         g = self.linear_g(x_norm.to(self.linear_g.weight.dtype), ctx.sizes)
-        q, k, v = self.linear_qkv(x_norm, ctx.sizes).split([self.q_size, self.kv_size, self.kv_size], dim=1)
+        qkv = self.linear_qkv(x_norm, ctx.sizes)
+        del x_norm
+        q_raw, k_raw, v_raw = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=1)
 
-        q = apply_rope(self.q_norm(q.reshape(rows, h_q, d), ctx.sizes)[ctx.inv_perm], rope, out_dtype=x.dtype)
-        k = apply_rope(self.k_norm(k.reshape(rows, h_kv, d), ctx.sizes)[ctx.inv_perm], rope, out_dtype=x.dtype)
-        v = v.reshape(rows, h_kv, d)[ctx.inv_perm]
+        if rows <= 8192:
+            q = apply_rope(self.q_norm(q_raw.reshape(rows, h_q, d), ctx.sizes)[ctx.inv_perm], rope, out_dtype=x.dtype)
+        else:
+            q = torch.empty((rows, h_q, d), device=x.device, dtype=x.dtype)
+            for r0 in range(0, rows, 8192):
+                r1 = min(r0 + 8192, rows)
+                blk_sizes = _slice_modality_sizes(ctx.sizes, r0, r1) if self.q_norm.num_modality > 1 else [r1 - r0]
+                qn = self.q_norm(q_raw[r0:r1].reshape(r1 - r0, h_q, d), blk_sizes)
+                orig_idx = ctx.perm[r0:r1]
+                q.index_copy_(0, orig_idx, apply_rope(qn, rope[orig_idx], out_dtype=x.dtype))
+                del qn, orig_idx
+        k = apply_rope(self.k_norm(k_raw.reshape(rows, h_kv, d), ctx.sizes)[ctx.inv_perm], rope, out_dtype=x.dtype)
+        v = v_raw.reshape(rows, h_kv, d)[ctx.inv_perm].contiguous()
+        del qkv, q_raw, k_raw, v_raw
 
         if self.use_local_attn:
             if local_attn_spec is None:
@@ -907,8 +920,18 @@ class Magi2Attention(nn.Module):
         else:
             spec = None
         out = attention_with_sinks(q, k, v, self.sinks, ctx.valid, local_attn_spec=spec)
-        gate = torch.sigmoid(g.float()).view(rows, h_q, 1)
-        return (out[ctx.perm].float() * gate).reshape(rows, self.q_size).to(x.dtype)
+        del q, k, v
+        if rows <= 8192:
+            gate = torch.sigmoid(g.float()).view(rows, h_q, 1)
+            return (out[ctx.perm].float() * gate).reshape(rows, self.q_size).to(x.dtype)
+        proj_in = torch.empty((rows, self.q_size), device=x.device, dtype=x.dtype)
+        for r0 in range(0, rows, 8192):
+            r1 = min(r0 + 8192, rows)
+            gate_b = torch.sigmoid(g[r0:r1].float()).view(r1 - r0, h_q, 1)
+            proj_in[r0:r1] = (out[ctx.perm[r0:r1]].float() * gate_b).reshape(r1 - r0, self.q_size).to(x.dtype)
+            del gate_b
+        del out
+        return proj_in
 
     def forward(
         self,

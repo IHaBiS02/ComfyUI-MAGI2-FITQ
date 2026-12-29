@@ -56,14 +56,29 @@ def to_4axis(coords: torch.Tensor, text_pos: torch.Tensor, *, zero_thw: bool = F
     return torch.cat([text_pos[:, None].float(), thw, coords[:, 3:]], dim=-1)
 
 
+_ROPE_TOKEN_CHUNK = 8192
+
+
 def apply_rope(x: torch.Tensor, rope: torch.Tensor, *, out_dtype: torch.dtype | None = None) -> torch.Tensor:
-    """Rotate leading `rope.shape[-1]` channels of `x [S, H, D]` using `[sin | cos]` features."""
+    """Rotate leading `rope.shape[-1]` channels of `x [S, H, D]` using `[sin | cos]` features (chunked for low VRAM)."""
+    target_dtype = out_dtype or x.dtype
     half = rope.shape[-1] // 2
-    sin, cos = rope.float()[:, None].tensor_split(2, dim=-1)
-    xf = x.float()
-    x1, x2, rest = xf[..., :half], xf[..., half : 2 * half], xf[..., 2 * half :]
-    rotated = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin, rest], dim=-1)
-    return rotated.to(out_dtype or x.dtype)
+    rows = int(x.shape[0])
+    if rows <= _ROPE_TOKEN_CHUNK:
+        sin, cos = rope.float()[:, None].tensor_split(2, dim=-1)
+        xf = x.float()
+        x1, x2, rest = xf[..., :half], xf[..., half : 2 * half], xf[..., 2 * half :]
+        rotated = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin, rest], dim=-1)
+        return rotated.to(target_dtype)
+    out = torch.empty(x.shape, device=x.device, dtype=target_dtype)
+    for r0 in range(0, rows, _ROPE_TOKEN_CHUNK):
+        r1 = min(r0 + _ROPE_TOKEN_CHUNK, rows)
+        sin, cos = rope[r0:r1].float()[:, None].tensor_split(2, dim=-1)
+        xf = x[r0:r1].float()
+        x1, x2, rest = xf[..., :half], xf[..., half : 2 * half], xf[..., 2 * half :]
+        out[r0:r1] = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin, rest], dim=-1).to(target_dtype)
+        del sin, cos, xf, x1, x2, rest
+    return out
 
 
 class FourierRope(nn.Module):
