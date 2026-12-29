@@ -191,13 +191,20 @@ def _encode_texts_qwen35(
     tokenizer.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence([cjk_split, orig_pre])
 
     free_gb = (torch.cuda.mem_get_info(device)[0] / (1024 ** 3)) if device.type == "cuda" else 0.0
+    load_kw: dict[str, Any] = {
+        "dtype": torch.bfloat16,
+        "low_cpu_mem_usage": True,
+        "trust_remote_code": True,
+        "local_files_only": True,
+    }
+    # transformers 5.x defaults to querying Hugging Face Hub for community kernels per layer;
+    # disable Hub kernel auto-fetch when loading local checkpoints offline.
+    import inspect
+    if "use_kernels" in inspect.signature(_TextModelCls.from_pretrained).parameters:
+        load_kw["use_kernels"] = False
+
     if device.type == "cuda" and free_gb >= 60.0:
-        model = _TextModelCls.from_pretrained(
-            str(text_encoder_dir),
-            dtype=torch.bfloat16,
-            low_cpu_mem_usage=True,
-            trust_remote_code=True,
-        ).to(device).eval()
+        model = _TextModelCls.from_pretrained(str(text_encoder_dir), **load_kw).to(device).eval()
     else:
         max_mem: dict[Any, str] = {"cpu": "160GiB"}
         if device.type == "cuda":
@@ -205,11 +212,9 @@ def _encode_texts_qwen35(
             max_mem[idx] = f"{max(8, int(free_gb - 5))}GiB"
         model = _TextModelCls.from_pretrained(
             str(text_encoder_dir),
-            dtype=torch.bfloat16,
             device_map="auto",
             max_memory=max_mem,
-            low_cpu_mem_usage=True,
-            trust_remote_code=True,
+            **load_kw,
         ).eval()
 
     first_dev = next(model.parameters()).device
