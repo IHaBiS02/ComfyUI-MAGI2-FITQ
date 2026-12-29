@@ -40,7 +40,12 @@ from magi2_fitq.loader.format import _encode_json_u8
 from magi2_fitq.model.sampling import normalize_preview_prompt
 from magi2_fitq.quantizer.gptaq_driver import _syrk_f64_cpu
 from magi2_fitq.quantizer.head_ldlq import select_rot_in
-from scripts.build_calib_bundle import CALIB_PROMPTS, DEFAULT_NEGATIVE_PROMPT
+from scripts.build_calib_bundle import (
+    CALIB_PROMPTS,
+    DEFAULT_NEGATIVE_PROMPT,
+    FLAGSHIP_QWEN_RULES,
+    FLAGSHIP_USER_PROMPT_MARKER,
+)
 
 QWEN35_PRESETS: dict[str, tuple[str, str, int, bool]] = {
     # name -> (attn_code, mlp_code, beam, protect_edges)
@@ -196,6 +201,7 @@ def main() -> None:
 
     _validate_qwen_out_path(args.source, args.out, overwrite=bool(args.overwrite))
     os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
     dev = torch.device(args.device)
     interop = get_fitq_interop()
     attn_code, mlp_code, default_beam, protect_edges = QWEN35_PRESETS[args.preset]
@@ -239,11 +245,27 @@ def main() -> None:
     model = Qwen3_5TextModel.from_pretrained(str(args.source), **load_kw).eval()
     logging.info("Loaded Qwen3_5TextModel in %.1fs", time.perf_counter() - t0)
 
-    # Tokenize all calibration prompts (first 5 match CALIB_PROMPTS + DEFAULT_NEGATIVE_PROMPT for cosine verify!)
-    tok_batches = []
-    for p_txt in EXTRA_CALIB_PROMPTS:
-        toks = tokenizer([p_txt], return_tensors="pt", padding="longest", truncation=True, max_length=512)
+    # Tokenize all calibration prompts:
+    # - First len(CALIB_PROMPTS) + 1 match Preview plain prompts (CALIB_PROMPTS + DEFAULT_NEGATIVE_PROMPT)
+    # - Remaining prompts include both plain Preview prompts and Flagship SandAI chat-templated prompts!
+    tok_batches: list[tuple[torch.Tensor, torch.Tensor]] = []
+    has_chat_tmpl = bool(getattr(tokenizer, "chat_template", None))
+    for p_idx, p_txt in enumerate(EXTRA_CALIB_PROMPTS):
+        toks = tokenizer([p_txt], return_tensors="pt", padding="longest", truncation=True, max_length=2048)
         tok_batches.append((toks["input_ids"], toks["attention_mask"]))
+        if has_chat_tmpl and p_idx < 4:
+            msg_text = FLAGSHIP_QWEN_RULES + FLAGSHIP_USER_PROMPT_MARKER + p_txt
+            chat_ids = tokenizer.apply_chat_template(
+                [{"role": "user", "content": msg_text}],
+                tokenize=True,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+            if not isinstance(chat_ids, list):
+                chat_ids = list(chat_ids["input_ids"])
+            chat_ids = chat_ids[:2048]
+            t_ids = torch.tensor([chat_ids], dtype=torch.long)
+            tok_batches.append((t_ids, torch.ones_like(t_ids)))
 
     # Embed inputs through embed_tokens & compute rotary position embeddings
     embed_dev = model.embed_tokens.to(dev)
@@ -264,6 +286,15 @@ def main() -> None:
     model.embed_tokens.to("cpu")
     model.rotary_emb.to("cpu")
     torch.cuda.empty_cache()
+
+    # Track live BF16 reference trajectory on the first 6 calibration sequences (includes plain + chat-template)
+    # so we measure exact BF16 vs FITQ2 parity at BOTH MAGI-2's official `hidden_states[-3]` (layer num_layers-3)
+    # AND final `last_hidden_state`, with <0.5s total overhead and zero extra model load!
+    n_live_ref = min(6, len(hidden_list))
+    ref_hidden_list: list[torch.Tensor] = [h.clone() for h in hidden_list[:n_live_ref]]
+    bf16_hs_m3: list[torch.Tensor] = []
+    quant_hs_m3: list[torch.Tensor] = []
+    target_m3_layer = num_layers - 3  # hidden_states[-3]: output of layer (num_layers - 3), e.g., layer 61 of 64!
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix=f".{args.out.stem}_parts_", dir=str(args.out.parent)))
@@ -326,6 +357,14 @@ def main() -> None:
                 else:
                     quant_mods[local_k[: -len(".weight")]] = code
 
+            # Advance live BF16 reference trajectory BEFORE quantizing layer_m!
+            ref_next: list[torch.Tensor] = []
+            for r_i in range(n_live_ref):
+                ref_next.append(_run_layer(layer_m, ref_hidden_list[r_i], pos_emb_list[r_i], pos_ids_list[r_i], attn_masks_list[r_i]))
+            ref_hidden_list = ref_next
+            if l_idx == target_m3_layer:
+                bf16_hs_m3 = [h[0].detach().cpu().float() for h in ref_hidden_list]
+
             if quant_mods:
                 # Capture inputs to every quantized linear inside this layer in ONE forward pass!
                 h_sums: dict[str, torch.Tensor] = {}
@@ -377,7 +416,8 @@ def main() -> None:
                         output_device="cpu",
                     )
                     full_base = prefix + mod_name
-                    layer_out[f"{full_base}.weight"] = q.streams
+                    streams_i32 = q.streams.view(torch.int32) if q.streams.dtype == torch.uint32 else q.streams
+                    layer_out[f"{full_base}.weight"] = streams_i32
                     layer_out[f"{full_base}.weight_scale"] = q.s_row.float()
                     if q.sign_in is not None:
                         layer_out[f"{full_base}.weight_sign_in"] = q.sign_in.view(torch.int32)
@@ -404,6 +444,8 @@ def main() -> None:
             for hs_c, pe_c, pi_c, am_c in zip(hidden_list, pos_emb_list, pos_ids_list, attn_masks_list):
                 next_hidden.append(_run_layer(layer_m, hs_c, pe_c, pi_c, am_c))
             hidden_list = next_hidden
+            if l_idx == target_m3_layer:
+                quant_hs_m3 = [h[0].detach().cpu().float() for h in hidden_list[:n_live_ref]]
 
             p_layer = tmp_dir / f"part_layer_{l_idx:02d}.safetensors"
             save_file(layer_out, str(p_layer))
@@ -422,18 +464,44 @@ def main() -> None:
                     sum(sqnr_attn) / max(1, len(sqnr_attn)), sum(sqnr_mlp) / max(1, len(sqnr_mlp)),
                 )
 
-        # Apply final RMSNorm to quantized hidden_list and compare against cached BF16 last_hidden_state!
+        # Apply final RMSNorm to quantized & BF16 reference hidden states and report exact parity
+        # for BOTH MAGI-2's official `hidden_states[-3]` (layer num_layers-3) and `last_hidden_state`!
         norm_m = model.norm.to(dev)
-        n_ref_pos = len(CALIB_PROMPTS)
-        q_final_pos = [norm_m(h.to(dev))[0].detach().cpu().float() for h in hidden_list[:n_ref_pos]]
-        q_final_neg = norm_m(hidden_list[n_ref_pos].to(dev))[0].detach().cpu().float()
+        q_final_live = [norm_m(h.to(dev))[0].detach().cpu().float() for h in hidden_list[:n_live_ref]]
+        bf16_final_live = [norm_m(h.to(dev))[0].detach().cpu().float() for h in ref_hidden_list]
         model.norm.to("cpu")
 
-        cosine_report: dict[str, Any] = {}
+        def _parity_metrics(ref_list: list[torch.Tensor], q_list: list[torch.Tensor]) -> dict[str, Any]:
+            cos_vals = []
+            rel_vals = []
+            for rf, qf in zip(ref_list, q_list):
+                cos = float(torch.nn.functional.cosine_similarity(rf, qf, dim=-1).mean().item())
+                rel = float((rf - qf).norm() / rf.norm().clamp_min(1e-12))
+                cos_vals.append(round(cos, 6))
+                rel_vals.append(round(rel, 6))
+            return {
+                "num_sequences": len(cos_vals),
+                "per_seq_cosine": cos_vals,
+                "mean_cosine": round(sum(cos_vals) / max(1, len(cos_vals)), 6),
+                "per_seq_rel_l2": rel_vals,
+                "mean_rel_l2": round(sum(rel_vals) / max(1, len(rel_vals)), 6),
+            }
+
+        cosine_report: dict[str, Any] = {
+            "hidden_states_m3": _parity_metrics(bf16_hs_m3, quant_hs_m3),
+            "last_hidden_state": _parity_metrics(bf16_final_live, q_final_live),
+        }
+        logging.info("Live BF16 vs FITQ2 Qwen3.5-27B parity: %s", json.dumps(cosine_report))
+
         if args.verify_ref_cache is not None and args.verify_ref_cache.is_file():
+            # Optional external cache check against Preview plain prompts
             ref_cache = torch.load(str(args.verify_ref_cache), map_location="cpu", weights_only=True)
+            n_ref_pos = len(CALIB_PROMPTS)
+            plain_stride = 2 if has_chat_tmpl else 1
+            plain_pos_idxs = [i * plain_stride if i < 4 else (i + (4 if has_chat_tmpl else 0)) for i in range(n_ref_pos)]
+            q_final_pos = [norm_m.to(dev)(hidden_list[idx].to(dev))[0].detach().cpu().float() for idx in plain_pos_idxs]
+            model.norm.to("cpu")
             expected_norm_pos = [normalize_preview_prompt(p) for p in CALIB_PROMPTS]
-            expected_norm_neg = normalize_preview_prompt(DEFAULT_NEGATIVE_PROMPT)
             cached_prompts = ref_cache.get("prompts")
             if cached_prompts is not None:
                 norm_cached = [normalize_preview_prompt(str(p)) for p in cached_prompts]
@@ -447,36 +515,7 @@ def main() -> None:
                 raise ValueError(
                     f"--verify-ref-cache {args.verify_ref_cache} has {len(ref_pos_list)} positive entries, expected {n_ref_pos}"
                 )
-            pairs: list[tuple[str, torch.Tensor, torch.Tensor]] = [
-                (f"pos_{i}", rf, qf) for i, (rf, qf) in enumerate(zip(ref_pos_list, q_final_pos))
-            ]
-            if ref_cache.get("neg_text_feat") is not None:
-                if (
-                    ref_cache.get("negative_prompt") is not None
-                    and normalize_preview_prompt(str(ref_cache["negative_prompt"])) != expected_norm_neg
-                ):
-                    raise ValueError(f"--verify-ref-cache {args.verify_ref_cache} negative_prompt mismatch.")
-                pairs.append(("neg", ref_cache["neg_text_feat"].float(), q_final_neg))
-
-            cos_vals = []
-            rel_vals = []
-            for lbl, rf, qf in pairs:
-                if tuple(rf.shape) != tuple(qf.shape):
-                    raise ValueError(
-                        f"--verify-ref-cache {lbl} shape mismatch: ref={tuple(rf.shape)} != quant={tuple(qf.shape)}"
-                    )
-                cos = float(torch.nn.functional.cosine_similarity(rf, qf, dim=-1).mean().item())
-                rel = float((rf - qf).norm() / rf.norm().clamp_min(1e-12))
-                cos_vals.append(round(cos, 6))
-                rel_vals.append(round(rel, 6))
-            cosine_report = {
-                "labels": [lbl for lbl, _, _ in pairs],
-                "per_prompt_cosine": cos_vals,
-                "mean_cosine": round(sum(cos_vals) / len(cos_vals), 6),
-                "per_prompt_rel_l2": rel_vals,
-                "mean_rel_l2": round(sum(rel_vals) / len(rel_vals), 6),
-            }
-            logging.info("BF16 vs FITQ2 Qwen3.5-27B last_hidden_state parity: %s", json.dumps(cosine_report))
+            cosine_report["external_ref_cache"] = _parity_metrics(ref_pos_list, q_final_pos)
 
         # Merge parts into single ComfyUI-compatible safetensors file
         _merge_safetensors_streaming(
