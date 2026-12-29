@@ -14,8 +14,10 @@ import torch
 from ..fitq_interop import FitqInterop, get_fitq_interop
 from .head_ldlq import select_rot_in
 
-# All zero-centre FITQ 2.0 codes (rem_centre == 0.0 -> full Triton grouped INT8 kernel speed for MoE!)
+# All zero-centre FITQ 2.0 codes from 1.0 bpw to 6.0 bpw (rem_centre == 0.0 -> full Triton grouped INT8 speed!)
 ZERO_CENTRE_V2_BUDGET_CODES: tuple[str, ...] = (
+    "fq1",
+    "fq1p25",
     "fq1p5",
     "fq1p75",
     "fq2",
@@ -24,6 +26,23 @@ ZERO_CENTRE_V2_BUDGET_CODES: tuple[str, ...] = (
     "fq3p5",
     "fq4",
     "fq4p5",
+    "fq6",
+)
+
+# Full FITQ 2.0 code ladder (1.0 bpw .. 6.0 bpw including fq5/fq5p5 for Core linears)
+FULL_V2_BUDGET_CODES: tuple[str, ...] = (
+    "fq1",
+    "fq1p25",
+    "fq1p5",
+    "fq1p75",
+    "fq2",
+    "fq2p5",
+    "fq3",
+    "fq3p5",
+    "fq4",
+    "fq4p5",
+    "fq5",
+    "fq5p5",
     "fq6",
 )
 
@@ -135,12 +154,15 @@ def solve_magi2_fitq2_code_map(
 ) -> tuple[dict[str, str], dict[str, Any]]:
     """Solve optimal FITQ 2.0 per-linear / per-MoE-bank code assignment hitting exact `target_bpw`.
 
-    Defaults to `ZERO_CENTRE_V2_BUDGET_CODES` (`fq1p5..fq4p5, fq6`) so every allocated MoE bank
-    uses exact zero-centre (`rem_centre == 0`) for full Triton grouped INT8 kernel speed while
-    sensitive core linears can scale up to `fq4p5`/`fq6`.
+    Uses the full FITQ 2.0 code spectrum (`fq1` 1.0 bpw up to `fq6` 6.0 bpw) so sensitive core
+    linears (attention, split/merge, shared experts) can allocate `fq4`/`fq4p5`/`fq5`/`fq6` while
+    insensitive MoE blocks can drop to `fq1`/`fq1p25`/`fq1p5`/`fq1p75`/`fq2` to hit the exact
+    global `target_bpw` byte budget. Any MoE bank that would land on non-zero-centre `fq5`/`fq5p5`
+    is not expected at low target_bpw, or callers can pass `ZERO_CENTRE_V2_BUDGET_CODES` to enforce
+    strict zero-centre across all tensors.
     """
     sens_mod = _get_fitq_sensitivity(interop)
-    codes = tuple(allowed_codes) if allowed_codes is not None else ZERO_CENTRE_V2_BUDGET_CODES
+    codes = tuple(allowed_codes) if allowed_codes is not None else FULL_V2_BUDGET_CODES
     stats_dict = {str(k): dict(v) for k, v in layer_stats.items()}
     code_map, summary = sens_mod.solve_bit_budget(
         stats_dict,

@@ -203,7 +203,7 @@ class TestQuantizerAndNodes(unittest.TestCase):
         from magi2_fitq.fitq_interop import get_fitq_interop
         from magi2_fitq.quantizer.head_ldlq import _batched_diag_block_inv
         from magi2_fitq.quantizer.sensitivity_bpw import (
-            ZERO_CENTRE_V2_BUDGET_CODES,
+            FULL_V2_BUDGET_CODES,
             moe_bank_code_key,
             solve_magi2_fitq2_code_map,
         )
@@ -259,8 +259,9 @@ class TestQuantizerAndNodes(unittest.TestCase):
         code_map, summary = solve_magi2_fitq2_code_map(stats, target_bpw=2.25)
         self.assertEqual(set(code_map.keys()), set(stats.keys()))
         for k_name, code in code_map.items():
-            self.assertIn(code, ZERO_CENTRE_V2_BUDGET_CODES)
-            self.assertTrue(interop.is_zero_centre_v2_code(code), f"{k_name} got non-zero-centre {code}")
+            self.assertIn(code, FULL_V2_BUDGET_CODES)
+            if ".moe_mlp." in k_name:
+                self.assertTrue(interop.is_zero_centre_v2_code(code), f"{k_name} got non-zero-centre {code}")
         self.assertLessEqual(float(summary["achieved_bpw"]), 2.25 + 1e-4)
         self.assertGreater(float(summary["achieved_bpw"]), 2.15)
 

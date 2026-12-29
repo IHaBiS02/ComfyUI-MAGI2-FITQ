@@ -15,7 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from magi2_fitq.quantizer.sensitivity_bpw import (
-    ZERO_CENTRE_V2_BUDGET_CODES,
+    FULL_V2_BUDGET_CODES,
     solve_magi2_fitq2_code_map,
 )
 
@@ -34,7 +34,7 @@ def main() -> None:
     allowed = (
         tuple(c.strip() for c in args.allowed_codes.split(",") if c.strip())
         if args.allowed_codes
-        else ZERO_CENTRE_V2_BUDGET_CODES
+        else FULL_V2_BUDGET_CODES
     )
     code_map, summary = solve_magi2_fitq2_code_map(
         layer_stats,
