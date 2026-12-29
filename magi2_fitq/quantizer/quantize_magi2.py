@@ -1424,6 +1424,9 @@ def quantize_magi2_checkpoint(
         probe_mode = "probe_teacher_routed" if use_calib_p else "probe_rtn"
         probe_approx = "bf16_teacher_routed_top_expert" if use_calib_p else "unweighted_expert0_rtn"
         probe_dev = enc_dev or exec_dev
+        probe_cuda_workers = [d for d in enc_devices if d.type == "cuda"]
+        if len(probe_cuda_workers) > 1:
+            _prewarm_fitq_cuda_runtime(probe_cuda_workers, interop, beam=16)
 
         for l_idx in range(config.num_layers):
             layer_t0 = time.perf_counter()
@@ -1452,10 +1455,8 @@ def quantize_magi2_checkpoint(
                     else None
                 )
                 h_cnt = config.moe.num_heads if is_moe_layer else 0
-                sens_w13_w: list[Optional[torch.Tensor]] = [None] * h_cnt
-                sens_w13_h: list[Optional[torch.Tensor]] = [None] * h_cnt
-                sens_w2_w: list[Optional[torch.Tensor]] = [None] * h_cnt
-                sens_w2_h: list[Optional[torch.Tensor]] = [None] * h_cnt
+                sens_w13_recs: list[Optional[dict[str, Any]]] = [None] * h_cnt
+                sens_w2_recs: list[Optional[dict[str, Any]]] = [None] * h_cnt
                 on_head_probe = None
 
                 if is_moe_layer:
@@ -1607,10 +1608,27 @@ def quantize_magi2_checkpoint(
                             del h2_e_cpu, h2_head_cpu, h2_head_norm
                         del routed_x_chunks
 
-                        sens_w13_w[h_idx] = w13_rep
-                        sens_w13_h[h_idx] = h13_mat
-                        sens_w2_w[h_idx] = w2_rep
-                        sens_w2_h[h_idx] = h2_mat
+                        sens_w13_recs[h_idx] = probe_core_linear_sensitivity(
+                            w13_rep,
+                            h13_mat,
+                            low_code="fq1p75",
+                            high_code="fq4",
+                            rot_in_max=rot_in_max,
+                            beam=8,
+                            device=gpu_dev,
+                            interop=interop,
+                        )
+                        sens_w2_recs[h_idx] = probe_core_linear_sensitivity(
+                            w2_rep,
+                            h2_mat if gptaq_w2 == "full" else None,
+                            low_code="fq1p75",
+                            high_code="fq4",
+                            rot_in_max=rot_in_max,
+                            beam=8,
+                            device=gpu_dev,
+                            interop=interop,
+                        )
+                        del w13_rep, h13_mat, w2_rep, h2_mat
 
                     on_head_probe = _probe_head_cb
 
@@ -1628,40 +1646,104 @@ def quantize_magi2_checkpoint(
                     )
                 finally:
                     torch.backends.cuda.matmul.allow_tf32 = prev_tf32_probe
-                for local_mod in sorted(selected_p.keys()):
-                    ck, tensor = selected_p[local_mod]
-                    h_mat = compute_linear_hessian_only(cap_fp.pop(local_mod), device=exec_dev)
-                    sensitivity_stats[ck] = probe_core_linear_sensitivity(
-                        tensor, h_mat, rot_in_max=rot_in_max, device=probe_dev, interop=interop
-                    )
-                    del h_mat
+
+                core_probe_items = [
+                    (local_mod, selected_p[local_mod][0], selected_p[local_mod][1], cap_fp.pop(local_mod))
+                    for local_mod in sorted(selected_p.keys())
+                ]
+                if len(probe_cuda_workers) > 1 and len(core_probe_items) > 1:
+                    q_core_p: queue.Queue[tuple[str, str, torch.Tensor, list[torch.Tensor]]] = queue.Queue()
+                    for item in core_probe_items:
+                        q_core_p.put(item)
+                    core_p_out: dict[str, dict[str, Any]] = {}
+                    core_p_lock = threading.Lock()
+                    core_p_abort = threading.Event()
+                    core_p_errs: list[BaseException] = []
+
+                    def _core_probe_worker(gdev: torch.device) -> None:
+                        try:
+                            with torch.cuda.device(gdev):
+                                while not core_p_abort.is_set():
+                                    try:
+                                        _lm, ck_i, tensor_i, inputs_i = q_core_p.get_nowait()
+                                    except queue.Empty:
+                                        return
+                                    h_i = compute_linear_hessian_only(inputs_i, device=gdev)
+                                    rec_i = probe_core_linear_sensitivity(
+                                        tensor_i,
+                                        h_i,
+                                        rot_in_max=rot_in_max,
+                                        beam=8,
+                                        device=gdev,
+                                        interop=interop,
+                                    )
+                                    del h_i, inputs_i
+                                    with core_p_lock:
+                                        core_p_out[ck_i] = rec_i
+                                    if gdev != exec_dev:
+                                        torch.cuda.empty_cache()
+                        except BaseException as exc:
+                            core_p_abort.set()
+                            with core_p_lock:
+                                core_p_errs.append(exc)
+
+                    c_threads = [
+                        threading.Thread(
+                            target=_core_probe_worker, args=(gd,), name=f"magi2-core-probe-gpu{gd.index}", daemon=True
+                        )
+                        for gd in probe_cuda_workers[: len(core_probe_items)]
+                    ]
+                    started_ct: list[threading.Thread] = []
+                    try:
+                        for t in c_threads:
+                            t.start()
+                            started_ct.append(t)
+                        for t in started_ct:
+                            t.join()
+                    except BaseException:
+                        core_p_abort.set()
+                        raise
+                    finally:
+                        for t in started_ct:
+                            t.join()
+                    if core_p_errs:
+                        raise core_p_errs[0]
+                    sensitivity_stats.update(core_p_out)
+                else:
+                    for _lm, ck, tensor, inputs_i in core_probe_items:
+                        h_mat = compute_linear_hessian_only(inputs_i, device=exec_dev)
+                        sensitivity_stats[ck] = probe_core_linear_sensitivity(
+                            tensor, h_mat, rot_in_max=rot_in_max, beam=8, device=probe_dev, interop=interop
+                        )
+                        del h_mat, inputs_i
+                del core_probe_items
 
                 if is_moe_layer:
                     d_head = config.moe_d_head
                     d_exp = config.moe.expert_intermediate_size
-                    sensitivity_stats[moe_bank_code_key(l_idx, "w13")] = probe_moe_bank_sensitivity(
-                        [w for w in sens_w13_w if w is not None],
-                        sens_w13_h,
-                        total_heads=h_cnt,
-                        total_experts=config.moe.num_experts,
-                        n_out=2 * d_exp,
-                        k_in=d_head,
-                        rot_in_max=rot_in_max,
-                        device=probe_dev,
-                        interop=interop,
-                    )
-                    sensitivity_stats[moe_bank_code_key(l_idx, "w2")] = probe_moe_bank_sensitivity(
-                        [w for w in sens_w2_w if w is not None],
-                        sens_w2_h if gptaq_w2 == "full" else None,
-                        total_heads=h_cnt,
-                        total_experts=config.moe.num_experts,
-                        n_out=d_head,
-                        k_in=d_exp,
-                        rot_in_max=rot_in_max,
-                        device=probe_dev,
-                        interop=interop,
-                    )
-                    del sens_w13_w, sens_w13_h, sens_w2_w, sens_w2_h
+                    for role_name, recs, n_r, k_r in (
+                        ("w13", sens_w13_recs, 2 * d_exp, d_head),
+                        ("w2", sens_w2_recs, d_head, d_exp),
+                    ):
+                        valid_recs = [r for r in recs if r is not None]
+                        if not valid_recs:
+                            raise RuntimeError(f"Probe-only MoE layer {l_idx} {role_name} returned no head records")
+                        err_lo = sum(float(r["err_low"]) for r in valid_recs) / len(valid_recs)
+                        err_hi = sum(float(r["err_high"]) for r in valid_recs) / len(valid_recs)
+                        total_rows = int(h_cnt) * int(config.moe.num_experts) * int(n_r)
+                        sensitivity_stats[moe_bank_code_key(l_idx, role_name)] = {
+                            "numel": int(total_rows * int(k_r)),
+                            "shape": [int(total_rows), int(k_r)],
+                            "rot_in": int(select_rot_in(k_r, rot_in_max)),
+                            "rot_out": 1,
+                            "err_low": err_lo,
+                            "err_high": err_hi,
+                            "sensitivity": max(0.0, err_lo - err_hi),
+                            "low_code": "fq1p75",
+                            "high_code": "fq4",
+                            "probed_experts": len(valid_recs),
+                        }
+                    del sens_w13_recs, sens_w2_recs
 
                 samples_fp_p = [
                     Block0CalibrationSample(
