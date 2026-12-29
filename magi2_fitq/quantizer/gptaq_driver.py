@@ -545,14 +545,52 @@ def compute_linear_hessian_only(
     row_chunk: int = 4096,
     device: Optional[torch.device | str] = None,
 ) -> torch.Tensor:
-    """Compute normalized `H = (1/N) X_q^T X_q` (FP64) for pure Block LDLQ (`gptaq_alpha == 0`)."""
+    """Compute normalized `H = (1/N) X_q^T X_q` (FP64) for pure Block LDLQ (`gptaq_alpha == 0`).
+
+    Accumulates `H` directly on GPU when VRAM permits (1 final D2H copy instead of per-chunk D2H),
+    eliminating hundreds of GB of PCIe transfers on large core linears (K=6144..16384).
+    """
     if not q_inputs:
         raise ValueError("Empty input list for compute_linear_hessian_only")
     dev = torch.device(device) if device is not None else q_inputs[0].device
     k = int(q_inputs[0].shape[-1])
+    step = max(1, int(row_chunk))
+
+    use_gpu_acc = False
+    if dev.type == "cuda":
+        need_bytes = k * k * 8 + k * k * 4 + step * k * 4
+        free_bytes, _ = torch.cuda.mem_get_info(dev)
+        use_gpu_acc = (need_bytes + (2 << 30)) < free_bytes
+
+    if use_gpu_acc:
+        prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            h_gpu = torch.zeros((k, k), dtype=torch.float64, device=dev)
+            n_tok = 0
+            for xq in q_inputs:
+                rows = int(xq.shape[0])
+                if rows == 0:
+                    continue
+                for r0 in range(0, rows, step):
+                    r1 = min(r0 + step, rows)
+                    xf = xq[r0:r1].to(device=dev, dtype=torch.float32)
+                    h_gpu.add_((xf.t() @ xf).to(dtype=torch.float64))
+                    del xf
+                n_tok += rows
+            if n_tok <= 0:
+                del h_gpu
+                return torch.eye(k, dtype=torch.float64)
+            h_out = (h_gpu * (1.0 / float(n_tok))).cpu()
+            del h_gpu
+            return h_out
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
     h_sum = torch.zeros((k, k), dtype=torch.float64)
     n_tok = 0
-    step = max(1, int(row_chunk))
     for xq in q_inputs:
         rows = int(xq.shape[0])
         if rows == 0:
