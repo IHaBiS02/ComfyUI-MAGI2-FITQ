@@ -179,7 +179,7 @@ def _dequant_fitq2_to_bf16(q, n: int, k: int, interop, dev: torch.device) -> tor
         1,
         sign_in_dev,
         None,
-        dtype=torch.bfloat16,
+        torch.bfloat16,
     )
 
 
