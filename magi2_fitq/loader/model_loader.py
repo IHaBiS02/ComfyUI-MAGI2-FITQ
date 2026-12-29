@@ -168,6 +168,27 @@ class Fitq2LinearModule(nn.Module):
             self.weight_scale = self.weight_scale.to(dtype=torch.float32)
         return res
 
+    def __deepcopy__(self, memo):
+        cls = self.__class__
+        result = cls.__new__(cls)
+        memo[id(self)] = result
+        nn.Module.__init__(result)
+        result.register_buffer("weight_streams", self.weight_streams.clone())
+        result.register_buffer("weight_scale", self.weight_scale.clone())
+        result.register_buffer(
+            "weight_sign_in", None if self.weight_sign_in is None else self.weight_sign_in.clone()
+        )
+        result.register_buffer(
+            "weight_sign_out", None if self.weight_sign_out is None else self.weight_sign_out.clone()
+        )
+        result.code = self.code
+        result.unit = self.unit
+        result.rot_in = self.rot_in
+        result.rot_out = self.rot_out
+        result.a8_block_size = self.a8_block_size
+        result._interop = self._interop
+        return result
+
     def forward(self, x: torch.Tensor, sizes: Optional[list[int]] = None) -> torch.Tensor:
         return self._interop.ops.fitq_linear(
             x,

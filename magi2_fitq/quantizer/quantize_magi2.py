@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import copy
 from dataclasses import dataclass
 import hashlib
 import json
@@ -1245,7 +1246,18 @@ def _quantize_and_record_core_linear(
         core_out[f"{prefix}.weight_sign_in"] = sign_in_i32
     core_out[f"{prefix}.comfy_quant"] = _encode_json_u8(conf)
     if layer_mod is not None:
-        _attach_fitq2_linear(layer_mod, local_mod, q.streams, q.s_row, conf, sign_in_i32, None, interop, exec_dev)
+        _attach_fitq2_linear(
+            layer_mod,
+            local_mod,
+            q.streams,
+            q.s_row,
+            conf,
+            sign_in_i32,
+            None,
+            interop,
+            exec_dev,
+            prefer_plain_module=True,
+        )
 
 
 def _quantize_and_record_core_linears_parallel(
@@ -1352,7 +1364,18 @@ def _quantize_and_record_core_linears_parallel(
             core_out[f"{prefix}.weight_sign_in"] = sign_in_i32
         core_out[f"{prefix}.comfy_quant"] = _encode_json_u8(conf)
         if layer_mod is not None:
-            _attach_fitq2_linear(layer_mod, local_mod, q.streams, q.s_row, conf, sign_in_i32, None, interop, exec_dev)
+            _attach_fitq2_linear(
+                layer_mod,
+                local_mod,
+                q.streams,
+                q.s_row,
+                conf,
+                sign_in_i32,
+                None,
+                interop,
+                exec_dev,
+                prefer_plain_module=True,
+            )
 
 
 @torch.no_grad()
@@ -2472,7 +2495,9 @@ def quantize_magi2_checkpoint(
                 ] = None
 
                 if "attention.linear_qkv" in selected:
-                    qkv_in_list = _capture_qkv_inputs(layer_mod, samples_q, exec_dev)
+                    qkv_in_list = _capture_qkv_inputs(
+                        layer_mod, samples_q, exec_dev, devices=enc_devices, interop=interop
+                    )
                     ck, tensor, code = selected["attention.linear_qkv"]
                     if pure_ldlq:
                         h_mat = compute_linear_hessian_only(qkv_in_list, device=exec_dev, devices=enc_devices)
@@ -2506,7 +2531,9 @@ def quantize_magi2_checkpoint(
                     quant_layers_stats["core_fitq2_linears"] += 1
 
                 if "attention.linear_proj" in selected:
-                    proj_in_list, attn_mhc_cache = _capture_proj_inputs_and_attn_state(layer_mod, samples_q, exec_dev)
+                    proj_in_list, attn_mhc_cache = _capture_proj_inputs_and_attn_state(
+                        layer_mod, samples_q, exec_dev, devices=enc_devices, interop=interop
+                    )
                     ck, tensor, code = selected["attention.linear_proj"]
                     if pure_ldlq:
                         h_mat = compute_linear_hessian_only(proj_in_list, device=exec_dev, devices=enc_devices)
@@ -2539,11 +2566,19 @@ def quantize_magi2_checkpoint(
                     del h_mat, c_mat
                     quant_layers_stats["core_fitq2_linears"] += 1
                     post_attn_cache = _build_post_attn_cache_from_proj_inputs(
-                        layer_mod, samples_q, proj_in_list, attn_mhc_cache, exec_dev
+                        layer_mod,
+                        samples_q,
+                        proj_in_list,
+                        attn_mhc_cache,
+                        exec_dev,
+                        devices=enc_devices,
+                        interop=interop,
                     )
                     del proj_in_list, attn_mhc_cache
                 elif selected or is_moe_layer:
-                    post_attn_cache = _build_post_attn_cache_direct(layer_mod, samples_q, exec_dev)
+                    post_attn_cache = _build_post_attn_cache_direct(
+                        layer_mod, samples_q, exec_dev, devices=enc_devices, interop=interop
+                    )
 
                 t_attn_done = time.perf_counter()
 
@@ -2599,10 +2634,9 @@ def quantize_magi2_checkpoint(
                     assert head_loader is not None and post_attn_cache is not None
                     _move_layer_core_to_device(layer_mod, exec_dev)
                     comp_dtype = _infer_layer_dtype(layer_mod)
-                    moe_in_q_list = [
-                        layer_mod.mlp.split_linear(entry[4].to(device=exec_dev, dtype=comp_dtype)).detach().cpu()
-                        for entry in post_attn_cache
-                    ]
+                    moe_in_q_list = _capture_moe_split_inputs_from_cache(
+                        layer_mod, post_attn_cache, exec_dev, devices=enc_devices, interop=interop
+                    )
                     heads, _, _, layer_moe_metrics = quantize_moe_layer_sequential_gptaq(
                         layer_mod,
                         samples_fp,
@@ -2655,7 +2689,9 @@ def quantize_magi2_checkpoint(
 
                     post_jobs: list[tuple[str, str, torch.Tensor, str, Optional[torch.Tensor], Optional[torch.Tensor]]] = []
                     if "mlp.shared_down_proj" in selected:
-                        reusable_sd_in_q = _capture_shared_down_inputs_from_cache(layer_mod, post_attn_cache, exec_dev)
+                        reusable_sd_in_q = _capture_shared_down_inputs_from_cache(
+                            layer_mod, post_attn_cache, exec_dev, devices=enc_devices, interop=interop
+                        )
                         ck, tensor, code = selected["mlp.shared_down_proj"]
                         if pure_ldlq:
                             h_mat = compute_linear_hessian_only(reusable_sd_in_q, device=exec_dev, devices=enc_devices)
@@ -2752,77 +2788,24 @@ def quantize_magi2_checkpoint(
                 del layer_core_out
 
                 # 5. Propagate quantized `y_q` (and TRUE BF16 `y_fp_true` when gptaq_alpha > 0) to layer `l_idx + 1`!
-                #    Reuses `post_attn_cache` (0 extra SDPA passes) AND `reusable_merge_in_q` (0 extra MoE passes!).
-                _move_layer_core_to_device(layer_mod, exec_dev)
-                comp_dtype = _infer_layer_dtype(layer_mod)
+                #    Reuses `post_attn_cache` (0 extra SDPA passes) AND `reusable_merge_in_q` (0 extra MoE passes!)
+                #    and distributes all samples across all available GPUs (8x PCIe + compute throughput).
+                y_q_list = _propagate_layer_samples(
+                    layer_mod,
+                    samples_q,
+                    post_attn_cache=post_attn_cache,
+                    is_moe_layer=is_moe_layer,
+                    reusable_merge_in_q=reusable_merge_in_q,
+                    reusable_sd_in_q=reusable_sd_in_q,
+                    dev=exec_dev,
+                    devices=enc_devices,
+                    interop=interop,
+                )
                 next_fp: list[Block0CalibrationSample] = []
                 next_q: list[Block0CalibrationSample] = []
-                post_fn = FlagshipHyperConnection.post if layer_mod.mhc_style == "flagship" else preview_mhc_post
                 for idx_s, s_q in enumerate(samples_q):
-                    if post_attn_cache is not None and is_moe_layer and reusable_merge_in_q is not None:
-                        st_cpu, hp_cpu, hr_cpu, mlp_in_cpu, x_norm_cpu = post_attn_cache[idx_s]
-                        ctx_q = s_q.make_ctx(exec_dev)
-                        moe_layer = layer_mod.mlp
-                        x_norm_dev = x_norm_cpu.to(device=exec_dev, dtype=comp_dtype)
-                        routed_out = moe_layer.merge_linear(
-                            reusable_merge_in_q[idx_s].to(device=exec_dev, dtype=comp_dtype)
-                        )
-                        if reusable_sd_in_q is not None:
-                            shared_act = reusable_sd_in_q[idx_s].to(device=exec_dev, dtype=mlp_in_cpu.dtype)
-                        else:
-                            shared_act = swiglu7(
-                                moe_layer.shared_gate_up_proj(x_norm_dev),
-                                layout=moe_layer.swiglu_layout,
-                                alpha=moe_layer.swiglu_alpha,
-                                limit=moe_layer.swiglu_limit,
-                                bias=moe_layer.swiglu_bias,
-                                out_dtype=mlp_in_cpu.dtype,
-                            )
-                        shared_out = moe_layer.shared_down_proj(shared_act)
-                        del shared_act
-                        spec_act = swiglu7(
-                            moe_layer.modality_gate_up_proj(x_norm_dev, ctx_q.sizes),
-                            layout=moe_layer.swiglu_layout,
-                            alpha=moe_layer.swiglu_alpha,
-                            limit=moe_layer.swiglu_limit,
-                            bias=moe_layer.swiglu_bias,
-                            out_dtype=mlp_in_cpu.dtype,
-                        )
-                        spec_out = moe_layer.modality_down_proj(spec_act, ctx_q.sizes)
-                        del spec_act, x_norm_dev
-                        mlp_out = routed_out + shared_out + spec_out
-                        del routed_out, shared_out, spec_out
-                        if not layer_mod.mhc_enabled:
-                            if layer_mod.mlp_post_norm is not None:
-                                mlp_out = layer_mod.mlp_post_norm(mlp_out, ctx_q.sizes)
-                            y_q = (st_cpu.to(exec_dev) + mlp_out).detach().cpu()
-                        else:
-                            assert hp_cpu is not None and hr_cpu is not None
-                            y_q = post_fn(
-                                st_cpu.to(exec_dev),
-                                mlp_out,
-                                hp_cpu.to(exec_dev),
-                                hr_cpu.to(exec_dev),
-                            ).reshape(st_cpu.shape[0], -1).detach().cpu()
-                        del mlp_out
-                    elif post_attn_cache is not None:
-                        st_cpu, hp_cpu, hr_cpu, mlp_in_cpu, _ = post_attn_cache[idx_s]
-                        y_q = layer_mod.forward_mlp_from_residual(
-                            st_cpu.to(exec_dev),
-                            None if hp_cpu is None else hp_cpu.to(exec_dev),
-                            None if hr_cpu is None else hr_cpu.to(exec_dev),
-                            mlp_in_cpu.to(exec_dev),
-                            s_q.make_ctx(exec_dev),
-                        ).detach().cpu()
-                    else:
-                        y_q = layer_mod(
-                            s_q.hidden.to(device=exec_dev, dtype=comp_dtype),
-                            s_q.rope.to(exec_dev),
-                            s_q.make_ctx(exec_dev),
-                            local_attn_spec=s_q.local_attn_spec,
-                        ).detach().cpu()
                     q_next = Block0CalibrationSample(
-                        y_q,
+                        y_q_list[idx_s],
                         s_q.rope,
                         s_q.modality,
                         s_q.valid,
@@ -2847,6 +2830,7 @@ def quantize_magi2_checkpoint(
                                 local_attn_spec=s_fp.local_attn_spec,
                             )
                         )
+                del y_q_list
                 t_prop_done = time.perf_counter()
                 samples_fp, samples_q = next_fp, next_q
                 del post_attn_cache, reusable_merge_in_q, reusable_sd_in_q, cap_fp, y_fp_true, canon_core, selected, layer_mod
@@ -3221,26 +3205,169 @@ def quantize_magi2_checkpoint(
     }
 
 
+def _to_normal_cpu(t: torch.Tensor) -> torch.Tensor:
+    """Copy a GPU tensor computed inside `inference_mode()` to a normal (non-inference) CPU tensor."""
+    with torch.inference_mode(False):
+        return t.detach().to(device="cpu", copy=True)
+
+
+@torch.no_grad()
+def _run_layer_core_samples_multi_gpu(
+    layer_mod: Magi2TransformerLayer,
+    n_samples: int,
+    dev: torch.device,
+    *,
+    devices: Optional[Sequence[torch.device | str]] = None,
+    interop: Optional[FitqInterop] = None,
+    sample_fn: Callable[[Magi2TransformerLayer, torch.device, torch.dtype, int], Any],
+) -> list[Any]:
+    """Execute read-only per-sample `layer_mod` core forward across all available CUDA GPUs in parallel.
+
+    - Runs each worker inside `torch.inference_mode()` so `comfyui-fitq`'s `fitq_linear` bypasses
+      its global non-locked `_ACT_CACHE` / `_HALF_SCALE_CACHE` cleanly (100% lock-free & thread-safe).
+    - Detaches MoE banks/experts before cloning `layer_mod` core (~500 MB/GPU) onto secondary GPUs,
+      and frees secondary replicas + empties cache in `finally:` so 0 MB remains allocated on GPUs 1..N.
+    """
+    _move_layer_core_to_device(layer_mod, dev)
+    comp_dtype = _infer_layer_dtype(layer_mod)
+    if n_samples <= 0:
+        return []
+
+    cuda_devs: list[torch.device] = []
+    if devices is not None:
+        seen_d: set[torch.device] = set()
+        for d in devices:
+            td = torch.device(d)
+            if td.type == "cuda":
+                if td.index is None and torch.cuda.is_available():
+                    td = torch.device("cuda", torch.cuda.current_device())
+                if td not in seen_d:
+                    seen_d.add(td)
+                    cuda_devs.append(td)
+
+    if len(cuda_devs) <= 1 or n_samples <= 1:
+        return [sample_fn(layer_mod, dev, comp_dtype, i) for i in range(n_samples)]
+
+    active = cuda_devs[:n_samples]
+    if interop is not None:
+        _prewarm_fitq_cuda_runtime(active, interop, beam=32)
+        dec_fn = getattr(interop.ops, "_decode_stream", None)
+        if callable(dec_fn):
+            for wd in active:
+                with torch.cuda.device(wd):
+                    try:
+                        dec_fn(wd)
+                    except Exception:
+                        pass
+
+    moe_mod = layer_mod.mlp.moe_mlp if layer_mod.is_moe else None
+    saved_w13 = saved_w2 = saved_bank = saved_streamer = None
+    if moe_mod is not None:
+        saved_w13 = moe_mod._parameters.get("W_gate_up")
+        saved_w2 = moe_mod._parameters.get("W_down")
+        saved_bank = getattr(moe_mod, "_fitq2_bank", None)
+        saved_streamer = getattr(moe_mod, "_layer_streamer", None)
+        moe_mod._parameters["W_gate_up"] = None
+        moe_mod._parameters["W_down"] = None
+        moe_mod._fitq2_bank = None
+        moe_mod._layer_streamer = None
+
+    replicas: list[tuple[torch.device, Magi2TransformerLayer, bool]] = []
+    try:
+        for gd in active:
+            if gd == dev:
+                replicas.append((gd, layer_mod, False))
+            else:
+                with torch.cuda.device(gd):
+                    rep = copy.deepcopy(layer_mod).to(gd).eval()
+                replicas.append((gd, rep, True))
+
+        results: list[Any] = [None] * n_samples
+        q_idx: queue.Queue[int] = queue.Queue()
+        for i in range(n_samples):
+            q_idx.put(i)
+        abort_ev = threading.Event()
+        errs: list[BaseException] = []
+        err_lock = threading.Lock()
+
+        def _worker(gdev: torch.device, mod: Magi2TransformerLayer) -> None:
+            try:
+                with torch.cuda.device(gdev):
+                    while not abort_ev.is_set():
+                        try:
+                            si = q_idx.get_nowait()
+                        except queue.Empty:
+                            return
+                        with torch.inference_mode():
+                            res = sample_fn(mod, gdev, comp_dtype, si)
+                        results[si] = res
+            except BaseException as exc:
+                abort_ev.set()
+                with err_lock:
+                    errs.append(exc)
+
+        threads = [
+            threading.Thread(
+                target=_worker, args=(gd, mod), name=f"magi2-sample-gpu{gd.index}", daemon=True
+            )
+            for gd, mod, _ in replicas
+        ]
+        started_t: list[threading.Thread] = []
+        try:
+            for t in threads:
+                t.start()
+                started_t.append(t)
+            for t in started_t:
+                t.join()
+        except BaseException:
+            abort_ev.set()
+            raise
+        finally:
+            for t in started_t:
+                t.join()
+        if errs:
+            raise errs[0]
+        return results
+    finally:
+        for gd, mod, is_copy in replicas:
+            if is_copy:
+                del mod
+                with torch.cuda.device(gd):
+                    torch.cuda.empty_cache()
+        replicas.clear()
+        if moe_mod is not None:
+            moe_mod._parameters["W_gate_up"] = saved_w13
+            moe_mod._parameters["W_down"] = saved_w2
+            moe_mod._fitq2_bank = saved_bank
+            moe_mod._layer_streamer = saved_streamer
+
+
 @torch.no_grad()
 def _capture_qkv_inputs(
     layer_mod: Magi2TransformerLayer,
     samples: list[Block0CalibrationSample],
     dev: torch.device,
+    *,
+    devices: Optional[Sequence[torch.device | str]] = None,
+    interop: Optional[FitqInterop] = None,
 ) -> list[torch.Tensor]:
     """Capture exact `attention.linear_qkv` inputs (`pre_norm(inp_a)`) with ZERO SDPA execution."""
-    _move_layer_core_to_device(layer_mod, dev)
-    comp_dtype = _infer_layer_dtype(layer_mod)
-    out: list[torch.Tensor] = []
-    for s_item in samples:
-        x = s_item.hidden.to(device=dev, dtype=comp_dtype)
-        ctx = s_item.make_ctx(dev)
-        if not layer_mod.mhc_enabled:
+    def _one(mod: Magi2TransformerLayer, gd: torch.device, comp_dtype: torch.dtype, si: int) -> torch.Tensor:
+        s_item = samples[si]
+        x = s_item.hidden.to(device=gd, dtype=comp_dtype)
+        ctx = s_item.make_ctx(gd)
+        if not mod.mhc_enabled:
             attn_in = x
         else:
-            s = x.view(x.shape[0], layer_mod.num_stream, -1)
-            _, _, attn_in = layer_mod.mhc_pre_attn(s, ctx)
-        out.append(layer_mod.attention.pre_norm(attn_in, ctx.sizes).detach().cpu())
-    return out
+            s = x.view(x.shape[0], mod.num_stream, -1)
+            _, _, attn_in = mod.mhc_pre_attn(s, ctx)
+        out_t = _to_normal_cpu(mod.attention.pre_norm(attn_in, ctx.sizes))
+        del x, attn_in, ctx
+        return out_t
+
+    return _run_layer_core_samples_multi_gpu(
+        layer_mod, len(samples), dev, devices=devices, interop=interop, sample_fn=_one
+    )
 
 
 @torch.no_grad()
@@ -3248,30 +3375,39 @@ def _capture_proj_inputs_and_attn_state(
     layer_mod: Magi2TransformerLayer,
     samples: list[Block0CalibrationSample],
     dev: torch.device,
+    *,
+    devices: Optional[Sequence[torch.device | str]] = None,
+    interop: Optional[FitqInterop] = None,
 ) -> tuple[list[torch.Tensor], list[tuple[Optional[torch.Tensor], Optional[torch.Tensor]]]]:
-    """Run attention ONCE per sample to capture `attention.linear_proj` inputs and mHC post/res weights."""
-    _move_layer_core_to_device(layer_mod, dev)
-    comp_dtype = _infer_layer_dtype(layer_mod)
-    proj_inputs: list[torch.Tensor] = []
-    mhc_states: list[tuple[Optional[torch.Tensor], Optional[torch.Tensor]]] = []
-    for s_item in samples:
-        x = s_item.hidden.to(device=dev, dtype=comp_dtype)
-        rope = s_item.rope.to(dev)
-        ctx = s_item.make_ctx(dev)
-        if not layer_mod.mhc_enabled:
-            proj_in = layer_mod.attention.forward_before_proj(
+    """Run attention ONCE per sample (across all GPUs when multi-GPU) to capture `linear_proj` inputs + mHC state."""
+    def _one(
+        mod: Magi2TransformerLayer, gd: torch.device, comp_dtype: torch.dtype, si: int
+    ) -> tuple[torch.Tensor, tuple[Optional[torch.Tensor], Optional[torch.Tensor]]]:
+        s_item = samples[si]
+        x = s_item.hidden.to(device=gd, dtype=comp_dtype)
+        rope = s_item.rope.to(gd)
+        ctx = s_item.make_ctx(gd)
+        if not mod.mhc_enabled:
+            proj_in = mod.attention.forward_before_proj(
                 x, rope, ctx, local_attn_spec=s_item.local_attn_spec
             )
-            mhc_states.append((None, None))
+            mhc_st: tuple[Optional[torch.Tensor], Optional[torch.Tensor]] = (None, None)
         else:
-            s = x.view(x.shape[0], layer_mod.num_stream, -1)
-            h_post_a, h_res_a, attn_in = layer_mod.mhc_pre_attn(s, ctx)
-            proj_in = layer_mod.attention.forward_before_proj(
+            s = x.view(x.shape[0], mod.num_stream, -1)
+            h_post_a, h_res_a, attn_in = mod.mhc_pre_attn(s, ctx)
+            proj_in = mod.attention.forward_before_proj(
                 attn_in, rope, ctx, local_attn_spec=s_item.local_attn_spec
             )
-            mhc_states.append((h_post_a.detach().cpu(), h_res_a.detach().cpu()))
-        proj_inputs.append(proj_in.detach().cpu())
-    return proj_inputs, mhc_states
+            mhc_st = (_to_normal_cpu(h_post_a), _to_normal_cpu(h_res_a))
+            del h_post_a, h_res_a, attn_in
+        proj_cpu = _to_normal_cpu(proj_in)
+        del x, rope, ctx, proj_in
+        return proj_cpu, mhc_st
+
+    pairs = _run_layer_core_samples_multi_gpu(
+        layer_mod, len(samples), dev, devices=devices, interop=interop, sample_fn=_one
+    )
+    return [p[0] for p in pairs], [p[1] for p in pairs]
 
 
 @torch.no_grad()
@@ -3281,33 +3417,41 @@ def _build_post_attn_cache_from_proj_inputs(
     proj_in_list: list[torch.Tensor],
     attn_mhc_cache: list[tuple[Optional[torch.Tensor], Optional[torch.Tensor]]],
     dev: torch.device,
+    *,
+    devices: Optional[Sequence[torch.device | str]] = None,
+    interop: Optional[FitqInterop] = None,
 ) -> list[tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor, torch.Tensor]]:
-    """Apply quantized `linear_proj` + residual/mHC + `mlp.pre_norm` ONCE with ZERO extra SDPA passes."""
-    _move_layer_core_to_device(layer_mod, dev)
-    comp_dtype = _infer_layer_dtype(layer_mod)
-    cache: list[tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor, torch.Tensor]] = []
-    for s_item, proj_in_cpu, (hp_a, hr_a) in zip(samples, proj_in_list, attn_mhc_cache):
-        x = s_item.hidden.to(device=dev, dtype=comp_dtype)
-        ctx = s_item.make_ctx(dev)
-        attn_out = layer_mod.attention.linear_proj(proj_in_cpu.to(device=dev, dtype=comp_dtype), ctx.sizes)
-        state, h_post_m, h_res_m, mlp_in = layer_mod.finish_attention_residual(
+    """Apply quantized `linear_proj` + residual/mHC + `mlp.pre_norm` ONCE across all GPUs with ZERO SDPA."""
+    def _one(
+        mod: Magi2TransformerLayer, gd: torch.device, comp_dtype: torch.dtype, si: int
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
+        s_item = samples[si]
+        proj_in_cpu = proj_in_list[si]
+        hp_a, hr_a = attn_mhc_cache[si]
+        x = s_item.hidden.to(device=gd, dtype=comp_dtype)
+        ctx = s_item.make_ctx(gd)
+        attn_out = mod.attention.linear_proj(proj_in_cpu.to(device=gd, dtype=comp_dtype), ctx.sizes)
+        state, h_post_m, h_res_m, mlp_in = mod.finish_attention_residual(
             x,
             attn_out,
-            None if hp_a is None else hp_a.to(dev),
-            None if hr_a is None else hr_a.to(dev),
+            None if hp_a is None else hp_a.to(gd),
+            None if hr_a is None else hr_a.to(gd),
             ctx,
         )
-        x_norm = layer_mod.mlp.pre_norm(mlp_in, ctx.sizes)
-        cache.append(
-            (
-                state.detach().cpu(),
-                None if h_post_m is None else h_post_m.detach().cpu(),
-                None if h_res_m is None else h_res_m.detach().cpu(),
-                mlp_in.detach().cpu(),
-                x_norm.detach().cpu(),
-            )
+        x_norm = mod.mlp.pre_norm(mlp_in, ctx.sizes)
+        entry = (
+            _to_normal_cpu(state),
+            None if h_post_m is None else _to_normal_cpu(h_post_m),
+            None if h_res_m is None else _to_normal_cpu(h_res_m),
+            _to_normal_cpu(mlp_in),
+            _to_normal_cpu(x_norm),
         )
-    return cache
+        del x, ctx, attn_out, state, h_post_m, h_res_m, mlp_in, x_norm
+        return entry
+
+    return _run_layer_core_samples_multi_gpu(
+        layer_mod, len(samples), dev, devices=devices, interop=interop, sample_fn=_one
+    )
 
 
 @torch.no_grad()
@@ -3315,29 +3459,56 @@ def _build_post_attn_cache_direct(
     layer_mod: Magi2TransformerLayer,
     samples: list[Block0CalibrationSample],
     dev: torch.device,
+    *,
+    devices: Optional[Sequence[torch.device | str]] = None,
+    interop: Optional[FitqInterop] = None,
 ) -> list[tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor, torch.Tensor]]:
-    """Compute `(state, h_post_m, h_res_m, mlp_in, x_norm)` once when `attention.linear_proj` was not quantized."""
-    _move_layer_core_to_device(layer_mod, dev)
-    comp_dtype = _infer_layer_dtype(layer_mod)
-    cache: list[tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor, torch.Tensor]] = []
-    for s_item in samples:
-        x = s_item.hidden.to(device=dev, dtype=comp_dtype)
-        rope = s_item.rope.to(dev)
-        ctx = s_item.make_ctx(dev)
-        state, h_post_m, h_res_m, mlp_in = layer_mod.forward_attention_residual(
+    """Compute `(state, h_post_m, h_res_m, mlp_in, x_norm)` once across all GPUs when `linear_proj` was not quantized."""
+    def _one(
+        mod: Magi2TransformerLayer, gd: torch.device, comp_dtype: torch.dtype, si: int
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
+        s_item = samples[si]
+        x = s_item.hidden.to(device=gd, dtype=comp_dtype)
+        rope = s_item.rope.to(gd)
+        ctx = s_item.make_ctx(gd)
+        state, h_post_m, h_res_m, mlp_in = mod.forward_attention_residual(
             x, rope, ctx, local_attn_spec=s_item.local_attn_spec
         )
-        x_norm = layer_mod.mlp.pre_norm(mlp_in, ctx.sizes)
-        cache.append(
-            (
-                state.detach().cpu(),
-                None if h_post_m is None else h_post_m.detach().cpu(),
-                None if h_res_m is None else h_res_m.detach().cpu(),
-                mlp_in.detach().cpu(),
-                x_norm.detach().cpu(),
-            )
+        x_norm = mod.mlp.pre_norm(mlp_in, ctx.sizes)
+        entry = (
+            _to_normal_cpu(state),
+            None if h_post_m is None else _to_normal_cpu(h_post_m),
+            None if h_res_m is None else _to_normal_cpu(h_res_m),
+            _to_normal_cpu(mlp_in),
+            _to_normal_cpu(x_norm),
         )
-    return cache
+        del x, rope, ctx, state, h_post_m, h_res_m, mlp_in, x_norm
+        return entry
+
+    return _run_layer_core_samples_multi_gpu(
+        layer_mod, len(samples), dev, devices=devices, interop=interop, sample_fn=_one
+    )
+
+
+@torch.no_grad()
+def _capture_moe_split_inputs_from_cache(
+    layer_mod: Magi2TransformerLayer,
+    post_attn_cache: list[tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor, torch.Tensor]],
+    dev: torch.device,
+    *,
+    devices: Optional[Sequence[torch.device | str]] = None,
+    interop: Optional[FitqInterop] = None,
+) -> list[torch.Tensor]:
+    """Compute `mlp.split_linear(x_norm)` across all available GPUs."""
+    def _one(mod: Magi2TransformerLayer, gd: torch.device, comp_dtype: torch.dtype, si: int) -> torch.Tensor:
+        x_norm = post_attn_cache[si][4].to(device=gd, dtype=comp_dtype)
+        out_t = _to_normal_cpu(mod.mlp.split_linear(x_norm))
+        del x_norm
+        return out_t
+
+    return _run_layer_core_samples_multi_gpu(
+        layer_mod, len(post_attn_cache), dev, devices=devices, interop=interop, sample_fn=_one
+    )
 
 
 @torch.no_grad()
@@ -3345,25 +3516,136 @@ def _capture_shared_down_inputs_from_cache(
     layer_mod: Magi2TransformerLayer,
     post_attn_cache: list[tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor, torch.Tensor]],
     dev: torch.device,
+    *,
+    devices: Optional[Sequence[torch.device | str]] = None,
+    interop: Optional[FitqInterop] = None,
 ) -> list[torch.Tensor]:
-    """Compute `mlp.shared_down_proj` inputs directly from cached `x_norm` with ZERO SDPA."""
-    from ..model.mhc import swiglu7
-
-    _move_layer_core_to_device(layer_mod, dev)
-    comp_dtype = _infer_layer_dtype(layer_mod)
-    out: list[torch.Tensor] = []
-    for _, _, _, mlp_in_cpu, x_norm_cpu in post_attn_cache:
-        x_norm = x_norm_cpu.to(device=dev, dtype=comp_dtype)
+    """Compute `mlp.shared_down_proj` inputs directly from cached `x_norm` across all GPUs with ZERO SDPA."""
+    def _one(mod: Magi2TransformerLayer, gd: torch.device, comp_dtype: torch.dtype, si: int) -> torch.Tensor:
+        _, _, _, mlp_in_cpu, x_norm_cpu = post_attn_cache[si]
+        x_norm = x_norm_cpu.to(device=gd, dtype=comp_dtype)
         shared_act = swiglu7(
-            layer_mod.mlp.shared_gate_up_proj(x_norm),
-            layout=layer_mod.mlp.swiglu_layout,
-            alpha=layer_mod.mlp.swiglu_alpha,
-            limit=layer_mod.mlp.swiglu_limit,
-            bias=layer_mod.mlp.swiglu_bias,
+            mod.mlp.shared_gate_up_proj(x_norm),
+            layout=mod.mlp.swiglu_layout,
+            alpha=mod.mlp.swiglu_alpha,
+            limit=mod.mlp.swiglu_limit,
+            bias=mod.mlp.swiglu_bias,
             out_dtype=mlp_in_cpu.dtype,
         )
-        out.append(shared_act.detach().cpu())
-    return out
+        out_t = _to_normal_cpu(shared_act)
+        del x_norm, shared_act
+        return out_t
+
+    return _run_layer_core_samples_multi_gpu(
+        layer_mod, len(post_attn_cache), dev, devices=devices, interop=interop, sample_fn=_one
+    )
+
+
+@torch.no_grad()
+def _propagate_layer_samples(
+    layer_mod: Magi2TransformerLayer,
+    samples_q: list[Block0CalibrationSample],
+    *,
+    post_attn_cache: Optional[
+        list[tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor, torch.Tensor]]
+    ],
+    is_moe_layer: bool,
+    reusable_merge_in_q: Optional[list[torch.Tensor]],
+    reusable_sd_in_q: Optional[list[torch.Tensor]],
+    dev: torch.device,
+    devices: Optional[Sequence[torch.device | str]] = None,
+    interop: Optional[FitqInterop] = None,
+) -> list[torch.Tensor]:
+    """Propagate quantized `y_q` to `l_idx + 1` across all GPUs (reusing `post_attn_cache` + `reusable_merge_in_q`)."""
+    post_fn = FlagshipHyperConnection.post if layer_mod.mhc_style == "flagship" else preview_mhc_post
+
+    if post_attn_cache is not None and is_moe_layer and reusable_merge_in_q is not None:
+        def _one_moe(mod: Magi2TransformerLayer, gd: torch.device, comp_dtype: torch.dtype, si: int) -> torch.Tensor:
+            st_cpu, hp_cpu, hr_cpu, mlp_in_cpu, x_norm_cpu = post_attn_cache[si]
+            ctx_q = samples_q[si].make_ctx(gd)
+            moe_layer = mod.mlp
+            x_norm_dev = x_norm_cpu.to(device=gd, dtype=comp_dtype)
+            routed_out = moe_layer.merge_linear(
+                reusable_merge_in_q[si].to(device=gd, dtype=comp_dtype)
+            )
+            if reusable_sd_in_q is not None:
+                shared_act = reusable_sd_in_q[si].to(device=gd, dtype=mlp_in_cpu.dtype)
+            else:
+                shared_act = swiglu7(
+                    moe_layer.shared_gate_up_proj(x_norm_dev),
+                    layout=moe_layer.swiglu_layout,
+                    alpha=moe_layer.swiglu_alpha,
+                    limit=moe_layer.swiglu_limit,
+                    bias=moe_layer.swiglu_bias,
+                    out_dtype=mlp_in_cpu.dtype,
+                )
+            shared_out = moe_layer.shared_down_proj(shared_act)
+            del shared_act
+            spec_act = swiglu7(
+                moe_layer.modality_gate_up_proj(x_norm_dev, ctx_q.sizes),
+                layout=moe_layer.swiglu_layout,
+                alpha=moe_layer.swiglu_alpha,
+                limit=moe_layer.swiglu_limit,
+                bias=moe_layer.swiglu_bias,
+                out_dtype=mlp_in_cpu.dtype,
+            )
+            spec_out = moe_layer.modality_down_proj(spec_act, ctx_q.sizes)
+            del spec_act, x_norm_dev
+            mlp_out = routed_out + shared_out + spec_out
+            del routed_out, shared_out, spec_out
+            if not mod.mhc_enabled:
+                if mod.mlp_post_norm is not None:
+                    mlp_out = mod.mlp_post_norm(mlp_out, ctx_q.sizes)
+                y_q = _to_normal_cpu(st_cpu.to(gd) + mlp_out)
+            else:
+                assert hp_cpu is not None and hr_cpu is not None
+                y_q = _to_normal_cpu(
+                    post_fn(
+                        st_cpu.to(gd),
+                        mlp_out,
+                        hp_cpu.to(gd),
+                        hr_cpu.to(gd),
+                    ).reshape(st_cpu.shape[0], -1)
+                )
+            del mlp_out, ctx_q
+            return y_q
+
+        return _run_layer_core_samples_multi_gpu(
+            layer_mod, len(samples_q), dev, devices=devices, interop=interop, sample_fn=_one_moe
+        )
+
+    if post_attn_cache is not None:
+        def _one_dense(mod: Magi2TransformerLayer, gd: torch.device, comp_dtype: torch.dtype, si: int) -> torch.Tensor:
+            st_cpu, hp_cpu, hr_cpu, mlp_in_cpu, _ = post_attn_cache[si]
+            y_q = _to_normal_cpu(
+                mod.forward_mlp_from_residual(
+                    st_cpu.to(gd),
+                    None if hp_cpu is None else hp_cpu.to(gd),
+                    None if hr_cpu is None else hr_cpu.to(gd),
+                    mlp_in_cpu.to(gd),
+                    samples_q[si].make_ctx(gd),
+                )
+            )
+            return y_q
+
+        return _run_layer_core_samples_multi_gpu(
+            layer_mod, len(samples_q), dev, devices=devices, interop=interop, sample_fn=_one_dense
+        )
+
+    # Full-layer fallback (rare: no post_attn_cache)
+    _move_layer_core_to_device(layer_mod, dev)
+    comp_dtype = _infer_layer_dtype(layer_mod)
+    out_list: list[torch.Tensor] = []
+    for s_q in samples_q:
+        out_list.append(
+            layer_mod(
+                s_q.hidden.to(device=dev, dtype=comp_dtype),
+                s_q.rope.to(dev),
+                s_q.make_ctx(dev),
+                local_attn_spec=s_q.local_attn_spec,
+            ).detach().cpu()
+        )
+    return out_list
 
 
 @torch.no_grad()
