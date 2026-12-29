@@ -1475,13 +1475,20 @@ def quantize_magi2_checkpoint(
                         moe_in_list_cb: list[torch.Tensor],
                     ) -> None:
                         xh_list = [mi.view(-1, h_cnt, d_head)[:, h_idx] for mi in moe_in_list_cb]
-                        h_head_sum = torch.zeros((d_head, d_head), dtype=torch.float64)
+                        use_gpu_acc = gpu_dev.type == "cuda"
+                        acc_dev = gpu_dev if use_gpu_acc else torch.device("cpu")
+                        h_head_sum = torch.zeros((d_head, d_head), dtype=torch.float64, device=acc_dev)
                         head_tokens = 0
                         counts = torch.zeros((e_cnt,), dtype=torch.int64)
                         routed_per_sample: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
                         for xh in xh_list:
                             xh_dev = xh.to(device=gpu_dev, dtype=comp_dt)
-                            h_head_sum.add_(_syrk_f64_cpu(xh_dev, device=gpu_dev))
+                            if use_gpu_acc:
+                                xf = xh_dev.float()
+                                h_head_sum.add_((xf.t() @ xf).to(torch.float64))
+                                del xf
+                            else:
+                                h_head_sum.add_(_syrk_f64_cpu(xh_dev, device=gpu_dev))
                             head_tokens += int(xh_dev.shape[0])
                             g_ids, _probs, offs = route_head_tokens(
                                 xh_dev,
@@ -1499,7 +1506,7 @@ def quantize_magi2_checkpoint(
 
                         top_e = int(torch.argmax(counts).item()) if int(counts.sum().item()) > 0 else 0
                         top_cnt = int(counts[top_e].item())
-                        h_e_sum = torch.zeros((d_head, d_head), dtype=torch.float64)
+                        h_e_sum = torch.zeros((d_head, d_head), dtype=torch.float64, device=acc_dev)
                         routed_x_chunks: list[torch.Tensor] = []
                         for xh, g_ids_c, offs_c in routed_per_sample:
                             st_e = int(offs_c[top_e].item())
@@ -1508,20 +1515,28 @@ def quantize_magi2_checkpoint(
                                 idx_e = g_ids_c[st_e:en_e].long()
                                 x_sel = xh.index_select(0, idx_e)
                                 routed_x_chunks.append(x_sel)
-                                h_e_sum.add_(_syrk_f64_cpu(x_sel.to(device=gpu_dev, dtype=comp_dt), device=gpu_dev))
+                                if use_gpu_acc:
+                                    xf = x_sel.to(device=gpu_dev, dtype=torch.float32)
+                                    h_e_sum.add_((xf.t() @ xf).to(torch.float64))
+                                    del xf
+                                else:
+                                    h_e_sum.add_(_syrk_f64_cpu(x_sel.to(device=gpu_dev, dtype=comp_dt), device=gpu_dev))
+                        h_head_cpu = h_head_sum.cpu()
+                        h_e_cpu = h_e_sum.cpu()
+                        del h_head_sum, h_e_sum
                         h_head_norm = (
-                            h_head_sum / float(head_tokens)
+                            h_head_cpu / float(head_tokens)
                             if head_tokens > 0
                             else torch.eye(d_head, dtype=torch.float64)
                         )
                         h13_mat, _ = shrink_single_expert_hessian(
-                            h_e_sum if top_cnt > 0 else None,
+                            h_e_cpu if top_cnt > 0 else None,
                             None,
                             float(top_cnt),
                             h_head_norm,
                             min_tokens=min_tokens_shrink,
                         )
-                        del h_head_sum, h_head_norm, h_e_sum, routed_per_sample
+                        del h_head_cpu, h_head_norm, h_e_cpu, routed_per_sample
 
                         w13_rep = w13_h[top_e].detach().cpu().clone()
                         w2_rep = w2_h[top_e].detach().cpu().clone()
@@ -1529,12 +1544,12 @@ def quantize_magi2_checkpoint(
                         h2_mat: Optional[torch.Tensor] = None
                         if gptaq_w2 == "full":
                             w13_rep_dev = w13_rep.to(device=gpu_dev, dtype=comp_dt)
-                            h2_e_sum = torch.zeros((d_exp, d_exp), dtype=torch.float64)
-                            h2_head_sum = torch.zeros((d_exp, d_exp), dtype=torch.float64)
+                            h2_e_sum = torch.zeros((d_exp, d_exp), dtype=torch.float64, device=acc_dev)
+                            h2_head_sum = torch.zeros((d_exp, d_exp), dtype=torch.float64, device=acc_dev)
                             h2_head_tokens = 0
                             for x_sel in routed_x_chunks:
-                                for r0 in range(0, int(x_sel.shape[0]), 2048):
-                                    r1 = min(r0 + 2048, int(x_sel.shape[0]))
+                                for r0 in range(0, int(x_sel.shape[0]), 4096):
+                                    r1 = min(r0 + 4096, int(x_sel.shape[0]))
                                     xb = x_sel[r0:r1].to(device=gpu_dev, dtype=comp_dt)
                                     gu = torch.matmul(xb, w13_rep_dev.t())
                                     g_p, u_p = gu.chunk(2, dim=-1)
@@ -1545,11 +1560,16 @@ def quantize_magi2_checkpoint(
                                         limit=config.swiglu_limit,
                                         bias=config.swiglu_bias,
                                     ).to(comp_dt)
-                                    h2_e_sum.add_(_syrk_f64_cpu(act, device=gpu_dev))
+                                    if use_gpu_acc:
+                                        af = act.float()
+                                        h2_e_sum.add_((af.t() @ af).to(torch.float64))
+                                        del af
+                                    else:
+                                        h2_e_sum.add_(_syrk_f64_cpu(act, device=gpu_dev))
                                     del xb, gu, g_p, u_p, act
                             for xh in xh_list:
-                                for r0 in range(0, int(xh.shape[0]), 2048):
-                                    r1 = min(r0 + 2048, int(xh.shape[0]))
+                                for r0 in range(0, int(xh.shape[0]), 4096):
+                                    r1 = min(r0 + 4096, int(xh.shape[0]))
                                     xb = xh[r0:r1].to(device=gpu_dev, dtype=comp_dt)
                                     gu = torch.matmul(xb, w13_rep_dev.t())
                                     g_p, u_p = gu.chunk(2, dim=-1)
@@ -1560,23 +1580,31 @@ def quantize_magi2_checkpoint(
                                         limit=config.swiglu_limit,
                                         bias=config.swiglu_bias,
                                     ).to(comp_dt)
-                                    h2_head_sum.add_(_syrk_f64_cpu(act, device=gpu_dev))
+                                    if use_gpu_acc:
+                                        af = act.float()
+                                        h2_head_sum.add_((af.t() @ af).to(torch.float64))
+                                        del af
+                                    else:
+                                        h2_head_sum.add_(_syrk_f64_cpu(act, device=gpu_dev))
                                     h2_head_tokens += int(act.shape[0])
                                     del xb, gu, g_p, u_p, act
                             del w13_rep_dev
+                            h2_e_cpu = h2_e_sum.cpu()
+                            h2_head_cpu = h2_head_sum.cpu()
+                            del h2_e_sum, h2_head_sum
                             h2_head_norm = (
-                                h2_head_sum / float(h2_head_tokens)
+                                h2_head_cpu / float(h2_head_tokens)
                                 if h2_head_tokens > 0
                                 else torch.eye(d_exp, dtype=torch.float64)
                             )
                             h2_mat, _ = shrink_single_expert_hessian(
-                                h2_e_sum if top_cnt > 0 else None,
+                                h2_e_cpu if top_cnt > 0 else None,
                                 None,
                                 float(top_cnt),
                                 h2_head_norm,
                                 min_tokens=min_tokens_shrink,
                             )
-                            del h2_e_sum, h2_head_sum, h2_head_norm
+                            del h2_e_cpu, h2_head_cpu, h2_head_norm
                         del routed_x_chunks
 
                         sens_w13_w[h_idx] = w13_rep
@@ -1586,15 +1614,20 @@ def quantize_magi2_checkpoint(
 
                     on_head_probe = _probe_head_cb
 
-                cap_fp, y_fp_true, moe_in_fp_list, _merge_in_fp_list = capture_layer_inputs(
-                    layer_mod,
-                    samples_fp_p,
-                    set(selected_p.keys()),
-                    device=exec_dev,
-                    head_loader_fn=head_loader_p,
-                    head_devices=enc_devices if len(enc_devices) > 1 else None,
-                    on_head_loaded=on_head_probe,
-                )
+                prev_tf32_probe = torch.backends.cuda.matmul.allow_tf32
+                torch.backends.cuda.matmul.allow_tf32 = False
+                try:
+                    cap_fp, y_fp_true, moe_in_fp_list, _merge_in_fp_list = capture_layer_inputs(
+                        layer_mod,
+                        samples_fp_p,
+                        set(selected_p.keys()),
+                        device=exec_dev,
+                        head_loader_fn=head_loader_p,
+                        head_devices=enc_devices if len(enc_devices) > 1 else None,
+                        on_head_loaded=on_head_probe,
+                    )
+                finally:
+                    torch.backends.cuda.matmul.allow_tf32 = prev_tf32_probe
                 for local_mod in sorted(selected_p.keys()):
                     ck, tensor = selected_p[local_mod]
                     h_mat = compute_linear_hessian_only(cap_fp.pop(local_mod), device=exec_dev)
