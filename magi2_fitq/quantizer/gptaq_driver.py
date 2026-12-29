@@ -246,6 +246,10 @@ def capture_layer_inputs(
     *,
     device: torch.device | str = "cpu",
     head_loader_fn: Optional[Callable[[int], tuple[torch.Tensor, torch.Tensor]]] = None,
+    head_devices: Optional[list[torch.device]] = None,
+    on_head_loaded: Optional[
+        Callable[[int, torch.device, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]], None]
+    ] = None,
 ) -> tuple[dict[str, list[torch.Tensor]], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]:
     """Run `layer` on `samples` (streaming MoE heads one at a time if `head_loader_fn` is set).
 
@@ -388,16 +392,50 @@ def capture_layer_inputs(
         torch.empty((mi.shape[0], h_cnt, d_head), dtype=mi.dtype)
         for mi in moe_in_list
     ]
-    for h_idx in range(h_cnt):
-        w13_h, w2_h = head_loader_fn(h_idx)
+    rw_cpu = rw.detach().cpu()
+    eb_cpu = eb.detach().cpu()
+    del rw, eb
+
+    worker_devs: list[torch.device] = [dev]
+    if head_devices:
+        cuda_hdevs = [torch.device(d) for d in head_devices if torch.device(d).type == "cuda"]
+        if len(cuda_hdevs) > 1:
+            worker_devs = cuda_hdevs[:h_cnt]
+
+    head_io_lock = threading.Lock()
+
+    def _run_one_head(h_idx: int, gpu_dev: torch.device) -> None:
+        with head_io_lock:
+            w13_h, w2_h = head_loader_fn(h_idx)
+        rw_h = rw_cpu[h_idx].to(device=gpu_dev)
+        eb_h = eb_cpu[h_idx].to(device=gpu_dev)
+
+        # Stage entire head (w13_h + w2_h) on gpu_dev ONCE across all calibration samples & chunks
+        # whenever VRAM allows (eliminates ~30x redundant PCIe transfers per head!).
+        w13_exec: torch.Tensor = w13_h
+        w2_exec: torch.Tensor = w2_h
+        staged_on_gpu = False
+        if gpu_dev.type == "cuda":
+            need_bytes = int(w13_h.nbytes + w2_h.nbytes)
+            free_bytes, _ = torch.cuda.mem_get_info(gpu_dev)
+            if need_bytes + (2 << 30) < free_bytes:
+                try:
+                    w13_exec = w13_h.to(device=gpu_dev, dtype=comp_dtype)
+                    w2_exec = w2_h.to(device=gpu_dev, dtype=comp_dtype)
+                    staged_on_gpu = True
+                except torch.cuda.OutOfMemoryError:
+                    w13_exec = w13_h
+                    w2_exec = w2_h
+                    torch.cuda.empty_cache()
+
         for s_idx, mi_cpu in enumerate(moe_in_list):
-            xh = mi_cpu.view(-1, h_cnt, d_head)[:, h_idx].to(device=dev)
+            xh = mi_cpu.view(-1, h_cnt, d_head)[:, h_idx].to(device=gpu_dev)
             routed_accum[s_idx][:, h_idx] = execute_dense_head_streamed(
                 xh,
-                rw[h_idx],
-                eb[h_idx],
-                w13_h,
-                w2_h,
+                rw_h,
+                eb_h,
+                w13_exec,
+                w2_exec,
                 top_k=moe.top_k,
                 route_scale=moe.route_scale,
                 score_func=moe.score_func,
@@ -408,7 +446,59 @@ def capture_layer_inputs(
                 swiglu_bias=moe.swiglu_bias,
             ).detach().cpu()
             del xh
-        del w13_h, w2_h
+
+        if staged_on_gpu:
+            del w13_exec, w2_exec
+        if on_head_loaded is not None:
+            on_head_loaded(h_idx, gpu_dev, rw_h, eb_h, w13_h, w2_h, moe_in_list)
+        del w13_h, w2_h, rw_h, eb_h
+        if gpu_dev.type == "cuda" and gpu_dev != dev:
+            torch.cuda.empty_cache()
+
+    if len(worker_devs) > 1 and h_cnt > 1:
+        q_heads: queue.Queue[int] = queue.Queue()
+        for h_i in range(h_cnt):
+            q_heads.put(h_i)
+        abort_ev = threading.Event()
+        worker_errs: list[BaseException] = []
+        err_lock = threading.Lock()
+
+        def _worker(gdev: torch.device) -> None:
+            try:
+                with torch.cuda.device(gdev):
+                    while not abort_ev.is_set():
+                        try:
+                            hi = q_heads.get_nowait()
+                        except queue.Empty:
+                            return
+                        _run_one_head(hi, gdev)
+            except BaseException as exc:
+                abort_ev.set()
+                with err_lock:
+                    worker_errs.append(exc)
+
+        threads = [
+            threading.Thread(target=_worker, args=(gd,), name=f"magi2-capture-gpu{gd.index}", daemon=True)
+            for gd in worker_devs
+        ]
+        started_t: list[threading.Thread] = []
+        try:
+            for t in threads:
+                t.start()
+                started_t.append(t)
+            for t in started_t:
+                t.join()
+        except BaseException:
+            abort_ev.set()
+            raise
+        finally:
+            for t in started_t:
+                t.join()
+        if worker_errs:
+            raise worker_errs[0]
+    else:
+        for h_i in range(h_cnt):
+            _run_one_head(h_i, dev)
 
     post_fn = FlagshipHyperConnection.post if layer.mhc_style == "flagship" else preview_mhc_post
     for s_idx, (s_after_attn_c, h_post_m_c, h_res_m_c, shared_spec_c, ctx_sizes) in enumerate(cached_state):

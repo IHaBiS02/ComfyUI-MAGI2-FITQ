@@ -1451,47 +1451,42 @@ def quantize_magi2_checkpoint(
                     if is_moe_layer
                     else None
                 )
-                cap_fp, y_fp_true, moe_in_fp_list, _merge_in_fp_list = capture_layer_inputs(
-                    layer_mod, samples_fp_p, set(selected_p.keys()), device=exec_dev, head_loader_fn=head_loader_p
-                )
-                for local_mod in sorted(selected_p.keys()):
-                    ck, tensor = selected_p[local_mod]
-                    h_mat = compute_linear_hessian_only(cap_fp.pop(local_mod), device=exec_dev)
-                    sensitivity_stats[ck] = probe_core_linear_sensitivity(
-                        tensor, h_mat, rot_in_max=rot_in_max, device=probe_dev, interop=interop
-                    )
-                    del h_mat
+                h_cnt = config.moe.num_heads if is_moe_layer else 0
+                sens_w13_w: list[Optional[torch.Tensor]] = [None] * h_cnt
+                sens_w13_h: list[Optional[torch.Tensor]] = [None] * h_cnt
+                sens_w2_w: list[Optional[torch.Tensor]] = [None] * h_cnt
+                sens_w2_h: list[Optional[torch.Tensor]] = [None] * h_cnt
+                on_head_probe = None
 
                 if is_moe_layer:
                     moe_mod = layer_mod.mlp.moe_mlp
-                    h_cnt = config.moe.num_heads
                     e_cnt = config.moe.num_experts
                     d_head = config.moe_d_head
                     d_exp = config.moe.expert_intermediate_size
                     comp_dt = _infer_layer_dtype(layer_mod)
-                    rw_all = moe_mod.router.weight.detach().to(device=exec_dev).view(h_cnt, e_cnt, d_head)
-                    eb_all = moe_mod.router.expert_bias.detach().to(device=exec_dev).view(h_cnt, e_cnt)
 
-                    sens_w13_w: list[torch.Tensor] = []
-                    sens_w13_h: list[Optional[torch.Tensor]] = []
-                    sens_w2_w: list[torch.Tensor] = []
-                    sens_w2_h: list[Optional[torch.Tensor]] = []
-                    for h_idx in range(h_cnt):
-                        xh_list = [mi.view(-1, h_cnt, d_head)[:, h_idx] for mi in moe_in_fp_list]
-                        # Route through production `route_head_tokens` to find highest-traffic representative
-                        # expert `top_e` and compute exact shrunk routed Hessians (matching `gptaq_driver.py`!).
+                    def _probe_head_cb(
+                        h_idx: int,
+                        gpu_dev: torch.device,
+                        rw_h: torch.Tensor,
+                        eb_h: torch.Tensor,
+                        w13_h: torch.Tensor,
+                        w2_h: torch.Tensor,
+                        moe_in_list_cb: list[torch.Tensor],
+                    ) -> None:
+                        xh_list = [mi.view(-1, h_cnt, d_head)[:, h_idx] for mi in moe_in_list_cb]
                         h_head_sum = torch.zeros((d_head, d_head), dtype=torch.float64)
                         head_tokens = 0
                         counts = torch.zeros((e_cnt,), dtype=torch.int64)
                         routed_per_sample: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
                         for xh in xh_list:
-                            xh_dev = xh.to(device=exec_dev, dtype=comp_dt)
-                            h_head_sum.add_(_syrk_f64_cpu(xh_dev, device=exec_dev))
+                            xh_dev = xh.to(device=gpu_dev, dtype=comp_dt)
+                            h_head_sum.add_(_syrk_f64_cpu(xh_dev, device=gpu_dev))
                             head_tokens += int(xh_dev.shape[0])
                             g_ids, _probs, offs = route_head_tokens(
                                 xh_dev,
-                                rw_all[h_idx],
-                                eb_all[h_idx],
+                                rw_h,
+                                eb_h,
                                 top_k=moe_mod.top_k,
                                 route_scale=moe_mod.route_scale,
                                 score_func=moe_mod.score_func,
@@ -1513,7 +1508,7 @@ def quantize_magi2_checkpoint(
                                 idx_e = g_ids_c[st_e:en_e].long()
                                 x_sel = xh.index_select(0, idx_e)
                                 routed_x_chunks.append(x_sel)
-                                h_e_sum.add_(_syrk_f64_cpu(x_sel.to(device=exec_dev, dtype=comp_dt), device=exec_dev))
+                                h_e_sum.add_(_syrk_f64_cpu(x_sel.to(device=gpu_dev, dtype=comp_dt), device=gpu_dev))
                         h_head_norm = (
                             h_head_sum / float(head_tokens)
                             if head_tokens > 0
@@ -1528,21 +1523,19 @@ def quantize_magi2_checkpoint(
                         )
                         del h_head_sum, h_head_norm, h_e_sum, routed_per_sample
 
-                        w13_h, w2_h = extract_canonical_head_experts_from_weight_map(wmap, l_idx, h_idx, config)
                         w13_rep = w13_h[top_e].detach().cpu().clone()
                         w2_rep = w2_h[top_e].detach().cpu().clone()
-                        del w13_h, w2_h
 
                         h2_mat: Optional[torch.Tensor] = None
                         if gptaq_w2 == "full":
-                            w13_rep_dev = w13_rep.to(device=exec_dev, dtype=comp_dt)
+                            w13_rep_dev = w13_rep.to(device=gpu_dev, dtype=comp_dt)
                             h2_e_sum = torch.zeros((d_exp, d_exp), dtype=torch.float64)
                             h2_head_sum = torch.zeros((d_exp, d_exp), dtype=torch.float64)
                             h2_head_tokens = 0
                             for x_sel in routed_x_chunks:
                                 for r0 in range(0, int(x_sel.shape[0]), 2048):
                                     r1 = min(r0 + 2048, int(x_sel.shape[0]))
-                                    xb = x_sel[r0:r1].to(device=exec_dev, dtype=comp_dt)
+                                    xb = x_sel[r0:r1].to(device=gpu_dev, dtype=comp_dt)
                                     gu = torch.matmul(xb, w13_rep_dev.t())
                                     g_p, u_p = gu.chunk(2, dim=-1)
                                     act = swiglu7_pair(
@@ -1552,12 +1545,12 @@ def quantize_magi2_checkpoint(
                                         limit=config.swiglu_limit,
                                         bias=config.swiglu_bias,
                                     ).to(comp_dt)
-                                    h2_e_sum.add_(_syrk_f64_cpu(act, device=exec_dev))
+                                    h2_e_sum.add_(_syrk_f64_cpu(act, device=gpu_dev))
                                     del xb, gu, g_p, u_p, act
                             for xh in xh_list:
                                 for r0 in range(0, int(xh.shape[0]), 2048):
                                     r1 = min(r0 + 2048, int(xh.shape[0]))
-                                    xb = xh[r0:r1].to(device=exec_dev, dtype=comp_dt)
+                                    xb = xh[r0:r1].to(device=gpu_dev, dtype=comp_dt)
                                     gu = torch.matmul(xb, w13_rep_dev.t())
                                     g_p, u_p = gu.chunk(2, dim=-1)
                                     act = swiglu7_pair(
@@ -1567,7 +1560,7 @@ def quantize_magi2_checkpoint(
                                         limit=config.swiglu_limit,
                                         bias=config.swiglu_bias,
                                     ).to(comp_dt)
-                                    h2_head_sum.add_(_syrk_f64_cpu(act, device=exec_dev))
+                                    h2_head_sum.add_(_syrk_f64_cpu(act, device=gpu_dev))
                                     h2_head_tokens += int(act.shape[0])
                                     del xb, gu, g_p, u_p, act
                             del w13_rep_dev
@@ -1586,13 +1579,35 @@ def quantize_magi2_checkpoint(
                             del h2_e_sum, h2_head_sum, h2_head_norm
                         del routed_x_chunks
 
-                        sens_w13_w.append(w13_rep)
-                        sens_w13_h.append(h13_mat)
-                        sens_w2_w.append(w2_rep)
-                        sens_w2_h.append(h2_mat)
+                        sens_w13_w[h_idx] = w13_rep
+                        sens_w13_h[h_idx] = h13_mat
+                        sens_w2_w[h_idx] = w2_rep
+                        sens_w2_h[h_idx] = h2_mat
 
+                    on_head_probe = _probe_head_cb
+
+                cap_fp, y_fp_true, moe_in_fp_list, _merge_in_fp_list = capture_layer_inputs(
+                    layer_mod,
+                    samples_fp_p,
+                    set(selected_p.keys()),
+                    device=exec_dev,
+                    head_loader_fn=head_loader_p,
+                    head_devices=enc_devices if len(enc_devices) > 1 else None,
+                    on_head_loaded=on_head_probe,
+                )
+                for local_mod in sorted(selected_p.keys()):
+                    ck, tensor = selected_p[local_mod]
+                    h_mat = compute_linear_hessian_only(cap_fp.pop(local_mod), device=exec_dev)
+                    sensitivity_stats[ck] = probe_core_linear_sensitivity(
+                        tensor, h_mat, rot_in_max=rot_in_max, device=probe_dev, interop=interop
+                    )
+                    del h_mat
+
+                if is_moe_layer:
+                    d_head = config.moe_d_head
+                    d_exp = config.moe.expert_intermediate_size
                     sensitivity_stats[moe_bank_code_key(l_idx, "w13")] = probe_moe_bank_sensitivity(
-                        sens_w13_w,
+                        [w for w in sens_w13_w if w is not None],
                         sens_w13_h,
                         total_heads=h_cnt,
                         total_experts=config.moe.num_experts,
@@ -1603,7 +1618,7 @@ def quantize_magi2_checkpoint(
                         interop=interop,
                     )
                     sensitivity_stats[moe_bank_code_key(l_idx, "w2")] = probe_moe_bank_sensitivity(
-                        sens_w2_w,
+                        [w for w in sens_w2_w if w is not None],
                         sens_w2_h if gptaq_w2 == "full" else None,
                         total_heads=h_cnt,
                         total_experts=config.moe.num_experts,
@@ -1613,7 +1628,7 @@ def quantize_magi2_checkpoint(
                         device=probe_dev,
                         interop=interop,
                     )
-                    del sens_w13_w, sens_w13_h, sens_w2_w, sens_w2_h, rw_all, eb_all
+                    del sens_w13_w, sens_w13_h, sens_w2_w, sens_w2_h
 
                 samples_fp_p = [
                     Block0CalibrationSample(
