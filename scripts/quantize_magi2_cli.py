@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import json
 import logging
 import os
 from pathlib import Path
 import queue
 import re
+import signal
 import sys
 import threading
 import time
@@ -442,6 +444,11 @@ class _IncrementalHFShardUploader:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
+    if hasattr(signal, "SIGUSR2"):
+        try:
+            faulthandler.register(signal.SIGUSR2, all_threads=True)
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(description="Quantize Sand.ai MAGI-2 / MAGI-2-preview to layer-sharded FITQ 2.0.")
     ap.add_argument("--source", type=Path, default=None, help="Source Hugging Face checkpoint directory")
     ap.add_argument("--out", type=Path, default=None, help="Output layer-sharded FITQ 2.0 directory")

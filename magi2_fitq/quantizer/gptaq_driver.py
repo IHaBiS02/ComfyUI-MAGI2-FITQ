@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import queue
 import threading
+import time
 from typing import Callable, Optional, Sequence
 
 import torch
@@ -17,6 +19,7 @@ from ..kernels.fitq2_moe_bank import (
     Fitq2HeadWeights,
     _decode_bank_s8_centered,
     _quantize_act_head,
+    execute_fitq2_head,
 )
 from ..kernels.triton_grouped_int8 import grouped_int8_gemm, route_head_tokens
 from ..loader.nvme_streamer import _available_host_ram_bytes
@@ -544,17 +547,102 @@ def compute_linear_hessian_only(
     *,
     row_chunk: int = 4096,
     device: Optional[torch.device | str] = None,
+    devices: Optional[Sequence[torch.device | str]] = None,
 ) -> torch.Tensor:
     """Compute normalized `H = (1/N) X_q^T X_q` (FP64) for pure Block LDLQ (`gptaq_alpha == 0`).
 
-    Accumulates `H` directly on GPU when VRAM permits (1 final D2H copy instead of per-chunk D2H),
-    eliminating hundreds of GB of PCIe transfers on large core linears (K=6144..16384).
+    Accumulates `H` directly on GPU (and shards samples across multiple GPUs when `devices` is
+    provided) with 1 final D2H copy per GPU instead of per-chunk D2H transfers.
     """
     if not q_inputs:
         raise ValueError("Empty input list for compute_linear_hessian_only")
     dev = torch.device(device) if device is not None else q_inputs[0].device
     k = int(q_inputs[0].shape[-1])
     step = max(1, int(row_chunk))
+
+    cuda_devs: list[torch.device] = []
+    if devices is not None:
+        seen_d: set[torch.device] = set()
+        for d in devices:
+            td = torch.device(d)
+            if td.type == "cuda":
+                if td.index is None and torch.cuda.is_available():
+                    td = torch.device("cuda", torch.cuda.current_device())
+                if td not in seen_d:
+                    seen_d.add(td)
+                    cuda_devs.append(td)
+
+    if len(cuda_devs) > 1 and len(q_inputs) > 1:
+        need_bytes = k * k * 8 + k * k * 4 + step * k * 4
+        usable: list[torch.device] = []
+        for cd in cuda_devs:
+            try:
+                free_b, _ = torch.cuda.mem_get_info(cd)
+                if (need_bytes + (2 << 30)) < free_b:
+                    usable.append(cd)
+            except Exception:
+                pass
+        if len(usable) > 1:
+            n_w = min(len(usable), len(q_inputs))
+            active = usable[:n_w]
+            shards: list[list[torch.Tensor]] = [[] for _ in range(n_w)]
+            for idx_s, xq in enumerate(q_inputs):
+                shards[idx_s % n_w].append(xq)
+            part_h: list[Optional[torch.Tensor]] = [None] * n_w
+            part_n = [0] * n_w
+            errs: list[BaseException] = []
+            err_l = threading.Lock()
+
+            def _syrk_worker(w_idx: int, gdev: torch.device) -> None:
+                try:
+                    with torch.cuda.device(gdev):
+                        hg = torch.zeros((k, k), dtype=torch.float64, device=gdev)
+                        nt = 0
+                        for xq in shards[w_idx]:
+                            rows = int(xq.shape[0])
+                            if rows == 0:
+                                continue
+                            for r0 in range(0, rows, step):
+                                r1 = min(r0 + step, rows)
+                                xf = xq[r0:r1].to(device=gdev, dtype=torch.float32)
+                                hg.add_((xf.t() @ xf).to(dtype=torch.float64))
+                                del xf
+                            nt += rows
+                        part_h[w_idx] = hg.cpu()
+                        part_n[w_idx] = nt
+                        del hg
+                except BaseException as exc:
+                    with err_l:
+                        errs.append(exc)
+
+            with _TF32_SCOPE_LOCK:
+                prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+                torch.backends.cuda.matmul.allow_tf32 = False
+                threads = [
+                    threading.Thread(target=_syrk_worker, args=(wi, gd), name=f"magi2-syrk-gpu{gd.index}", daemon=True)
+                    for wi, gd in enumerate(active)
+                ]
+                try:
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join()
+                finally:
+                    for t in threads:
+                        t.join()
+                    torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+            if not errs:
+                total_tok = sum(part_n)
+                if total_tok <= 0:
+                    return torch.eye(k, dtype=torch.float64)
+                h_acc = torch.zeros((k, k), dtype=torch.float64)
+                for ph in part_h:
+                    if ph is not None:
+                        h_acc.add_(ph)
+                return h_acc * (1.0 / float(total_tok))
+            for cd in active:
+                with torch.cuda.device(cd):
+                    torch.cuda.empty_cache()
 
     use_gpu_acc = False
     if dev.type == "cuda":
@@ -563,31 +651,32 @@ def compute_linear_hessian_only(
         use_gpu_acc = (need_bytes + (2 << 30)) < free_bytes
 
     if use_gpu_acc:
-        prev_tf32 = torch.backends.cuda.matmul.allow_tf32
-        torch.backends.cuda.matmul.allow_tf32 = False
-        try:
-            h_gpu = torch.zeros((k, k), dtype=torch.float64, device=dev)
-            n_tok = 0
-            for xq in q_inputs:
-                rows = int(xq.shape[0])
-                if rows == 0:
-                    continue
-                for r0 in range(0, rows, step):
-                    r1 = min(r0 + step, rows)
-                    xf = xq[r0:r1].to(device=dev, dtype=torch.float32)
-                    h_gpu.add_((xf.t() @ xf).to(dtype=torch.float64))
-                    del xf
-                n_tok += rows
-            if n_tok <= 0:
+        with _TF32_SCOPE_LOCK:
+            prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+            torch.backends.cuda.matmul.allow_tf32 = False
+            try:
+                h_gpu = torch.zeros((k, k), dtype=torch.float64, device=dev)
+                n_tok = 0
+                for xq in q_inputs:
+                    rows = int(xq.shape[0])
+                    if rows == 0:
+                        continue
+                    for r0 in range(0, rows, step):
+                        r1 = min(r0 + step, rows)
+                        xf = xq[r0:r1].to(device=dev, dtype=torch.float32)
+                        h_gpu.add_((xf.t() @ xf).to(dtype=torch.float64))
+                        del xf
+                    n_tok += rows
+                if n_tok <= 0:
+                    del h_gpu
+                    return torch.eye(k, dtype=torch.float64)
+                h_out = (h_gpu * (1.0 / float(n_tok))).cpu()
                 del h_gpu
-                return torch.eye(k, dtype=torch.float64)
-            h_out = (h_gpu * (1.0 / float(n_tok))).cpu()
-            del h_gpu
-            return h_out
-        except torch.cuda.OutOfMemoryError:
-            torch.cuda.empty_cache()
-        finally:
-            torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+                return h_out
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+            finally:
+                torch.backends.cuda.matmul.allow_tf32 = prev_tf32
 
     h_sum = torch.zeros((k, k), dtype=torch.float64)
     n_tok = 0
@@ -714,6 +803,7 @@ def _route_head_samples(
     rw_dev = rw_h.to(device)
     eb_dev = eb_h.to(device)
     h_head = torch.zeros((d_head, d_head), dtype=torch.float64)
+    h_head_gpu = torch.zeros((d_head, d_head), dtype=torch.float64, device=device) if device.type == "cuda" else None
     counts = torch.zeros((num_experts,), dtype=torch.int64)
     head_tokens = 0
     routed_indices: list[tuple[torch.Tensor, torch.Tensor]] = []
@@ -722,6 +812,34 @@ def _route_head_samples(
     for mi_q in moe_in_q_list:
         xq_cpu = mi_q.view(-1, num_heads, d_head)[:, head_idx]
         rows = int(xq_cpu.shape[0])
+        # Fast full-sample GPU routing (zero per-chunk Python expert bucket stitching & zero per-chunk D2H syncs).
+        est_route_bytes = rows * (num_experts * 12 + top_k * 24 + d_head * 6)
+        if device.type == "cuda" and rows > 0 and est_route_bytes <= (512 << 20):
+            xq_dev = xq_cpu.to(device=device)
+            g_dev, _, off_dev = route_head_tokens(
+                xq_dev,
+                rw_dev,
+                eb_dev,
+                top_k=top_k,
+                route_scale=route_scale,
+                score_func=score_func,
+                route_norm=route_norm,
+                norm_eps=norm_eps,
+            )
+            assert h_head_gpu is not None
+            for r0 in range(0, rows, 16384):
+                r1 = min(r0 + 16384, rows)
+                xf = xq_dev[r0:r1].float()
+                h_head_gpu.add_((xf.t() @ xf).to(dtype=torch.float64))
+                del xf
+            gather_all = g_dev.to(device="cpu", dtype=torch.int32)
+            offsets_all = off_dev.to(device="cpu", dtype=torch.int32)
+            del xq_dev, g_dev, off_dev
+            head_tokens += rows
+            counts.add_(offsets_all.diff())
+            routed_indices.append((gather_all, offsets_all))
+            continue
+
         exp_buckets: list[list[torch.Tensor]] = [[] for _ in range(num_experts)]
         for r0 in range(0, rows, step):
             r1 = min(r0 + step, rows)
@@ -742,7 +860,12 @@ def _route_head_samples(
                 s_e, e_e = off_list[e], off_list[e + 1]
                 if e_e > s_e:
                     exp_buckets[e].append(g_cpu[s_e:e_e] + int(r0))
-            h_head.add_(_syrk_f64_cpu(xq_c, device=device))
+            if h_head_gpu is not None:
+                xf = xq_c.float()
+                h_head_gpu.add_((xf.t() @ xf).to(dtype=torch.float64))
+                del xf
+            else:
+                h_head.add_(_syrk_f64_cpu(xq_c, device=device))
             del xq_c, g_c, off_c
 
         offsets_list = [0]
@@ -763,6 +886,9 @@ def _route_head_samples(
         head_tokens += rows
         counts.add_(offsets_all.diff())
         routed_indices.append((gather_all, offsets_all))
+    if h_head_gpu is not None:
+        h_head.add_(h_head_gpu.cpu())
+        del h_head_gpu
     return routed_indices, h_head, counts, head_tokens
 
 
@@ -1538,6 +1664,10 @@ def quantize_moe_layer_sequential_gptaq(
         Optional[torch.Tensor],
         Optional[torch.Tensor],
     ]:
+        t_head_0 = time.perf_counter()
+        if head_dev.type == "cuda":
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(head_dev)
         with io_lock:
             if head_loader_fn is not None:
                 w13_h, w2_h = head_loader_fn(h)
@@ -1546,6 +1676,7 @@ def quantize_moe_layer_sequential_gptaq(
                 row0, row1 = h * e_cnt, (h + 1) * e_cnt
                 w13_h = moe.W_gate_up[row0:row1].detach().cpu()
                 w2_h = moe.W_down[row0:row1].detach().cpu()
+        t_io_done = time.perf_counter()
 
         routed, h_head_13, counts, head_tokens = _route_head_samples(
             h,
@@ -1563,6 +1694,7 @@ def quantize_moe_layer_sequential_gptaq(
             norm_eps=moe.norm_eps,
             device=head_dev,
         )
+        t_route_done = time.perf_counter()
         dead_cnt = int((counts == 0).sum().item())
         h_head_13_norm = _normalize_head_hessian(h_head_13, float(head_tokens))
 
@@ -1719,6 +1851,7 @@ def quantize_moe_layer_sequential_gptaq(
             return he, ce
 
         # Step 1: Quantize W13 first!
+        t_w13_h_done = time.perf_counter()
         s13, sr13, sin13, u13, rot13, sq13 = quantize_head_projection_bank(
             w13_h,
             layer_idx=layer.layer_idx,
@@ -1737,9 +1870,26 @@ def quantize_moe_layer_sequential_gptaq(
             allow_cpu_encoder=allow_cpu_encoder,
             interop=interop,
         )
+        t_w13_q_done = time.perf_counter()
         if sensitivity_collector is None and h_w13_fast_cpu is not None:
             del h_w13_fast_cpu
             h_w13_fast_cpu = None
+        if head_dev.type == "cuda":
+            torch.cuda.empty_cache()
+        if h == 0 and head_dev.type == "cuda":
+            logging.info(
+                "  [L%02d H%02d %s] W13 done: io=%.1fs route=%.1fs w13_h=%.1fs w13_q=%.1fs | alloc=%.2fG res=%.2fG peak=%.2fG",
+                layer.layer_idx,
+                h,
+                head_dev,
+                t_io_done - t_head_0,
+                t_route_done - t_io_done,
+                t_w13_h_done - t_route_done,
+                t_w13_q_done - t_w13_h_done,
+                torch.cuda.memory_allocated(head_dev) / (1 << 30),
+                torch.cuda.memory_reserved(head_dev) / (1 << 30),
+                torch.cuda.max_memory_allocated(head_dev) / (1 << 30),
+            )
 
         # Step 2: If collect_w2, stream causal (H_w2, C_w2) via chunked runtime-dtype W13 replay
         # (ZERO retained [T, I] activation matrices independent of calibration token count!).
@@ -1754,6 +1904,8 @@ def quantize_moe_layer_sequential_gptaq(
         sens_w2_h: Optional[torch.Tensor] = None
         try:
             w2_provider: Optional[Callable[[int], tuple[Optional[torch.Tensor], Optional[torch.Tensor]]]] = None
+            w2_fast_used = False
+            w2_on_gpu = False
             if collect_w2:
                 w13_s8, sm13, rc13 = _decode_bank_s8_centered(
                     code_w13, s13.to(head_dev), 2 * d_expert, d_head, interop
@@ -1765,6 +1917,8 @@ def quantize_moe_layer_sequential_gptaq(
                 w2_buf_bytes = e_cnt * d_expert * d_expert * 4
                 can_fast_w2 = False
                 if pure_ldlq and xq_head_dev is not None and w2_buf_bytes <= (6 << 30):
+                    if head_dev.type == "cuda":
+                        torch.cuda.empty_cache()
                     free_v_w2, _ = torch.cuda.mem_get_info(head_dev)
                     fits_gpu = (w2_buf_bytes + (6 << 30)) <= free_v_w2
                     avail_ram = _available_host_ram_bytes()
@@ -1774,6 +1928,7 @@ def quantize_moe_layer_sequential_gptaq(
                     )
                     can_fast_w2 = fits_gpu or fits_host
                 if can_fast_w2:
+                    w2_fast_used = True
                     assert xq_head_dev is not None
                     h_w2_fast_sum, h_head_w2 = _collect_head_w2_hessians_fast_ldlq(
                         xq_head_dev,
@@ -1792,12 +1947,15 @@ def quantize_moe_layer_sequential_gptaq(
                         device=head_dev,
                         interop=interop,
                     )
+                    w2_on_gpu = bool(h_w2_fast_sum.is_cuda)
                     # Free W13 decoded GPU bank and head activations immediately before batched W2 LDLQ (~1.6 GiB on Flagship).
                     del w13_s8, eff13, raw_eff13, sign13_dev
                     w13_s8 = eff13 = raw_eff13 = sign13_dev = None
                     if xq_head_dev is not None:
                         del xq_head_dev
                         xq_head_dev = None
+                    if head_dev.type == "cuda":
+                        torch.cuda.empty_cache()
                     h_head_w2_norm = _normalize_head_hessian(h_head_w2, float(counts.sum().item()))
                     h_head_w2_norm_gpu = (
                         h_head_w2_norm.to(device=h_w2_fast_sum.device, dtype=torch.float32)
@@ -1902,6 +2060,20 @@ def quantize_moe_layer_sequential_gptaq(
 
                     w2_provider = _w2_hc_provider
 
+            t_w2_h_done = time.perf_counter()
+            if h == 0 and head_dev.type == "cuda":
+                logging.info(
+                    "  [L%02d H%02d %s] W2_H done in %.1fs (fast=%s gpu=%s) | alloc=%.2fG res=%.2fG peak=%.2fG",
+                    layer.layer_idx,
+                    h,
+                    head_dev,
+                    t_w2_h_done - t_w13_q_done,
+                    w2_fast_used,
+                    w2_on_gpu,
+                    torch.cuda.memory_allocated(head_dev) / (1 << 30),
+                    torch.cuda.memory_reserved(head_dev) / (1 << 30),
+                    torch.cuda.max_memory_allocated(head_dev) / (1 << 30),
+                )
             s2, sr2, sin2, u2, rot2, sq2 = quantize_head_projection_bank(
                 w2_h,
                 layer_idx=layer.layer_idx,
@@ -1920,6 +2092,25 @@ def quantize_moe_layer_sequential_gptaq(
                 allow_cpu_encoder=allow_cpu_encoder,
                 interop=interop,
             )
+            t_w2_q_done = time.perf_counter()
+            if head_dev.type == "cuda" and (h == 0 or h == h_cnt - 1 or (h % 4) == 0):
+                logging.info(
+                    "  [L%02d H%02d/%02d %s] head done in %.1fs (io=%.1f route=%.1f w13h=%.1f w13q=%.1f w2h=%.1f[fast=%s,gpu=%s] w2q=%.1f) | peak=%.2fG",
+                    layer.layer_idx,
+                    h + 1,
+                    h_cnt,
+                    head_dev,
+                    t_w2_q_done - t_head_0,
+                    t_io_done - t_head_0,
+                    t_route_done - t_io_done,
+                    t_w13_h_done - t_route_done,
+                    t_w13_q_done - t_w13_h_done,
+                    t_w2_h_done - t_w13_q_done,
+                    w2_fast_used,
+                    w2_on_gpu,
+                    t_w2_q_done - t_w2_h_done,
+                    torch.cuda.max_memory_allocated(head_dev) / (1 << 30),
+                )
             if sensitivity_collector is not None:
                 # Pick highest-traffic expert in this head for exact H-weighted 2-point sensitivity probing.
                 # `.clone()` detaches storage so the full [E, N, K] BF16 bank is freed immediately!
@@ -2152,3 +2343,137 @@ def quantize_moe_layer_sequential_gptaq(
         "mean_sqnr_w2_db": sum(sqnr2_vals) / max(1, len(sqnr2_vals)),
     }
     return heads_out, next_fp, next_q, metrics
+
+
+@torch.no_grad()
+def eval_fitq2_moe_heads_multi_gpu(
+    layer: Magi2TransformerLayer,
+    heads: Sequence[Fitq2HeadWeights],
+    moe_in_q_list: list[torch.Tensor],
+    *,
+    devices: Sequence[torch.device | str],
+    comp_dtype: torch.dtype,
+    interop: Optional[FitqInterop] = None,
+) -> list[torch.Tensor]:
+    """Evaluate quantized `FITQMHLMoEBank` across all calibration samples with 1 decode per head & multi-GPU parallelism."""
+    interop = interop or get_fitq_interop()
+    moe = layer.mlp.moe_mlp
+    h_cnt = moe.num_heads
+    e_cnt = moe.num_experts
+    d_head = moe.d_head
+    d_expert = moe.d_expert
+    rw_cpu = moe.router.weight.detach().cpu().view(h_cnt, e_cnt, d_head)
+    eb_cpu = moe.router.expert_bias.detach().cpu().view(h_cnt, e_cnt)
+
+    out_heads = [
+        torch.empty((int(mi.shape[0]), h_cnt, d_head), dtype=comp_dtype)
+        for mi in moe_in_q_list
+    ]
+    resolved_devs: list[torch.device] = []
+    seen_d: set[torch.device] = set()
+    for d in devices:
+        td = torch.device(d)
+        if td.type == "cuda" and td.index is None and torch.cuda.is_available():
+            td = torch.device("cuda", torch.cuda.current_device())
+        if td not in seen_d:
+            seen_d.add(td)
+            resolved_devs.append(td)
+    if not resolved_devs:
+        resolved_devs = [torch.device("cpu")]
+
+    cuda_workers = [d for d in resolved_devs if d.type == "cuda"]
+
+    def _run_head_eval(h_idx: int, gdev: torch.device) -> None:
+        hw_dev = heads[h_idx].to(gdev)
+        rw_h = rw_cpu[h_idx].to(device=gdev)
+        eb_h = eb_cpu[h_idx].to(device=gdev)
+        pre_w13 = _decode_bank_s8_centered(
+            hw_dev.code_w13, hw_dev.w13_streams, 2 * d_expert, d_head, interop
+        )
+        pre_w2 = _decode_bank_s8_centered(
+            hw_dev.code_w2, hw_dev.w2_streams, d_head, d_expert, interop
+        )
+        try:
+            for s_idx, mi_cpu in enumerate(moe_in_q_list):
+                xh = mi_cpu.view(-1, h_cnt, d_head)[:, h_idx].to(device=gdev, dtype=comp_dtype)
+                yh = execute_fitq2_head(
+                    xh,
+                    hw_dev,
+                    rw_h,
+                    eb_h,
+                    top_k=moe.top_k,
+                    route_scale=moe.route_scale,
+                    score_func=moe.score_func,
+                    route_norm=moe.route_norm,
+                    norm_eps=moe.norm_eps,
+                    swiglu_alpha=moe.swiglu_alpha,
+                    swiglu_limit=moe.swiglu_limit,
+                    swiglu_bias=moe.swiglu_bias,
+                    interop=interop,
+                    predecoded_w13=pre_w13,
+                    predecoded_w2=pre_w2,
+                )
+                out_heads[s_idx][:, h_idx].copy_(yh.to(device="cpu", dtype=comp_dtype))
+                del xh, yh
+        finally:
+            del pre_w13, pre_w2, hw_dev, rw_h, eb_h
+            if gdev.type == "cuda":
+                torch.cuda.empty_cache()
+
+    if len(cuda_workers) > 1 and h_cnt > 1:
+        active = cuda_workers[:h_cnt]
+        _prewarm_fitq_cuda_runtime(active, interop, beam=32)
+        for wd in active:
+            _warmup_triton_grouped_int8_once(wd, 2 * d_expert, d_head, num_experts=e_cnt)
+            _warmup_triton_grouped_int8_once(wd, d_head, d_expert, num_experts=e_cnt)
+        q_h: queue.Queue[int] = queue.Queue()
+        for hi in range(h_cnt):
+            q_h.put(hi)
+        abort_ev = threading.Event()
+        errs: list[BaseException] = []
+        err_l = threading.Lock()
+
+        def _worker(gd: torch.device) -> None:
+            try:
+                with torch.cuda.device(gd):
+                    while not abort_ev.is_set():
+                        try:
+                            hi = q_h.get_nowait()
+                        except queue.Empty:
+                            return
+                        _run_head_eval(hi, gd)
+            except BaseException as exc:
+                abort_ev.set()
+                with err_l:
+                    errs.append(exc)
+
+        threads = [
+            threading.Thread(target=_worker, args=(wd,), name=f"magi2-eval-gpu{wd.index}", daemon=True)
+            for wd in active
+        ]
+        started: list[threading.Thread] = []
+        try:
+            for t in threads:
+                t.start()
+                started.append(t)
+            for t in started:
+                t.join()
+        except BaseException:
+            abort_ev.set()
+            raise
+        finally:
+            for t in started:
+                t.join()
+        if errs:
+            raise errs[0]
+    else:
+        target_dev = resolved_devs[0]
+        if target_dev.type == "cuda":
+            with torch.cuda.device(target_dev):
+                for hi in range(h_cnt):
+                    _run_head_eval(hi, target_dev)
+        else:
+            for hi in range(h_cnt):
+                _run_head_eval(hi, target_dev)
+
+    return [oh.reshape(-1, h_cnt * d_head) for oh in out_heads]

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 from typing import Callable, Optional, Sequence
 
@@ -301,6 +302,11 @@ def _single_rotated_reverse_cholesky_gpu(
         return _solve(torch.float64, verify=False)
     except torch.cuda.OutOfMemoryError:
         torch.cuda.empty_cache()
+        logging.warning(
+            "GPU FP64 Cholesky OOM on %s (k=%d); falling back to CPU FP64 reverse_cholesky",
+            gpu,
+            int(h_mat.shape[0]),
+        )
         sign_cpu = None if sign_in_gpu is None else sign_in_gpu.detach().cpu()
         u_e, dead_e = interop.ldlq.reverse_cholesky(
             h_mat.detach().cpu(), damp, device=torch.device("cpu"), rot_in=rot_in, sign_in=sign_cpu, cholesky_dtype="fp64"
@@ -331,6 +337,13 @@ def _batched_rotated_reverse_cholesky(
 
     u_out = torch.empty((bsz_total, k, k), dtype=torch.float32, device=gpu)
     dead_out = torch.empty((bsz_total, k), dtype=torch.bool, device=gpu)
+    fp64_retry_cnt = 0
+    bad_info_cnt = 0
+    bad_diag_cnt = 0
+    bad_rel_cnt = 0
+    bad_inv_cnt = 0
+    oom_exc_cnt = 0
+    last_exc_msg = ""
 
     need_tf32_lock = (
         solve_dtype == torch.float32
@@ -373,18 +386,23 @@ def _batched_rotated_reverse_cholesky(
                 h_flip = h_work.flip(-2, -1)
                 del h_work
                 chol, info = torch.linalg.cholesky_ex(h_flip, check_errors=False)
-                bad_mask = info != 0
+                bad_info = info != 0
+                bad_mask = bad_info
                 v_probe = None
                 if solve_dtype == torch.float32:
                     diag_min = chol.diagonal(dim1=-2, dim2=-1).abs().amin(dim=1)
-                    bad_mask = bad_mask | (~torch.isfinite(diag_min)) | (diag_min < 1e-6)
+                    bad_diag = (~torch.isfinite(diag_min)) | (diag_min < 1e-6)
                     gen = torch.Generator(device=gpu).manual_seed(0)
                     v_probe = torch.randn((bsz, k, 4), dtype=solve_dtype, device=gpu, generator=gen)
                     lhs = torch.bmm(chol, torch.bmm(chol.transpose(-1, -2), v_probe))
                     rhs = torch.bmm(h_flip, v_probe)
                     rel = (lhs - rhs).flatten(1).norm(dim=1) / rhs.flatten(1).norm(dim=1).clamp_min(1e-12)
                     del lhs, rhs
-                    bad_mask = bad_mask | (~torch.isfinite(rel)) | (rel > 1e-3)
+                    bad_rel = (~torch.isfinite(rel)) | (rel > 1e-3)
+                    bad_info_cnt += int(bad_info.sum().item())
+                    bad_diag_cnt += int(bad_diag.sum().item())
+                    bad_rel_cnt += int(bad_rel.sum().item())
+                    bad_mask = bad_mask | bad_diag | bad_rel
                 del h_flip
 
                 # Solve good experts in one batched triangular solve; only retry truly failing experts in FP64!
@@ -402,6 +420,7 @@ def _batched_rotated_reverse_cholesky(
                             / vp_g.flatten(1).norm(dim=1).clamp_min(1e-12)
                         )
                         bad_inv = (~torch.isfinite(inv_res)) | (inv_res > 1e-3)
+                        bad_inv_cnt += int(bad_inv.sum().item())
                     else:
                         bad_inv = ~torch.isfinite(inv_g).flatten(1).all(dim=1)
                     u_g = inv_g.flip(-2, -1).to(torch.float32)
@@ -420,6 +439,7 @@ def _batched_rotated_reverse_cholesky(
                                 u_out[c0 + orig_i].copy_(u_g[pos])
                                 dead_out[c0 + orig_i].copy_(dead[orig_i])
                         for orig_i in retry_locals:
+                            fp64_retry_cnt += 1
                             u_e, d_e = _single_rotated_reverse_cholesky_gpu(
                                 sub[orig_i], damp=damp, rot_in=rot_in, sign_in_gpu=sign_in_gpu, gpu=gpu, interop=interop, force_fp64=True
                             )
@@ -428,6 +448,7 @@ def _batched_rotated_reverse_cholesky(
                     del chol_g, u_g
                 else:
                     for orig_i in range(bsz):
+                        fp64_retry_cnt += 1
                         u_e, d_e = _single_rotated_reverse_cholesky_gpu(
                             sub[orig_i], damp=damp, rot_in=rot_in, sign_in_gpu=sign_in_gpu, gpu=gpu, interop=interop, force_fp64=True
                         )
@@ -437,7 +458,9 @@ def _batched_rotated_reverse_cholesky(
             finally:
                 if ctx is not None:
                     ctx.__exit__(None, None, None)
-        except (torch.cuda.OutOfMemoryError, torch.linalg.LinAlgError, RuntimeError):
+        except (torch.cuda.OutOfMemoryError, torch.linalg.LinAlgError, RuntimeError) as exc:
+            oom_exc_cnt += bsz
+            last_exc_msg = f"{type(exc).__name__}: {exc}"
             torch.cuda.empty_cache()
             for orig_i, h_mat in enumerate(sub):
                 u_e, d_e = _single_rotated_reverse_cholesky_gpu(
@@ -446,6 +469,20 @@ def _batched_rotated_reverse_cholesky(
                 u_out[c0 + orig_i].copy_(u_e)
                 dead_out[c0 + orig_i].copy_(d_e)
 
+    if fp64_retry_cnt > 0 or oom_exc_cnt > 0:
+        logging.warning(
+            "Batched Cholesky on %s (k=%d, bsz=%d): fp64_retries=%d (info=%d diag=%d rel=%d inv=%d), chunk_fallbacks=%d (%s)",
+            gpu,
+            k,
+            bsz_total,
+            fp64_retry_cnt,
+            bad_info_cnt,
+            bad_diag_cnt,
+            bad_rel_cnt,
+            bad_inv_cnt,
+            oom_exc_cnt,
+            last_exc_msg[:120],
+        )
     return u_out, dead_out
 
 
@@ -505,6 +542,7 @@ def _quantize_head_bank_batched_cuda(
         return streams, s_row, float(unit), sqnr_sum / max(1, e_cnt)
 
     # Batched Block LDLQ across `batch_e` experts simultaneously (saturates all SMs on 128-170 SM GPUs!).
+    torch.cuda.empty_cache()
     sign_in_gpu = None if sign_u8 is None else sign_u8.to(device=gpu, non_blocking=False)
     s_row_min = float(torch.finfo(torch.float32).tiny)
     s_row_max = float(torch.finfo(torch.float32).max)

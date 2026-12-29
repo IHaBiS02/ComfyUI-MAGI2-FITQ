@@ -191,6 +191,7 @@ def execute_fitq2_head(
     max_activation_bytes: Optional[int] = None,
     interop: Optional[FitqInterop] = None,
     predecoded_w13: Optional[tuple[torch.Tensor, float, float]] = None,
+    predecoded_w2: Optional[tuple[torch.Tensor, float, float]] = None,
 ) -> torch.Tensor:
     """Run one routed MoE head (`x_h [S, D]` -> `[S, D]`) using FITQ 2.0 3D banks & head-shared `sign_in`.
 
@@ -218,9 +219,12 @@ def execute_fitq2_head(
         w13_s8, sm13, rc13 = _decode_bank_s8_centered(
             head_weights.code_w13, head_weights.w13_streams, 2 * d_expert, d_head, interop
         )
-    w2_s8, sm2, rc2 = _decode_bank_s8_centered(
-        head_weights.code_w2, head_weights.w2_streams, d_head, d_expert, interop
-    )
+    if predecoded_w2 is not None:
+        w2_s8, sm2, rc2 = predecoded_w2
+    else:
+        w2_s8, sm2, rc2 = _decode_bank_s8_centered(
+            head_weights.code_w2, head_weights.w2_streams, d_head, d_expert, interop
+        )
     raw_eff13 = head_weights.w13_s_row.float() * float(head_weights.unit_w13)
     eff13 = raw_eff13 * float(sm13)
     raw_eff2 = head_weights.w2_s_row.float() * float(head_weights.unit_w2)

@@ -57,7 +57,7 @@ from ..loader.key_mapper import (
 from ..loader.model_loader import _attach_fitq2_linear, validate_checkpoint_structure
 from ..model.attention import validate_local_attn_spec
 from ..model.dit import Magi2PreAdapter, Magi2Transformer, Magi2TransformerLayer, build_local_attn_spec_for_config
-from ..model.mhc import VIDEO, ForwardContext, swiglu7_pair
+from ..model.mhc import VIDEO, FlagshipHyperConnection, ForwardContext, preview_mhc_post, swiglu7, swiglu7_pair
 from .calib_flow import Block0CalibrationSample, DEFAULT_CALIB_SIGMAS, build_flow_matching_block0_samples
 from .gptaq_driver import (
     _infer_layer_dtype,
@@ -67,6 +67,7 @@ from .gptaq_driver import (
     capture_layer_inputs,
     compute_linear_hessian_only,
     compute_linear_stats_from_pairs,
+    eval_fitq2_moe_heads_multi_gpu,
     extract_moe_inputs_for_samples,
     quantize_moe_layer_sequential_gptaq,
 )
@@ -1247,6 +1248,113 @@ def _quantize_and_record_core_linear(
         _attach_fitq2_linear(layer_mod, local_mod, q.streams, q.s_row, conf, sign_in_i32, None, interop, exec_dev)
 
 
+def _quantize_and_record_core_linears_parallel(
+    core_out: dict[str, torch.Tensor],
+    layer_mod: Optional[Magi2TransformerLayer],
+    jobs: list[tuple[str, str, torch.Tensor, str, Optional[torch.Tensor], Optional[torch.Tensor]]],
+    *,
+    rot_in_max: int,
+    beam: int,
+    starts: int,
+    gptaq_alpha: float,
+    enc_devices: Sequence[torch.device],
+    exec_dev: torch.device,
+    interop: FitqInterop,
+) -> None:
+    """Quantize 2+ independent core linears in parallel across separate CUDA GPUs, then record on main thread."""
+    cuda_devs = [d for d in enc_devices if d.type == "cuda"]
+    if len(jobs) <= 1 or len(cuda_devs) <= 1:
+        enc0 = enc_devices[0] if enc_devices else None
+        for ck, local_mod, tensor, code, h_mat, c_mat in jobs:
+            _quantize_and_record_core_linear(
+                core_out,
+                layer_mod,
+                ck,
+                local_mod,
+                tensor,
+                code,
+                h_mat=h_mat,
+                c_mat=c_mat,
+                rot_in_max=rot_in_max,
+                beam=beam,
+                starts=starts,
+                gptaq_alpha=gptaq_alpha,
+                enc_dev=enc0,
+                exec_dev=exec_dev,
+                interop=interop,
+            )
+        return
+
+    active = cuda_devs[: len(jobs)]
+    _prewarm_fitq_cuda_runtime(active, interop, beam=beam)
+    results: list[Optional[Any]] = [None] * len(jobs)
+    errs: list[BaseException] = []
+    err_lock = threading.Lock()
+
+    def _run_job(j_idx: int, gdev: torch.device) -> None:
+        try:
+            _, _, tensor, code, h_mat, c_mat = jobs[j_idx]
+            rot_in = select_rot_in(tensor.shape[1], rot_in_max)
+            with torch.cuda.device(gdev):
+                results[j_idx] = interop.encoder.quantize_matrix(
+                    tensor,
+                    code,
+                    H=h_mat,
+                    C=c_mat,
+                    rot_in=rot_in,
+                    rot_out=1,
+                    beam=beam,
+                    starts=starts,
+                    gptaq_alpha=gptaq_alpha,
+                    compute_device=gdev,
+                    output_device="cpu",
+                )
+        except BaseException as exc:
+            with err_lock:
+                errs.append(exc)
+
+    threads = [
+        threading.Thread(
+            target=_run_job,
+            args=(ji, active[ji % len(active)]),
+            name=f"magi2-core-gpu{active[ji % len(active)].index}",
+            daemon=True,
+        )
+        for ji in range(len(jobs))
+    ]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        for t in threads:
+            t.join()
+    if errs:
+        raise errs[0]
+
+    for ji, (ck, local_mod, _, _, _, _) in enumerate(jobs):
+        q = results[ji]
+        assert q is not None
+        prefix = ck[: -len(".weight")]
+        sign_in_i32 = None if q.sign_in is None else q.sign_in.view(torch.int32)
+        conf = {
+            "format": "fitq2",
+            "version": "2.0",
+            "code": q.code,
+            "unit": float(q.unit),
+            "rot_in": int(q.rot_in),
+            "rot_out": int(q.rot_out),
+        }
+        core_out[f"{prefix}.weight"] = q.streams
+        core_out[f"{prefix}.weight_scale"] = q.s_row.float()
+        if sign_in_i32 is not None:
+            core_out[f"{prefix}.weight_sign_in"] = sign_in_i32
+        core_out[f"{prefix}.comfy_quant"] = _encode_json_u8(conf)
+        if layer_mod is not None:
+            _attach_fitq2_linear(layer_mod, local_mod, q.streams, q.s_row, conf, sign_in_i32, None, interop, exec_dev)
+
+
 @torch.no_grad()
 def _atomic_save_safetensors(tensors: dict[str, torch.Tensor], dst_path: Path) -> None:
     tmp = dst_path.parent / f".{dst_path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
@@ -1351,7 +1459,16 @@ _RESUME_STATE_NAME = "resume_state.json"
 
 
 def _calib_hidden_filename(layer_idx: int) -> str:
+    return f".calib_hidden_after_layer_{int(layer_idx):02d}.safetensors"
+
+
+def _calib_hidden_legacy_filename(layer_idx: int) -> str:
     return f".calib_hidden_after_layer_{int(layer_idx):02d}.pt"
+
+
+def _unlink_calib_hidden_files(rdir: Path, layer_idx: int) -> None:
+    (rdir / _calib_hidden_filename(layer_idx)).unlink(missing_ok=True)
+    (rdir / _calib_hidden_legacy_filename(layer_idx)).unlink(missing_ok=True)
 
 
 def _save_calib_hidden_state(
@@ -1362,13 +1479,26 @@ def _save_calib_hidden_state(
     *,
     pure_ldlq: bool,
 ) -> Path:
+    """Persist per-layer calibration hidden states via zero-copy `safetensors` (5-8x faster than `torch.save` zip)."""
     path = rdir / _calib_hidden_filename(layer_idx)
-    payload = {
-        "layer_idx": int(layer_idx),
-        "q_hiddens": [s.hidden.detach().cpu() for s in samples_q],
-        "fp_hiddens": None if (pure_ldlq or samples_fp is None) else [s.hidden.detach().cpu() for s in samples_fp],
+    tensors: dict[str, torch.Tensor] = {}
+    for idx, s in enumerate(samples_q):
+        tensors[f"q_{idx:04d}"] = s.hidden.detach().cpu().contiguous()
+    has_fp = not (pure_ldlq or samples_fp is None)
+    if has_fp and samples_fp is not None:
+        for idx, s in enumerate(samples_fp):
+            tensors[f"fp_{idx:04d}"] = s.hidden.detach().cpu().contiguous()
+    meta = {
+        "layer_idx": str(int(layer_idx)),
+        "n_q": str(len(samples_q)),
+        "has_fp": "1" if has_fp else "0",
     }
-    _atomic_torch_save(payload, path)
+    tmp = path.parent / f".{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+    try:
+        save_file(tensors, str(tmp), metadata=meta)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return path
 
 
@@ -1380,15 +1510,37 @@ def _restore_calib_hidden_state(
     *,
     pure_ldlq: bool,
 ) -> tuple[list[Block0CalibrationSample], Optional[list[Block0CalibrationSample]]]:
-    path = rdir / _calib_hidden_filename(layer_idx)
-    if not path.is_file():
-        raise FileNotFoundError(f"Missing resume calibration activation snapshot: {path}")
-    data = torch.load(str(path), map_location="cpu", weights_only=True)
-    if int(data.get("layer_idx", -1)) != int(layer_idx):
-        raise ValueError(f"Resume calibration snapshot {path} has layer_idx={data.get('layer_idx')}, expected {layer_idx}")
-    q_hids = data["q_hiddens"]
-    if len(q_hids) != len(base_samples_q):
-        raise ValueError(f"Resume calibration snapshot sample count {len(q_hids)} != {len(base_samples_q)}")
+    st_path = rdir / _calib_hidden_filename(layer_idx)
+    pt_path = rdir / _calib_hidden_legacy_filename(layer_idx)
+    if st_path.is_file():
+        with safe_open(str(st_path), framework="pt", device="cpu") as f:
+            meta = f.metadata() or {}
+            if int(meta.get("layer_idx", -1)) != int(layer_idx):
+                raise ValueError(
+                    f"Resume calibration snapshot {st_path} has layer_idx={meta.get('layer_idx')}, expected {layer_idx}"
+                )
+            n_q = int(meta.get("n_q", 0))
+            if n_q != len(base_samples_q):
+                raise ValueError(f"Resume calibration snapshot sample count {n_q} != {len(base_samples_q)}")
+            q_hids = [f.get_tensor(f"q_{idx:04d}") for idx in range(n_q)]
+            fp_hids = (
+                [f.get_tensor(f"fp_{idx:04d}") for idx in range(len(base_samples_fp))]
+                if (not pure_ldlq and base_samples_fp is not None and meta.get("has_fp") == "1")
+                else None
+            )
+    elif pt_path.is_file():
+        data = torch.load(str(pt_path), map_location="cpu", weights_only=True)
+        if int(data.get("layer_idx", -1)) != int(layer_idx):
+            raise ValueError(
+                f"Resume calibration snapshot {pt_path} has layer_idx={data.get('layer_idx')}, expected {layer_idx}"
+            )
+        q_hids = data["q_hiddens"]
+        if len(q_hids) != len(base_samples_q):
+            raise ValueError(f"Resume calibration snapshot sample count {len(q_hids)} != {len(base_samples_q)}")
+        fp_hids = data.get("fp_hiddens")
+    else:
+        raise FileNotFoundError(f"Missing resume calibration activation snapshot: {st_path}")
+
     restored_q = [
         Block0CalibrationSample(
             h_new,
@@ -1405,9 +1557,8 @@ def _restore_calib_hidden_state(
         return restored_q, list(restored_q)
     if base_samples_fp is None:
         return restored_q, None
-    fp_hids = data.get("fp_hiddens")
     if fp_hids is None or len(fp_hids) != len(base_samples_fp):
-        raise ValueError(f"Resume calibration snapshot missing matching fp_hiddens for gptaq_alpha > 0")
+        raise ValueError("Resume calibration snapshot missing matching fp_hiddens for gptaq_alpha > 0")
     restored_fp = [
         Block0CalibrationSample(
             h_new,
@@ -2035,7 +2186,7 @@ def quantize_magi2_checkpoint(
                     probe_rdir / _RESUME_STATE_NAME,
                 )
                 if l_idx > 0:
-                    (probe_rdir / _calib_hidden_filename(l_idx - 1)).unlink(missing_ok=True)
+                    _unlink_calib_hidden_files(probe_rdir, l_idx - 1)
             logging.info(
                 "Probe-only layer %02d/%02d done in %.1fs (total entries=%d)",
                 l_idx + 1,
@@ -2255,7 +2406,7 @@ def quantize_magi2_checkpoint(
                 staging_dir / _RESUME_STATE_NAME,
             )
             if done_layer_idx > 0:
-                (staging_dir / _calib_hidden_filename(done_layer_idx - 1)).unlink(missing_ok=True)
+                _unlink_calib_hidden_files(staging_dir, done_layer_idx - 1)
 
         for l_idx in range(start_layer, config.num_layers):
             layer_t0 = time.perf_counter()
@@ -2324,7 +2475,7 @@ def quantize_magi2_checkpoint(
                     qkv_in_list = _capture_qkv_inputs(layer_mod, samples_q, exec_dev)
                     ck, tensor, code = selected["attention.linear_qkv"]
                     if pure_ldlq:
-                        h_mat = compute_linear_hessian_only(qkv_in_list, device=exec_dev)
+                        h_mat = compute_linear_hessian_only(qkv_in_list, device=exec_dev, devices=enc_devices)
                         c_mat = None
                     else:
                         st = compute_linear_stats_from_pairs(cap_fp.pop("attention.linear_qkv"), qkv_in_list)
@@ -2358,7 +2509,7 @@ def quantize_magi2_checkpoint(
                     proj_in_list, attn_mhc_cache = _capture_proj_inputs_and_attn_state(layer_mod, samples_q, exec_dev)
                     ck, tensor, code = selected["attention.linear_proj"]
                     if pure_ldlq:
-                        h_mat = compute_linear_hessian_only(proj_in_list, device=exec_dev)
+                        h_mat = compute_linear_hessian_only(proj_in_list, device=exec_dev, devices=enc_devices)
                         c_mat = None
                     else:
                         st = compute_linear_stats_from_pairs(cap_fp.pop("attention.linear_proj"), proj_in_list)
@@ -2394,16 +2545,25 @@ def quantize_magi2_checkpoint(
                 elif selected or is_moe_layer:
                     post_attn_cache = _build_post_attn_cache_direct(layer_mod, samples_q, exec_dev)
 
+                t_attn_done = time.perf_counter()
+
                 # 3. Causal stage-2: MLP pre-MoE (`split_linear`, `shared_gate_up_proj`, or dense `gate_up_proj`)
+                #    All `mid_names` share the exact same `x_norm_list`: compute H ONCE & quantize in parallel!
                 post_stage_names = {"mlp.merge_linear", "mlp.shared_down_proj", "mlp.down_proj"}
                 mid_names = {n for n in selected if not n.startswith("attention.") and n not in post_stage_names}
                 if mid_names:
                     assert post_attn_cache is not None
                     x_norm_list = [entry[4] for entry in post_attn_cache]
+                    h_mid_shared: Optional[torch.Tensor] = (
+                        compute_linear_hessian_only(x_norm_list, device=exec_dev, devices=enc_devices)
+                        if pure_ldlq
+                        else None
+                    )
+                    mid_jobs: list[tuple[str, str, torch.Tensor, str, Optional[torch.Tensor], Optional[torch.Tensor]]] = []
                     for local_mod in sorted(mid_names):
                         ck, tensor, code = selected[local_mod]
                         if pure_ldlq:
-                            h_mat = compute_linear_hessian_only(x_norm_list, device=exec_dev)
+                            h_mat = h_mid_shared
                             c_mat = None
                         else:
                             st = compute_linear_stats_from_pairs(cap_fp.pop(local_mod), x_norm_list)
@@ -2413,29 +2573,28 @@ def quantize_magi2_checkpoint(
                             sensitivity_stats[ck] = probe_core_linear_sensitivity(
                                 tensor, h_mat, rot_in_max=rot_in_max, device=enc_dev or exec_dev, interop=interop
                             )
-                        _quantize_and_record_core_linear(
-                            layer_core_out,
-                            layer_mod,
-                            ck,
-                            local_mod,
-                            tensor,
-                            code,
-                            h_mat=h_mat,
-                            c_mat=c_mat,
-                            rot_in_max=rot_in_max,
-                            beam=preset.core_beam,
-                            starts=starts,
-                            gptaq_alpha=gptaq_alpha,
-                            enc_dev=enc_dev,
-                            exec_dev=exec_dev,
-                            interop=interop,
-                        )
-                        del h_mat, c_mat
-                        quant_layers_stats["core_fitq2_linears"] += 1
-                    del x_norm_list
+                        mid_jobs.append((ck, local_mod, tensor, code, h_mat, c_mat))
+                    _quantize_and_record_core_linears_parallel(
+                        layer_core_out,
+                        layer_mod,
+                        mid_jobs,
+                        rot_in_max=rot_in_max,
+                        beam=preset.core_beam,
+                        starts=starts,
+                        gptaq_alpha=gptaq_alpha,
+                        enc_devices=enc_devices,
+                        exec_dev=exec_dev,
+                        interop=interop,
+                    )
+                    quant_layers_stats["core_fitq2_linears"] += len(mid_jobs)
+                    del mid_jobs, h_mid_shared, x_norm_list
+
+                t_mid_done = time.perf_counter()
 
                 # 4. Causal stage-3: MoE routed experts (1 head + 1 expert at a time, streamed causal W13 -> W2!)
                 layer_moe_metrics: dict[str, float] = {}
+                reusable_merge_in_q: Optional[list[torch.Tensor]] = None
+                reusable_sd_in_q: Optional[list[torch.Tensor]] = None
                 if is_moe_layer:
                     assert head_loader is not None and post_attn_cache is not None
                     _move_layer_core_to_device(layer_mod, exec_dev)
@@ -2479,19 +2638,31 @@ def quantize_magi2_checkpoint(
                     )
                     moe_shards_meta.append(shard_meta)
                     quant_layers_stats["moe_layers"] += 1
-                    del heads
                     if on_moe_shard_written is not None:
                         on_moe_shard_written(l_idx, staging_dir / shard_meta["file"], dict(shard_meta))
 
+                    # Evaluate quantized FITQ2 MoE heads ONCE across all available GPUs (reused by BOTH
+                    # `mlp.merge_linear` LDLQ and Step 5 sample propagation — eliminates a redundant full MoE pass!).
+                    reusable_merge_in_q = eval_fitq2_moe_heads_multi_gpu(
+                        layer_mod,
+                        heads,
+                        moe_in_q_list,
+                        devices=enc_devices if enc_devices else [exec_dev],
+                        comp_dtype=comp_dtype,
+                        interop=interop,
+                    )
+                    del heads
+
+                    post_jobs: list[tuple[str, str, torch.Tensor, str, Optional[torch.Tensor], Optional[torch.Tensor]]] = []
                     if "mlp.shared_down_proj" in selected:
-                        sd_in_list = _capture_shared_down_inputs_from_cache(layer_mod, post_attn_cache, exec_dev)
+                        reusable_sd_in_q = _capture_shared_down_inputs_from_cache(layer_mod, post_attn_cache, exec_dev)
                         ck, tensor, code = selected["mlp.shared_down_proj"]
                         if pure_ldlq:
-                            h_mat = compute_linear_hessian_only(sd_in_list, device=exec_dev)
+                            h_mat = compute_linear_hessian_only(reusable_sd_in_q, device=exec_dev, devices=enc_devices)
                             c_mat = None
                         else:
                             st = compute_linear_stats_from_pairs(
-                                cap_fp.pop("mlp.shared_down_proj"), sd_in_list
+                                cap_fp.pop("mlp.shared_down_proj"), reusable_sd_in_q
                             )
                             h_mat, c_mat = st.normalized()
                             del st
@@ -2499,64 +2670,38 @@ def quantize_magi2_checkpoint(
                             sensitivity_stats[ck] = probe_core_linear_sensitivity(
                                 tensor, h_mat, rot_in_max=rot_in_max, device=enc_dev or exec_dev, interop=interop
                             )
-                        _quantize_and_record_core_linear(
-                            layer_core_out,
-                            layer_mod,
-                            ck,
-                            "mlp.shared_down_proj",
-                            tensor,
-                            code,
-                            h_mat=h_mat,
-                            c_mat=c_mat,
-                            rot_in_max=rot_in_max,
-                            beam=preset.core_beam,
-                            starts=starts,
-                            gptaq_alpha=gptaq_alpha,
-                            enc_dev=enc_dev,
-                            exec_dev=exec_dev,
-                            interop=interop,
-                        )
-                        del sd_in_list, h_mat, c_mat
-                        quant_layers_stats["core_fitq2_linears"] += 1
+                        post_jobs.append((ck, "mlp.shared_down_proj", tensor, code, h_mat, c_mat))
 
                     if "mlp.merge_linear" in selected:
-                        _move_layer_core_to_device(layer_mod, exec_dev)
-                        comp_dtype = _infer_layer_dtype(layer_mod)
-                        merge_in_q_list = [
-                            layer_mod.mlp.moe_mlp(mi.to(device=exec_dev, dtype=comp_dtype)).detach().cpu()
-                            for mi in moe_in_q_list
-                        ]
                         ck, tensor, code = selected["mlp.merge_linear"]
                         if pure_ldlq:
-                            h_mat = compute_linear_hessian_only(merge_in_q_list, device=exec_dev)
+                            h_mat = compute_linear_hessian_only(reusable_merge_in_q, device=exec_dev, devices=enc_devices)
                             c_mat = None
                         else:
-                            st = compute_linear_stats_from_pairs(merge_in_fp_list, merge_in_q_list)
+                            st = compute_linear_stats_from_pairs(merge_in_fp_list, reusable_merge_in_q)
                             h_mat, c_mat = st.normalized()
                             del st
                         if sensitivity_stats is not None:
                             sensitivity_stats[ck] = probe_core_linear_sensitivity(
                                 tensor, h_mat, rot_in_max=rot_in_max, device=enc_dev or exec_dev, interop=interop
                             )
-                        _quantize_and_record_core_linear(
+                        post_jobs.append((ck, "mlp.merge_linear", tensor, code, h_mat, c_mat))
+
+                    if post_jobs:
+                        _quantize_and_record_core_linears_parallel(
                             layer_core_out,
                             layer_mod,
-                            ck,
-                            "mlp.merge_linear",
-                            tensor,
-                            code,
-                            h_mat=h_mat,
-                            c_mat=c_mat,
+                            post_jobs,
                             rot_in_max=rot_in_max,
                             beam=preset.core_beam,
                             starts=starts,
                             gptaq_alpha=gptaq_alpha,
-                            enc_dev=enc_dev,
+                            enc_devices=enc_devices,
                             exec_dev=exec_dev,
                             interop=interop,
                         )
-                        del merge_in_q_list, h_mat, c_mat
-                        quant_layers_stats["core_fitq2_linears"] += 1
+                        quant_layers_stats["core_fitq2_linears"] += len(post_jobs)
+                        del post_jobs
                     del moe_in_q_list, merge_in_fp_list
                 else:
                     del moe_in_fp_list, merge_in_fp_list
@@ -2567,7 +2712,7 @@ def quantize_magi2_checkpoint(
                         )
                         ck, tensor, code = selected["mlp.down_proj"]
                         if pure_ldlq:
-                            h_mat = compute_linear_hessian_only(down_in_list, device=exec_dev)
+                            h_mat = compute_linear_hessian_only(down_in_list, device=exec_dev, devices=enc_devices)
                             c_mat = None
                         else:
                             st = compute_linear_stats_from_pairs(cap_fp.pop("mlp.down_proj"), down_in_list)
@@ -2597,6 +2742,8 @@ def quantize_magi2_checkpoint(
                         del down_in_list, h_mat, c_mat
                         quant_layers_stats["core_fitq2_linears"] += 1
 
+                t_post_done = time.perf_counter()
+
                 # Incrementally flush this layer's core weights to staging disk atomically.
                 layer_part = staging_dir / f".core_part_layer_{l_idx:02d}.safetensors"
                 _atomic_save_safetensors(layer_core_out, layer_part)
@@ -2605,13 +2752,60 @@ def quantize_magi2_checkpoint(
                 del layer_core_out
 
                 # 5. Propagate quantized `y_q` (and TRUE BF16 `y_fp_true` when gptaq_alpha > 0) to layer `l_idx + 1`!
-                #    Reuses `post_attn_cache` (0 extra SDPA passes!) whenever attention was already evaluated.
+                #    Reuses `post_attn_cache` (0 extra SDPA passes) AND `reusable_merge_in_q` (0 extra MoE passes!).
                 _move_layer_core_to_device(layer_mod, exec_dev)
                 comp_dtype = _infer_layer_dtype(layer_mod)
                 next_fp: list[Block0CalibrationSample] = []
                 next_q: list[Block0CalibrationSample] = []
+                post_fn = FlagshipHyperConnection.post if layer_mod.mhc_style == "flagship" else preview_mhc_post
                 for idx_s, s_q in enumerate(samples_q):
-                    if post_attn_cache is not None:
+                    if post_attn_cache is not None and is_moe_layer and reusable_merge_in_q is not None:
+                        st_cpu, hp_cpu, hr_cpu, mlp_in_cpu, x_norm_cpu = post_attn_cache[idx_s]
+                        ctx_q = s_q.make_ctx(exec_dev)
+                        moe_layer = layer_mod.mlp
+                        x_norm_dev = x_norm_cpu.to(device=exec_dev, dtype=comp_dtype)
+                        routed_out = moe_layer.merge_linear(
+                            reusable_merge_in_q[idx_s].to(device=exec_dev, dtype=comp_dtype)
+                        )
+                        if reusable_sd_in_q is not None:
+                            shared_act = reusable_sd_in_q[idx_s].to(device=exec_dev, dtype=mlp_in_cpu.dtype)
+                        else:
+                            shared_act = swiglu7(
+                                moe_layer.shared_gate_up_proj(x_norm_dev),
+                                layout=moe_layer.swiglu_layout,
+                                alpha=moe_layer.swiglu_alpha,
+                                limit=moe_layer.swiglu_limit,
+                                bias=moe_layer.swiglu_bias,
+                                out_dtype=mlp_in_cpu.dtype,
+                            )
+                        shared_out = moe_layer.shared_down_proj(shared_act)
+                        del shared_act
+                        spec_act = swiglu7(
+                            moe_layer.modality_gate_up_proj(x_norm_dev, ctx_q.sizes),
+                            layout=moe_layer.swiglu_layout,
+                            alpha=moe_layer.swiglu_alpha,
+                            limit=moe_layer.swiglu_limit,
+                            bias=moe_layer.swiglu_bias,
+                            out_dtype=mlp_in_cpu.dtype,
+                        )
+                        spec_out = moe_layer.modality_down_proj(spec_act, ctx_q.sizes)
+                        del spec_act, x_norm_dev
+                        mlp_out = routed_out + shared_out + spec_out
+                        del routed_out, shared_out, spec_out
+                        if not layer_mod.mhc_enabled:
+                            if layer_mod.mlp_post_norm is not None:
+                                mlp_out = layer_mod.mlp_post_norm(mlp_out, ctx_q.sizes)
+                            y_q = (st_cpu.to(exec_dev) + mlp_out).detach().cpu()
+                        else:
+                            assert hp_cpu is not None and hr_cpu is not None
+                            y_q = post_fn(
+                                st_cpu.to(exec_dev),
+                                mlp_out,
+                                hp_cpu.to(exec_dev),
+                                hr_cpu.to(exec_dev),
+                            ).reshape(st_cpu.shape[0], -1).detach().cpu()
+                        del mlp_out
+                    elif post_attn_cache is not None:
                         st_cpu, hp_cpu, hr_cpu, mlp_in_cpu, _ = post_attn_cache[idx_s]
                         y_q = layer_mod.forward_mlp_from_residual(
                             st_cpu.to(exec_dev),
@@ -2653,14 +2847,17 @@ def quantize_magi2_checkpoint(
                                 local_attn_spec=s_fp.local_attn_spec,
                             )
                         )
+                t_prop_done = time.perf_counter()
                 samples_fp, samples_q = next_fp, next_q
-                del post_attn_cache, cap_fp, y_fp_true, canon_core, selected, layer_mod
+                del post_attn_cache, reusable_merge_in_q, reusable_sd_in_q, cap_fp, y_fp_true, canon_core, selected, layer_mod
                 if exec_dev.type == "cuda":
                     torch.cuda.empty_cache()
                 _checkpoint_layer_progress(l_idx)
-                layer_dt = time.perf_counter() - layer_t0
-                total_dt = time.perf_counter() - started
-                eta_s = (total_dt / (l_idx + 1)) * (config.num_layers - l_idx - 1)
+                t_save_done = time.perf_counter()
+                layer_dt = t_save_done - layer_t0
+                total_dt = t_save_done - started
+                done_this_run = max(1, l_idx - start_layer + 1)
+                eta_s = (total_dt / done_this_run) * (config.num_layers - l_idx - 1)
                 moe_note = (
                     f" codes={layer_code_w13}/{layer_code_w2} "
                     f"sqnr={layer_moe_metrics.get('mean_sqnr_w13_db', 0.0):.2f}/{layer_moe_metrics.get('mean_sqnr_w2_db', 0.0):.2f}dB"
@@ -2668,10 +2865,15 @@ def quantize_magi2_checkpoint(
                     else " (dense)"
                 )
                 logging.info(
-                    "Layer %02d/%02d done in %.1fs (elapsed %.1fm, ETA %.1fm)%s",
+                    "Layer %02d/%02d done in %.1fs [attn=%.0fs mid=%.0fs moe+post=%.0fs prop=%.0fs save=%.0fs] (elapsed %.1fm, ETA %.1fm)%s",
                     l_idx + 1,
                     config.num_layers,
                     layer_dt,
+                    t_attn_done - layer_t0,
+                    t_mid_done - t_attn_done,
+                    t_post_done - t_mid_done,
+                    t_prop_done - t_post_done,
+                    t_save_done - t_prop_done,
                     total_dt / 60.0,
                     eta_s / 60.0,
                     moe_note,
@@ -2884,7 +3086,7 @@ def quantize_magi2_checkpoint(
         # so the published checkpoint directory contains ONLY canonical checkpoint artifacts.
         if resume_dir is not None:
             (staging_dir / _RESUME_STATE_NAME).unlink(missing_ok=True)
-            for cf in staging_dir.glob(".calib_hidden_after_layer_*.pt"):
+            for cf in staging_dir.glob(".calib_hidden_after_layer_*"):
                 cf.unlink(missing_ok=True)
             _cleanup_stray_resume_temps(staging_dir)
 
