@@ -22,9 +22,12 @@ import json
 import logging
 import math
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 from typing import Any
 
+import numpy as np
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -308,12 +311,100 @@ def _encode_videos_wan22_or_fallback(
     return out_lat, "smooth_correlated_unit_var"
 
 
+def _load_real_mp4_video(
+    mp4_path: Path,
+    num_frames: int,
+    height: int,
+    width: int,
+    fps: float,
+) -> torch.Tensor:
+    """Decode real MP4 video via ffmpeg into `[1, 3, T, H, W]` float32 in `[-1, 1]`."""
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg is required for --real-clips-dir MP4 decoding")
+    vf = (
+        f"fps={fps:.4f},"
+        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height}"
+    )
+    cmd = [
+        "ffmpeg", "-v", "error", "-i", str(mp4_path),
+        "-vf", vf,
+        "-frames:v", str(num_frames),
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    frame_bytes = width * height * 3
+    got_frames = len(proc.stdout) // frame_bytes
+    if got_frames <= 0:
+        raise RuntimeError(f"ffmpeg decoded 0 video frames from {mp4_path}: {proc.stderr.decode(errors='ignore')}")
+    arr = np.frombuffer(proc.stdout[: got_frames * frame_bytes], dtype=np.uint8).reshape(got_frames, height, width, 3)
+    vid = torch.from_numpy(arr.copy()).float().div_(127.5).sub_(1.0)  # [T, H, W, 3]
+    vid = vid.permute(3, 0, 1, 2).contiguous()  # [3, T, H, W]
+    if vid.shape[1] < num_frames:
+        pad = num_frames - vid.shape[1]
+        vid = torch.cat([vid, vid[:, -1:].expand(-1, pad, -1, -1)], dim=1)
+    return vid[:, :num_frames].unsqueeze(0)
+
+
+def _load_real_mp4_audio(mp4_path: Path, seconds: float, sample_rate: int = 44100) -> torch.Tensor:
+    """Decode real MP4 stereo audio track via ffmpeg into `[1, 2, N]` float32 in `[-1, 1]`."""
+    n_target = int(round(seconds * sample_rate))
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg is required for --real-clips-dir MP4 audio decoding")
+    cmd = [
+        "ffmpeg", "-v", "error", "-i", str(mp4_path),
+        "-vn", "-ac", "2", "-ar", str(sample_rate),
+        "-t", f"{seconds:.3f}",
+        "-f", "f32le", "pipe:1",
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0 or len(proc.stdout) < 8:
+        logging.warning("No decodable audio stream in %s; using procedural stereo fallback.", mp4_path.name)
+        return _make_procedural_audio(0, seconds, sample_rate=sample_rate)
+    n_samples = len(proc.stdout) // 8  # 2 channels * 4 bytes float32
+    arr = np.frombuffer(proc.stdout[: n_samples * 8], dtype=np.float32).reshape(n_samples, 2)
+    wav = torch.from_numpy(arr.copy()).t().contiguous().clamp(-1.0, 1.0)  # [2, S]
+    if wav.shape[1] < n_target:
+        pad = torch.zeros((2, n_target - wav.shape[1]), dtype=torch.float32)
+        wav = torch.cat([wav, pad], dim=1)
+    return wav[:, :n_target].unsqueeze(0)
+
+
+def _load_prompt_for_clip(mp4_path: Path, clip_idx: int) -> str:
+    """Read paired `<stem>.txt`, `<stem>.json`, or ComfyUI `<stem>-api.json` prompt if present."""
+    txt_p = mp4_path.with_suffix(".txt")
+    if txt_p.is_file():
+        text = txt_p.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    for cand in (mp4_path.with_name(f"{mp4_path.stem}-api.json"), mp4_path.with_suffix(".json")):
+        if not cand.is_file():
+            continue
+        try:
+            doc = json.loads(cand.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                if isinstance(doc.get("prompt"), str) and doc["prompt"].strip():
+                    return doc["prompt"].strip()
+                for node in doc.values():
+                    if isinstance(node, dict) and isinstance(node.get("inputs"), dict):
+                        p = node["inputs"].get("prompt")
+                        if isinstance(p, str) and p.strip():
+                            return p.strip()
+        except Exception:
+            pass
+    return CALIB_PROMPTS[clip_idx % len(CALIB_PROMPTS)]
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
-    ap = argparse.ArgumentParser(description="Build MAGI-2-preview / Refiner Flow-Matching LDLQ calibration bundle.")
-    ap.add_argument("--ckpt-root", type=Path, required=True, help="Root directory containing sand-ai/MAGI-2-preview files")
+    ap = argparse.ArgumentParser(description="Build MAGI-2 / Preview / Refiner Flow-Matching LDLQ calibration bundle.")
+    ap.add_argument("--ckpt-root", type=Path, required=True, help="Root directory containing MAGI-2 / Preview assets")
     ap.add_argument("--out", type=Path, required=True, help="Output .pt calibration bundle path")
     ap.add_argument("--variant", choices=("preview", "refiner", "flagship"), default="preview")
+    ap.add_argument("--real-clips-dir", type=Path, default=None,
+                    help="Optional directory of real .mp4 clips (plus optional matching .txt / -api.json prompts)")
+    ap.add_argument("--wan-vae-path", type=Path, default=None, help="Optional override path to Wan2.2_VAE.pth")
+    ap.add_argument("--text-encoder-dir", type=Path, default=None, help="Optional override path to Qwen3.5 text_encoder dir")
     ap.add_argument("--ear-vae-path", type=Path, default=None, help="Path to ear_vae.pyt / dir for flagship variant")
     ap.add_argument("--audio-stats-path", type=Path, default=None, help="Path to audio_latent_stats.safetensors for flagship variant")
     ap.add_argument("--num-clips", type=int, default=4, help="Number of diverse AV clips (default: 4)")
@@ -321,8 +412,8 @@ def main() -> None:
                     help="Clip duration in seconds (default: 10.0s preview, 5.0s flagship, 2.0s refiner)")
     ap.add_argument("--height", type=int, default=None, help="Video height (default: 512 preview/flagship, 1088 refiner)")
     ap.add_argument("--width", type=int, default=None, help="Video width (default: 896 preview/flagship, 1920 refiner)")
-    ap.add_argument("--sigmas", type=str, default="0.10,0.45,0.85",
-                    help="Comma-separated Flow-Matching raw sigmas per clip (default: 0.10,0.45,0.85)")
+    ap.add_argument("--sigmas", type=str, default="0.15,0.50,0.85",
+                    help="Comma-separated Flow-Matching raw sigmas per clip (default: 0.15,0.50,0.85)")
     ap.add_argument("--reuse-text-feats", type=Path, default=None,
                     help="Optional existing .pt bundle to reuse encoded Qwen3.5 text_feat without reloading 27B LLM")
     ap.add_argument("--device", default="cuda:0")
@@ -346,16 +437,28 @@ def main() -> None:
 
     vid_t, aud_len = latent_lengths(seconds, fps, cfg)
     grid = (vid_t, height // stride_h, width // stride_w)
-    num_clips = max(1, min(int(args.num_clips), len(CALIB_PROMPTS)))
-    prompts = CALIB_PROMPTS[:num_clips]
+    real_mp4s: list[Path] = []
+    if args.real_clips_dir is not None:
+        real_mp4s = sorted(args.real_clips_dir.glob("*.mp4"))
+        if not real_mp4s:
+            raise FileNotFoundError(f"No .mp4 files found in --real-clips-dir {args.real_clips_dir}")
+        num_clips = max(1, min(int(args.num_clips), len(real_mp4s)))
+        real_mp4s = real_mp4s[:num_clips]
+        prompts = [_load_prompt_for_clip(p, i) for i, p in enumerate(real_mp4s)]
+        clip_source = "real_mp4"
+    else:
+        num_clips = max(1, min(int(args.num_clips), len(CALIB_PROMPTS)))
+        prompts = CALIB_PROMPTS[:num_clips]
+        clip_source = "procedural"
 
     logging.info(
-        "Building %s calibration bundle: %d clips x %d sigmas = %d samples | %dx%d @ %.1ffps (%.1fs) -> video_grid=%s, audio_len=%d",
-        args.variant, num_clips, len(sigmas), num_clips * len(sigmas), width, height, fps, seconds, grid, aud_len,
+        "Building %s calibration bundle (%s): %d clips x %d sigmas = %d samples | %dx%d @ %.1ffps (%.1fs) -> video_grid=%s, audio_len=%d",
+        args.variant, clip_source, num_clips, len(sigmas), num_clips * len(sigmas), width, height, fps, seconds, grid, aud_len,
     )
 
-    # 1. Text embeddings via real Qwen3.5-27B (or reused from existing preview bundle for refiner!)
-    text_cache_path = args.out.parent / "qwen35_text_cache.pt"
+    # 1. Text embeddings via real Qwen3.5-27B (or reused from existing bundle!)
+    te_dir = args.text_encoder_dir or (args.ckpt_root / "text_encoder")
+    text_cache_path = args.out.parent / f"qwen35_text_cache_{clip_source}_{num_clips}.pt"
     if args.reuse_text_feats is not None and args.reuse_text_feats.is_file():
         prev = torch.load(str(args.reuse_text_feats), map_location="cpu", weights_only=True)
         text_feats = [t.to(torch.bfloat16) for t in prev["text_feat"][:num_clips]]
@@ -367,7 +470,7 @@ def main() -> None:
         neg_text_feat = prev.get("neg_text_feat")
         logging.info("Reused %d cached Qwen3.5 text embeddings from %s", len(text_feats), text_cache_path)
     else:
-        encoded = _encode_texts_qwen35(args.ckpt_root / "text_encoder", [*prompts, DEFAULT_NEGATIVE_PROMPT], device=dev)
+        encoded = _encode_texts_qwen35(te_dir, [*prompts, DEFAULT_NEGATIVE_PROMPT], device=dev)
         text_feats = encoded[:num_clips]
         neg_text_feat = encoded[-1]
         text_cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -391,7 +494,11 @@ def main() -> None:
         audio_vae = Magi2AudioVAE.from_checkpoint(audio_vae_path, vae_type="stable_audio_open", device=dev)
     audio_z0: list[torch.Tensor] = []
     for i in range(num_clips):
-        wav = _make_procedural_audio(i, seconds, sample_rate=44100)
+        wav = (
+            _load_real_mp4_audio(real_mp4s[i], seconds, sample_rate=44100)
+            if real_mp4s
+            else _make_procedural_audio(i, seconds, sample_rate=44100)
+        )
         z_a = audio_vae.encode(wav.to(dev)).detach().float().cpu()  # [A, 64]
         if z_a.ndim == 3:
             z_a = z_a[0]
@@ -410,8 +517,15 @@ def main() -> None:
 
     # 3. Video latents via Wan2.2 VAE (WanVAE temporal stride is 4 -> 1 + 4*(vid_t - 1) RGB frames)
     raw_frames = 1 + 4 * max(0, vid_t - 1)
-    videos_raw = [_make_procedural_video(i, raw_frames, height, width, device=torch.device("cpu")) for i in range(num_clips)]
-    wan_pth = args.ckpt_root / "vae" / "Wan2.2_VAE.pth"
+    videos_raw = [
+        (
+            _load_real_mp4_video(real_mp4s[i], raw_frames, height, width, fps)
+            if real_mp4s
+            else _make_procedural_video(i, raw_frames, height, width, device=torch.device("cpu"))
+        )
+        for i in range(num_clips)
+    ]
+    wan_pth = args.wan_vae_path or (args.ckpt_root / "vae" / "Wan2.2_VAE.pth")
     video_z0, vae_backend = _encode_videos_wan22_or_fallback(wan_pth, videos_raw, grid, z_dim=cfg.video_in_channels, device=dev)
     del videos_raw
 
@@ -425,6 +539,8 @@ def main() -> None:
         "audio_latent_fps": audio_latent_fps,
         "sigmas": list(sigmas),
         "meta": {
+            "clip_source": clip_source,
+            "clip_files": [p.name for p in real_mp4s],
             "width": width,
             "height": height,
             "seconds": seconds,
