@@ -737,7 +737,6 @@ def _collect_head_w2_hessians_fast_ldlq(
                         aq = swiglu7_pair(gp, up, alpha=swiglu_alpha, limit=swiglu_limit, bias=swiglu_bias).to(replay_dtype).float()
                         hm = aq.t() @ aq
                         h_w2_sum[e_only].add_(hm if store_on_gpu else hm.cpu())
-                        h_head_w2.add_(hm.double().cpu())
                         del g_sub, sub_off, gu, gp, up, aq, hm
                     e_cur = e_end
                     continue
@@ -763,11 +762,11 @@ def _collect_head_w2_hessians_fast_ldlq(
                     ae = aq[lo:hi]
                     hm = ae.t() @ ae
                     h_w2_sum[e_i].add_(hm if store_on_gpu else hm.cpu())
-                    h_head_w2.add_(hm.double().cpu())
                     del hm
                 del aq
                 e_cur = e_end
             del a13_i8, x13_scale, sum_a13
+        h_head_w2.copy_(h_w2_sum.sum(dim=0, dtype=torch.float64).cpu())
     finally:
         if device.type == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = prev_tf32
