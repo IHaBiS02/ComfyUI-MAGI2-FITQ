@@ -148,6 +148,20 @@ def _make_procedural_audio(clip_idx: int, seconds: float, sample_rate: int = 441
     return torch.stack([left, right], dim=0).unsqueeze(0)  # [1, 2, N]
 
 
+DEFAULT_NEGATIVE_PROMPT = (
+    "Bright tones, overexposed, static, blurred details, subtitles, style, works, paintings, images, static, "
+    "overall gray, worst quality, low quality, JPEG compression residue, ugly, incomplete, extra fingers, poorly "
+    "drawn hands, poorly drawn faces, deformed, disfigured, misshapen limbs, fused fingers, still picture, messy "
+    "background, three legs, many people in the background, walking backwards, "
+    "low quality, worst quality, poor quality, noise, background noise, hiss, hum, buzz, crackle, static, "
+    "compression artifacts, MP3 artifacts, digital clipping, distortion, muffled, muddy, unclear, echo, reverb, "
+    "room echo, over-reverberated, hollow sound, distant, washed out, harsh, shrill, piercing, grating, tinny, "
+    "thin sound, boomy, bass-heavy, flat EQ, over-compressed, abrupt cut, jarring transition, sudden silence, "
+    "looping artifact, music, instrumental, sirens, alarms, crowd noise, unrelated sound effects, chaotic, "
+    "disorganized, messy, cheap sound"
+)
+
+
 @torch.no_grad()
 def _encode_texts_qwen35(
     text_encoder_dir: Path,
@@ -156,52 +170,65 @@ def _encode_texts_qwen35(
     max_length: int = 512,
     device: torch.device,
 ) -> list[torch.Tensor]:
-    """Encode structured MAGI-2 prompts via `sand-ai/MAGI-2-preview/text_encoder` (Qwen3.5-27B)."""
-    from transformers import AutoModel, AutoTokenizer
+    """Encode structured MAGI-2 prompts via `Qwen3_5TextModel` matching SandAI `Qwen35TextEncoder` verbatim."""
+    from tokenizers import Regex, pre_tokenizers
+    from transformers import AutoTokenizer
 
-    logging.info("Loading Qwen3.5 text encoder from %s ...", text_encoder_dir)
-    tokenizer = AutoTokenizer.from_pretrained(str(text_encoder_dir), trust_remote_code=True)
-    # Use device_map='auto' if VRAM < 60 GB so 52 GB Qwen3.5-27B splits cleanly across GPU + host RAM.
+    try:
+        from transformers import Qwen3_5TextModel as _TextModelCls
+    except ImportError:
+        from transformers import AutoModel as _TextModelCls
+
+    logging.info("Loading Qwen3.5 text encoder (%s) from %s ...", _TextModelCls.__name__, text_encoder_dir)
+    tokenizer = AutoTokenizer.from_pretrained(str(text_encoder_dir), padding_side="right", trust_remote_code=True)
+    cjk_split = pre_tokenizers.Split(
+        pattern=Regex(
+            r"([\u1100-\u11ff\u2e80-\ua4cf\ua840-\uD7AF\uF900-\uFAFF\uFE30-\uFE4F\uFF65-\uFFDC\U00020000-\U0002FFFF])"
+        ),
+        behavior="isolated",
+    )
+    orig_pre = tokenizer.backend_tokenizer.pre_tokenizer
+    tokenizer.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence([cjk_split, orig_pre])
+
     free_gb = (torch.cuda.mem_get_info(device)[0] / (1024 ** 3)) if device.type == "cuda" else 0.0
-    if device.type == "cuda" and free_gb >= 62.0:
-        model = AutoModel.from_pretrained(
+    if device.type == "cuda" and free_gb >= 60.0:
+        model = _TextModelCls.from_pretrained(
             str(text_encoder_dir),
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
             low_cpu_mem_usage=True,
             trust_remote_code=True,
         ).to(device).eval()
     else:
-        max_mem: dict[Any, str] = {"cpu": "100GiB"}
+        max_mem: dict[Any, str] = {"cpu": "160GiB"}
         if device.type == "cuda":
             idx = device.index if device.index is not None else 0
-            max_mem[idx] = f"{max(8, int(free_gb - 4))}GiB"
-        model = AutoModel.from_pretrained(
+            max_mem[idx] = f"{max(8, int(free_gb - 5))}GiB"
+        model = _TextModelCls.from_pretrained(
             str(text_encoder_dir),
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
             device_map="auto",
             max_memory=max_mem,
             low_cpu_mem_usage=True,
             trust_remote_code=True,
         ).eval()
 
-    # For Qwen3.5 VL/multimodal wrappers, extract the underlying language model if needed.
     first_dev = next(model.parameters()).device
     feats: list[torch.Tensor] = []
     for idx, raw_p in enumerate(prompts):
         norm_p = normalize_preview_prompt(raw_p)
         toks = tokenizer(
-            norm_p,
+            [norm_p],
             return_tensors="pt",
+            padding="longest",
             truncation=True,
             max_length=max_length,
-            padding=False,
         )
         input_ids = toks["input_ids"].to(first_dev)
         attn_mask = toks["attention_mask"].to(first_dev)
         out = model(input_ids=input_ids, attention_mask=attn_mask, output_hidden_states=False, return_dict=True)
         hs = out.last_hidden_state[0].detach().to(device="cpu", dtype=torch.bfloat16)
         feats.append(hs)
-        logging.info("  Encoded prompt %d/%d -> text_feat shape=%s", idx + 1, len(prompts), tuple(hs.shape))
+        logging.info("  Encoded prompt %d/%d -> text_feat shape=%s std=%.3f", idx + 1, len(prompts), tuple(hs.shape), float(hs.float().std()))
 
     del model, tokenizer
     gc.collect()
@@ -320,7 +347,7 @@ def main() -> None:
         neg_text_feat = prev.get("neg_text_feat")
         logging.info("Reused %d Qwen3.5 text embeddings from %s", len(text_feats), args.reuse_text_feats)
     else:
-        encoded = _encode_texts_qwen35(args.ckpt_root / "text_encoder", [*prompts, ""], device=dev)
+        encoded = _encode_texts_qwen35(args.ckpt_root / "text_encoder", [*prompts, DEFAULT_NEGATIVE_PROMPT], device=dev)
         text_feats = encoded[:num_clips]
         neg_text_feat = encoded[-1]
 
