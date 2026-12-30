@@ -26,6 +26,54 @@ _DECODE_STREAMS: dict[int, torch.cuda.Stream] = {}
 _D2H_STREAMS: dict[int, torch.cuda.Stream] = {}
 _PIN_POOL_LOCK = threading.Lock()
 _PIN_POOL: dict[str, torch.Tensor] = {}
+_MOE_EXEC_STATS_LOCK = threading.Lock()
+_MOE_EXEC_STATS: dict[str, int] = {
+    "fused_w13_calls": 0,
+    "unfused_w13_calls": 0,
+    "eager_fallback_calls": 0,
+    "last_token_chunk": 0,
+}
+
+
+def get_moe_exec_stats() -> dict[str, int]:
+    with _MOE_EXEC_STATS_LOCK:
+        return dict(_MOE_EXEC_STATS)
+
+
+def reset_moe_exec_stats() -> None:
+    with _MOE_EXEC_STATS_LOCK:
+        for k in _MOE_EXEC_STATS:
+            _MOE_EXEC_STATS[k] = 0
+
+
+def estimate_moe_routed_row_bytes(
+    *,
+    d_head: int,
+    d_expert: int,
+    uses_fused_w13_swiglu: bool,
+    uses_triton_w13: bool,
+    uses_triton_w2: bool,
+) -> int:
+    """Explicit 3-path activation workspace estimator (Fused INT8+SwiGLU7 / Unfused INT8 / Eager Fallback).
+
+    Measured live peak per routed token-expert row:
+      - Fused INT8+SwiGLU7 (no w13 LoRA, SM80+ zero-centre):
+          hidden BF16 (I*2) + a2 INT8 (I*1) + y_sorted FP32 (D*4) + small scratch (D*2)
+      - Unfused INT8 (w13 LoRA active or non-fused Triton):
+          gate_up FP32 (2*I*4) + eager SwiGLU7 temporaries (6*I*4) + hidden (I*2) + a2 (I*1) + y_sorted (D*4)
+      - Eager fallback (CPU, non-SM80, or non-zero-centre):
+          unfused + FP32 activation/weight dequant scratch
+    """
+    fallback_extra = 0
+    if not uses_triton_w13:
+        fallback_extra += (d_head + 2 * d_expert) * 4
+    if not uses_triton_w2:
+        fallback_extra += (d_expert + d_head) * 4
+    if uses_fused_w13_swiglu and uses_triton_w2:
+        return (d_expert * 3) + (d_head * 6)
+    if uses_fused_w13_swiglu:
+        return (d_expert * 3) + (d_head * 4) + fallback_extra
+    return (8 * d_expert * 4) + (d_expert * 3) + (d_head * 4) + fallback_extra
 
 
 def _get_decode_stream(device: torch.device) -> torch.cuda.Stream:
@@ -229,6 +277,7 @@ def execute_fitq2_head(
     predecoded_w13: Optional[tuple[torch.Tensor, float, float]] = None,
     predecoded_w2: Optional[tuple[torch.Tensor, float, float]] = None,
     head_lora: Optional[object] = None,
+    gemm_autotune: bool = False,
 ) -> torch.Tensor:
     """Run one routed MoE head (`x_h [S, D]` -> `[S, D]`) using FITQ 2.0 3D banks & head-shared `sign_in`.
 
@@ -267,11 +316,7 @@ def execute_fitq2_head(
     raw_eff2 = head_weights.w2_s_row.float() * float(head_weights.unit_w2)
     eff2 = raw_eff2 * float(sm2)
 
-    # Estimated simultaneous live eager activation temporaries per routed row
-    # (excluding sequence-dependent `out [S, D]` and decoded weight banks):
-    # - Fused Triton w13+SwiGLU7 (no LoRA on w13): skips FP32 gate_up + 6 eager SwiGLU7 buffers!
-    #   Only hidden BF16 (I*2) + a2 INT8 (I*1) + y_sorted FP32 (D*4) stay live (~9x smaller chunks!).
-    # - Unfused path (LoRA on w13 or non-Triton fallback): gate_up FP32 (2*I*4) + eager SwiGLU7 (~6*I*4) + hidden + a2 + y_sorted.
+    # Explicit 3-path activation workspace estimator (Fused / Unfused / Eager Fallback)
     has_lora_w13_check = bool(head_lora is not None and getattr(head_lora, "has_w13", False))
     uses_fused_w13_swiglu = (
         not has_lora_w13_check
@@ -282,16 +327,15 @@ def execute_fitq2_head(
         x_h.device, rem_centre=rc13, n_out=2 * d_expert, k_in=d_head
     )
     uses_triton_w2 = will_use_triton_grouped_int8(x_h.device, rem_centre=rc2, n_out=d_head, k_in=d_expert)
-    fallback_extra = 0
-    if not uses_triton_w13:
-        fallback_extra += (d_head + 2 * d_expert) * 4
-    if not uses_triton_w2:
-        fallback_extra += (d_expert + d_head) * 4
-    if uses_fused_w13_swiglu:
-        bytes_per_routed_row = (d_expert * 3) + (d_head * 4) + fallback_extra
-    else:
-        bytes_per_routed_row = (8 * d_expert * 4) + (d_expert * 3) + (d_head * 4) + fallback_extra
+    bytes_per_routed_row = estimate_moe_routed_row_bytes(
+        d_head=d_head,
+        d_expert=d_expert,
+        uses_fused_w13_swiglu=uses_fused_w13_swiglu,
+        uses_triton_w13=uses_triton_w13,
+        uses_triton_w2=uses_triton_w2,
+    )
     bytes_per_token = max(1, top_k * bytes_per_routed_row)
+    single_chunk_required = s_len * bytes_per_token
     if max_activation_bytes is None:
         if x_h.is_cuda:
             try:
@@ -302,7 +346,8 @@ def execute_fitq2_head(
         else:
             budget = 256 << 20
     else:
-        budget = int(max_activation_bytes)
+        # Never reserve more workspace than required to run all `s_len` tokens in a single chunk!
+        budget = min(int(max_activation_bytes), max(bytes_per_token, single_chunk_required))
     if budget < bytes_per_token:
         logging.warning(
             "execute_fitq2_head: max_activation_bytes=%d < minimum single-token estimate=%d (triton_w13=%s, triton_w2=%s); using 1-token chunks",
@@ -311,7 +356,15 @@ def execute_fitq2_head(
             uses_triton_w13,
             uses_triton_w2,
         )
-    token_chunk = max(1, budget // bytes_per_token)
+    token_chunk = min(s_len, max(1, budget // bytes_per_token))
+    with _MOE_EXEC_STATS_LOCK:
+        _MOE_EXEC_STATS["last_token_chunk"] = int(token_chunk)
+        if uses_fused_w13_swiglu:
+            _MOE_EXEC_STATS["fused_w13_calls"] += 1
+        elif uses_triton_w13:
+            _MOE_EXEC_STATS["unfused_w13_calls"] += 1
+        else:
+            _MOE_EXEC_STATS["eager_fallback_calls"] += 1
     out = torch.empty((s_len, d_head), device=x_h.device, dtype=x_h.dtype)
     hl_dev = None
     has_lora_w13 = False
@@ -453,6 +506,7 @@ class FITQMHLMoEBank:
         swiglu_bias: float = 1.0,
         max_activation_bytes: Optional[int] = None,
         head_loras: Optional[dict[int, object]] = None,
+        gemm_autotune: bool = False,
     ) -> torch.Tensor:
         """Run all `H` independent routing heads (`x_heads [S, H, D]` -> `[S, H, D]`)."""
         s_len, num_heads, d_head = x_heads.shape
@@ -496,6 +550,7 @@ class FITQMHLMoEBank:
                         max_activation_bytes=max_activation_bytes,
                         interop=self.interop,
                         head_lora=None if head_loras is None else head_loras.get(h),
+                        gemm_autotune=gemm_autotune,
                     )
                 finally:
                     hw_dev = None
@@ -507,6 +562,20 @@ class FITQMHLMoEBank:
             ev_in = torch.cuda.Event()
             ev_in.record(compute_stream)
             dec_stream.wait_event(ev_in)
+
+            stage_w2 = False
+            try:
+                free_b, _ = torch.cuda.mem_get_info(device)
+                cached_unused = max(
+                    0,
+                    int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device)),
+                )
+                h0 = self.heads[0]
+                n_w13_0 = int(h0.w13_s_row.shape[1])
+                w2_dec_b = int(e_cnt) * d_head * (n_w13_0 // 2)
+                stage_w2 = (int(free_b) + cached_unused) >= (w2_dec_b * 3 + (512 << 20))
+            except RuntimeError:
+                stage_w2 = False
 
             def _stage_head(h_idx: int):
                 hw = self.heads[h_idx]
@@ -520,18 +589,27 @@ class FITQMHLMoEBank:
                     pre_w13 = _decode_bank_s8_centered(
                         hw_dev.code_w13, hw_dev.w13_streams, n_w13, d_head, self.interop
                     )
+                    pre_w2 = (
+                        _decode_bank_s8_centered(
+                            hw_dev.code_w2, hw_dev.w2_streams, d_head, n_w13 // 2, self.interop
+                        )
+                        if stage_w2
+                        else None
+                    )
                     ev = torch.cuda.Event()
                     ev.record(dec_stream)
-                return hw_dev, pre_w13, ev
+                return hw_dev, pre_w13, pre_w2, ev
 
             staged = _stage_head(0)
             try:
                 for h in range(num_heads):
-                    hw_dev, pre_w13, ev = staged
+                    hw_dev, pre_w13, pre_w2, ev = staged
                     staged = None
                     compute_stream.wait_event(ev)
                     hw_dev.record_stream(compute_stream)
                     pre_w13[0].record_stream(compute_stream)
+                    if pre_w2 is not None:
+                        pre_w2[0].record_stream(compute_stream)
                     if h + 1 < num_heads:
                         staged = _stage_head(h + 1)
                     out[:, h] = execute_fitq2_head(
@@ -550,11 +628,13 @@ class FITQMHLMoEBank:
                         max_activation_bytes=max_activation_bytes,
                         interop=self.interop,
                         predecoded_w13=pre_w13,
+                        predecoded_w2=pre_w2,
                         head_lora=None if head_loras is None else head_loras.get(h),
+                        gemm_autotune=gemm_autotune,
                     )
             finally:
                 if staged is not None:
-                    compute_stream.wait_event(staged[2])
+                    compute_stream.wait_event(staged[-1])
                 compute_stream.wait_stream(dec_stream)
         return out
 

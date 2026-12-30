@@ -31,9 +31,11 @@ from ..runtime_policy import (
     Magi2RuntimePolicy,
     PerformanceMode,
     PlacementPolicy,
+    plan_tiered_moe_placement,
     resolve_runtime_policy,
 )
 from .core_streamer import CheckpointResources, Magi2CoreLayerStreamer
+from .gpu_head_cache import StaticGPULayerCache
 from .format import (
     CORE_SHARD_NAME,
     FORMAT_VERSION,
@@ -703,6 +705,7 @@ class Magi2ModelHandle:
     activation_offload: str = "none"
     core_streaming: str = "resident"
     core_streamer: Optional[Magi2CoreLayerStreamer] = None
+    gpu_cache: Optional[StaticGPULayerCache] = None
     resources: Optional[CheckpointResources] = field(default=None, repr=False)
     runtime_policy: Magi2RuntimePolicy = field(default=LEGACY_POLICY)
     lora_stack: Optional[Magi2LoRAStack] = field(default=None, repr=False)
@@ -749,6 +752,7 @@ class Magi2ModelHandle:
             activation_offload=self.activation_offload,
             core_streaming=self.core_streaming,
             core_streamer=self.core_streamer,
+            gpu_cache=self.gpu_cache,
             resources=self.resources,
             runtime_policy=self.runtime_policy,
             lora_stack=None if (combined is None or combined.is_empty) else combined,
@@ -764,6 +768,8 @@ class Magi2ModelHandle:
         if self.resources is not None:
             self.resources.close()
             return
+        if self.gpu_cache is not None:
+            self.gpu_cache.close()
         if self.core_streamer is not None:
             self.core_streamer.close()
         if self.streamer is not None:
@@ -1498,7 +1504,42 @@ def load_magi2_fitq2_checkpoint(
             placement=placement,
             core_already_allocated=True,
         )
-        model._runtime_policy = runtime_policy
+        model.attach_runtime_policy(runtime_policy)
+
+        gpu_cache_obj: Optional[StaticGPULayerCache] = None
+        gpu_planned_layers: tuple[int, ...] = ()
+        if (
+            runtime_policy.high_vram
+            and runtime_policy.gpu_cache_bytes > 0
+            and config.moe.enabled
+            and config.moe.moe_layers
+            and dev.type == "cuda"
+        ):
+            # Build exact per-layer MoE size map for disjoint GPU + RAM + NVMe planning!
+            moe_size_map: dict[int, int] = {}
+            for li_raw in config.moe.moe_layers:
+                li = int(li_raw)
+                if li in active_moe_fds and not is_single_file:
+                    moe_size_map[li] = int(os.fstat(active_moe_fds[li]).st_size)
+                else:
+                    moe_size_map[li] = int(per_layer_moe_bytes)
+            tiered_plan = plan_tiered_moe_placement(
+                tuple(int(l) for l in config.moe.moe_layers),
+                moe_size_map,
+                gpu_budget_bytes=runtime_policy.gpu_cache_bytes,
+                ram_budget_bytes=runtime_policy.ram_cache_bytes,
+                placement=runtime_policy.placement,
+            )
+            if tiered_plan.gpu_layers:
+                gpu_planned_layers = tiered_plan.gpu_layers
+                gpu_cache_obj = StaticGPULayerCache(
+                    device=dev,
+                    budget_bytes=runtime_policy.gpu_cache_bytes,
+                    planned_layers=gpu_planned_layers,
+                    reserve_vram_bytes=runtime_policy.reserve_vram_bytes,
+                )
+                resources.attach_gpu_cache(gpu_cache_obj)
+                model.attach_gpu_cache(gpu_cache_obj)
 
         streamer: Optional[Magi2MoELayerStreamer] = None
         actual_mode = "dense_only"
@@ -1546,6 +1587,7 @@ def load_magi2_fitq2_checkpoint(
                     expected_d_expert=config.moe.expert_intermediate_size,
                     ram_cache_bytes=runtime_policy.ram_cache_bytes,
                     ram_reserve_bytes=runtime_policy.ram_reserve_bytes,
+                    gpu_resident_layers=gpu_planned_layers,
                     placement=runtime_policy.placement,
                     io_threads=runtime_policy.io_threads,
                     interop=interop,
@@ -1573,6 +1615,7 @@ def load_magi2_fitq2_checkpoint(
             activation_offload=actual_act_offload,
             core_streaming=actual_core_streaming,
             core_streamer=core_streamer_obj,
+            gpu_cache=gpu_cache_obj,
             resources=resources,
             runtime_policy=runtime_policy,
         )

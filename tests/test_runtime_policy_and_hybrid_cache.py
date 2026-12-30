@@ -24,6 +24,11 @@ from magi2_fitq.config import (
 )
 from magi2_fitq.fitq_interop import get_fitq_interop
 from magi2_fitq.loader import nvme_streamer as ns_mod
+from magi2_fitq.kernels.fitq2_moe_bank import (
+    estimate_moe_routed_row_bytes,
+    get_moe_exec_stats,
+    reset_moe_exec_stats,
+)
 from magi2_fitq.loader.format import (
     CORE_SHARD_NAME,
     FORMAT_VERSION,
@@ -31,6 +36,7 @@ from magi2_fitq.loader.format import (
     write_manifest,
     write_moe_layer_shard,
 )
+from magi2_fitq.loader.gpu_head_cache import StaticGPULayerCache, packed_layer_bytes
 from magi2_fitq.loader.model_loader import load_magi2_fitq2_checkpoint
 from magi2_fitq.loader.nvme_streamer import _pread_exact_into
 from magi2_fitq.model.dit import Magi2Transformer
@@ -370,6 +376,117 @@ class TestRuntimePolicyAndHybridCache(unittest.TestCase):
             finally:
                 h_res.close()
                 h_hyb.close()
+
+    def test_phase2_static_gpu_layer_cache_disjoint_bypass_shrink_and_3path_workspace(self) -> None:
+        # 1. Verify 3-path separated activation workspace estimator (Fused << Unfused < Eager)
+        b_fused = estimate_moe_routed_row_bytes(
+            d_head=512, d_expert=2048, uses_fused_w13_swiglu=True, uses_triton_w13=True, uses_triton_w2=True
+        )
+        b_unfused = estimate_moe_routed_row_bytes(
+            d_head=512, d_expert=2048, uses_fused_w13_swiglu=False, uses_triton_w13=True, uses_triton_w2=True
+        )
+        b_eager = estimate_moe_routed_row_bytes(
+            d_head=512, d_expert=2048, uses_fused_w13_swiglu=False, uses_triton_w13=False, uses_triton_w2=False
+        )
+        self.assertLess(b_fused, b_unfused // 6)
+        self.assertLess(b_unfused, b_eager)
+
+        # 2. Verify StaticGPULayerCache disjoint admission, full-layer NVMe bypass, shrink recovery, & close lifecycle
+        cfg = _tiny_4moe_cfg()
+        with tempfile.TemporaryDirectory() as td:
+            _, ckpt_dir = _write_tiny_4moe_checkpoint(Path(td), cfg)
+            l1_sz = (ckpt_dir / "moe_layer_01.safetensors").stat().st_size
+            l3_sz = (ckpt_dir / "moe_layer_03.safetensors").stat().st_size
+
+            h_ref = load_magi2_fitq2_checkpoint(
+                ckpt_dir, load_mode="resident", device="cpu", dtype=torch.float32, performance_mode="legacy"
+            )
+            # Load in hybrid mode & attach a CPU-device StaticGPULayerCache simulating a High-VRAM cache for layer 1
+            # while Hybrid RAM caches layer 3 and {2, 4} remain on disk (strictly disjoint!).
+            h_tiered = load_magi2_fitq2_checkpoint(
+                ckpt_dir,
+                load_mode="hybrid",
+                device="cpu",
+                dtype=torch.float32,
+                ram_cache_gb=float(l3_sz + 1024) / float(GiB),
+                ram_reserve_gb=0.0,
+                placement="spaced",
+            )
+            try:
+                assert h_tiered.streamer is not None
+                from magi2_fitq.runtime_policy import Magi2RuntimePolicy
+
+                fake_hv_policy = Magi2RuntimePolicy(
+                    performance_mode="high_vram",
+                    high_vram=True,
+                    gpu_cache_bytes=l1_sz * 2,
+                    workspace_bytes=1 << 20,
+                    workspace_cap_bytes=1 << 20,
+                    gemm_autotune=False,
+                    ram_cache_bytes=l3_sz + 1024,
+                    ram_reserve_bytes=0,
+                )
+                gpu_cache = StaticGPULayerCache(
+                    device=torch.device("cpu"),
+                    budget_bytes=l1_sz * 2,
+                    planned_layers=(1,),
+                )
+                h_tiered.streamer._gpu_resident_plan = {1}
+                h_tiered.streamer._ram_resident_plan = {3}
+                h_tiered.streamer._disk_plan = {2, 4}
+                h_tiered.model.attach_runtime_policy(fake_hv_policy)
+                h_tiered.model.attach_gpu_cache(gpu_cache)
+                if h_tiered.resources is not None:
+                    h_tiered.resources.attach_gpu_cache(gpu_cache)
+
+                torch.manual_seed(77)
+                grid = (2, 2, 2)
+                vid = torch.randn(cfg.video_in_channels, *grid)
+                aud = torch.randn(3, cfg.audio_in_channels)
+                txt = torch.randn(4, cfg.text_in_channels)
+                seq = Magi2Sequence(cfg, grid=grid, fps=12.5, audio_len=3, text=txt, device="cpu")
+                vt = torch.tensor([0.5, 0.5])
+
+                reset_moe_exec_stats()
+                with torch.no_grad():
+                    v_ref, a_ref = seq.forward(h_ref.model, vid, vt, aud, 0.5)
+                    # Step 1: admits layer 1 to StaticGPULayerCache & layer 3 to RAM cache (zero duplication!)
+                    v1, a1 = seq.forward(h_tiered.model, vid, vt, aud, 0.5)
+                    self.assertEqual(gpu_cache.cached_layer_ids, {1})
+                    self.assertEqual(set(h_tiered.streamer._resident_banks.keys()), {3})
+                    self.assertEqual(gpu_cache.cached_layer_ids & set(h_tiered.streamer._resident_banks.keys()), set())
+                    self.assertEqual(h_tiered.streamer.stats["disk_reads"], 4)
+
+                    # Step 2: layer 1 hits StaticGPULayerCache (0 NVMe reads!), layer 3 hits RAM, ONLY {2,4} hit disk!
+                    v2, a2 = seq.forward(h_tiered.model, vid, vt, aud, 0.5)
+                    self.assertEqual(gpu_cache.stats["hits"], 1)
+                    self.assertEqual(h_tiered.streamer.stats["gpu_cache_hits"], 1)
+                    self.assertEqual(h_tiered.streamer.stats["ram_cache_hits"], 1)
+                    self.assertEqual(h_tiered.streamer.stats["disk_reads"], 6)
+                    self.assertEqual(float((v_ref - v1).abs().max().item()), 0.0)
+                    self.assertEqual(float((a_ref - a1).abs().max().item()), 0.0)
+                    self.assertEqual(float((v_ref - v2).abs().max().item()), 0.0)
+                    self.assertEqual(float((a_ref - a2).abs().max().item()), 0.0)
+                    self.assertGreater(get_moe_exec_stats()["eager_fallback_calls"], 0)
+
+                    # Shrink GPU cache to 0 -> layer 1 evicted -> Step 3 seamlessly recovers from pinned NVMe FD!
+                    ev = gpu_cache.reevaluate_budget(0)
+                    self.assertEqual(ev, 1)
+                    self.assertEqual(gpu_cache.used_bytes, 0)
+                    h_tiered.streamer.set_gpu_cached_layers(gpu_cache.cached_layer_ids)
+                    v3, a3 = seq.forward(h_tiered.model, vid, vt, aud, 0.5)
+                    self.assertEqual(float((v_ref - v3).abs().max().item()), 0.0)
+                    self.assertEqual(float((a_ref - a3).abs().max().item()), 0.0)
+
+                    # Shallow LoRA clone must NOT close parent's gpu_cache!
+                    shallow = h_tiered.with_lora_stack(None)
+                    shallow.close()
+                    self.assertFalse(gpu_cache._closed)
+            finally:
+                h_ref.close()
+                h_tiered.close()
+            self.assertTrue(gpu_cache._closed)
+            self.assertEqual(gpu_cache.used_bytes, 0)
 
 
 if __name__ == "__main__":

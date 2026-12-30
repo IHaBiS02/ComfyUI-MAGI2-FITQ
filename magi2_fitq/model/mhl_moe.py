@@ -305,6 +305,8 @@ class MultiHeadMoE(nn.Module):
 
         self._fitq2_bank: Optional[FITQMHLMoEBank] = None
         self._layer_streamer: Optional[Any] = None
+        self._gpu_cache: Optional[Any] = None
+        self._runtime_policy: Optional[Any] = None
 
     def attach_fitq2_bank(self, bank: FITQMHLMoEBank) -> None:
         """Bind a resident FITQ 2.0 3D expert bank and release any dense expert weights."""
@@ -319,6 +321,14 @@ class MultiHeadMoE(nn.Module):
         self._fitq2_bank = None
         self.register_parameter("W_gate_up", None)
         self.register_parameter("W_down", None)
+
+    def attach_gpu_cache(self, gpu_cache: Optional[Any]) -> None:
+        """Bind an optional per-model static GPU VRAM packed layer cache (High-VRAM path only)."""
+        self._gpu_cache = gpu_cache
+
+    def attach_runtime_policy(self, policy: Optional[Any]) -> None:
+        """Bind the resolved `Magi2RuntimePolicy` governing workspace & autotune (None/legacy -> default)."""
+        self._runtime_policy = policy
 
     def _forward_dense(
         self,
@@ -396,24 +406,13 @@ class MultiHeadMoE(nn.Module):
         x_heads = x.view(s_len, self.num_heads, self.d_head)
         lora_stack = get_active_lora_stack()
         head_loras = lora_stack.get_moe_layer(self.layer_idx) if lora_stack is not None else None
-        if self._layer_streamer is not None:
-            with self._layer_streamer.acquire_layer(self.layer_idx) as bank:
-                out = bank.forward(
-                    x_heads,
-                    self.router.weight,
-                    self.router.expert_bias,
-                    top_k=self.top_k,
-                    route_scale=self.route_scale,
-                    score_func=self.score_func,
-                    route_norm=self.route_norm,
-                    norm_eps=self.norm_eps,
-                    swiglu_alpha=self.swiglu_alpha,
-                    swiglu_limit=self.swiglu_limit,
-                    swiglu_bias=self.swiglu_bias,
-                    head_loras=head_loras,
-                )
-        elif self._fitq2_bank is not None:
-            out = self._fitq2_bank.forward(
+        policy = self._runtime_policy
+        is_high_vram = bool(policy is not None and getattr(policy, "high_vram", False))
+        ws_bytes: Optional[int] = getattr(policy, "workspace_bytes", None) if is_high_vram else None
+        use_autotune = bool(getattr(policy, "gemm_autotune", False)) if is_high_vram else False
+
+        def _exec_bank(bank_obj: FITQMHLMoEBank, active_ws: Optional[int]) -> torch.Tensor:
+            return bank_obj.forward(
                 x_heads,
                 self.router.weight,
                 self.router.expert_bias,
@@ -425,8 +424,69 @@ class MultiHeadMoE(nn.Module):
                 swiglu_alpha=self.swiglu_alpha,
                 swiglu_limit=self.swiglu_limit,
                 swiglu_bias=self.swiglu_bias,
+                max_activation_bytes=active_ws,
                 head_loras=head_loras,
+                gemm_autotune=use_autotune,
             )
+
+        # High-VRAM fast path: check complete-layer GPU packed cache BEFORE touching NVMe/RAM streamer!
+        gpu_cache = self._gpu_cache if is_high_vram else None
+        if gpu_cache is not None and x.device == gpu_cache.device:
+            cached_bank = gpu_cache.get_layer(self.layer_idx)
+            if cached_bank is not None:
+                if self._layer_streamer is not None and hasattr(self._layer_streamer, "notify_gpu_cache_hit"):
+                    self._layer_streamer.notify_gpu_cache_hit(self.layer_idx)
+                try:
+                    out = _exec_bank(cached_bank, ws_bytes)
+                    return out.reshape(s_len, self.num_heads * self.d_head)
+                except torch.cuda.OutOfMemoryError:
+                    # Clean OOM recovery: shrink GPU cache + fall back to smaller workspace & retry without double-accum!
+                    gpu_cache.shrink(max(0, gpu_cache.used_bytes // 2))
+                    if self._layer_streamer is not None and hasattr(self._layer_streamer, "set_gpu_cached_layers"):
+                        self._layer_streamer.set_gpu_cached_layers(gpu_cache.cached_layer_ids)
+                    torch.cuda.empty_cache()
+                    ws_bytes = None
+                    # Re-check if our own layer survived shrinking; if evicted, fall through to streamer cleanly!
+                    cached_after = gpu_cache.get_layer(self.layer_idx)
+                    if cached_after is not None:
+                        out = _exec_bank(cached_after, None)
+                        return out.reshape(s_len, self.num_heads * self.d_head)
+
+        if self._layer_streamer is not None:
+            with self._layer_streamer.acquire_layer(self.layer_idx) as bank:
+                run_bank = bank
+                if gpu_cache is not None and x.device == gpu_cache.device and gpu_cache.is_planned(self.layer_idx):
+                    admitted = gpu_cache.try_admit_layer(
+                        self.layer_idx,
+                        bank,
+                        head_buffer_slots=bank.head_buffer_slots,
+                        interop=bank.interop,
+                    )
+                    if admitted is not None:
+                        run_bank = admitted
+                        if hasattr(self._layer_streamer, "set_gpu_cached_layers"):
+                            self._layer_streamer.set_gpu_cached_layers(gpu_cache.cached_layer_ids)
+                try:
+                    out = _exec_bank(run_bank, ws_bytes)
+                except torch.cuda.OutOfMemoryError:
+                    if gpu_cache is not None and gpu_cache.used_bytes > 0:
+                        gpu_cache.clear()
+                        if hasattr(self._layer_streamer, "set_gpu_cached_layers"):
+                            self._layer_streamer.set_gpu_cached_layers(set())
+                    torch.cuda.empty_cache()
+                    out = _exec_bank(bank, None)
+        elif self._fitq2_bank is not None:
+            run_bank = self._fitq2_bank
+            if gpu_cache is not None and x.device == gpu_cache.device and gpu_cache.is_planned(self.layer_idx):
+                admitted = gpu_cache.try_admit_layer(
+                    self.layer_idx,
+                    run_bank,
+                    head_buffer_slots=run_bank.head_buffer_slots,
+                    interop=run_bank.interop,
+                )
+                if admitted is not None:
+                    run_bank = admitted
+            out = _exec_bank(run_bank, ws_bytes)
         else:
             out = self._forward_dense(x_heads, head_loras=head_loras)
         return out.reshape(s_len, self.num_heads * self.d_head)

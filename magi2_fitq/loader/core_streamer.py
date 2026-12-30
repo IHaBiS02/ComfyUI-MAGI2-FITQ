@@ -36,7 +36,7 @@ def _close_checkpoint_resources(
     if state.get("closed"):
         return
     state["closed"] = True
-    for streamer_key in ("core_streamer", "moe_streamer"):
+    for streamer_key in ("gpu_cache", "core_streamer", "moe_streamer"):
         st_obj = state.get(streamer_key)
         state[streamer_key] = None
         if st_obj is not None:
@@ -88,6 +88,7 @@ class CheckpointResources:
             "moe_fds": dict(moe_fds) if moe_fds is not None else {},
             "core_streamer": None,
             "moe_streamer": None,
+            "gpu_cache": None,
         }
         self._finalizer = weakref.finalize(self, _close_checkpoint_resources, self._state)
 
@@ -98,6 +99,10 @@ class CheckpointResources:
     def attach_moe_streamer(self, streamer: Optional[Any]) -> None:
         with self._lock:
             self._state["moe_streamer"] = streamer
+
+    def attach_gpu_cache(self, gpu_cache: Optional[Any]) -> None:
+        with self._lock:
+            self._state["gpu_cache"] = gpu_cache
 
     def release_core_fd_if_unused(self) -> None:
         """Close `core_fd` once resident core loading finishes (unless shared with active streamed MoE fds)."""
@@ -193,6 +198,8 @@ class Magi2CoreLayerStreamer:
         self._closed = False
         self._closed_event = threading.Event()
         self._moe_streamer: Optional[Any] = None
+        self._gpu_cache: Optional[Any] = None
+        self._runtime_policy: Optional[Any] = None
         self._executor: Optional[ThreadPoolExecutor] = None
         self._prefetch_layer: Optional[int] = None
         self._prefetch_future: Optional[Future[Magi2TransformerLayer]] = None
@@ -362,6 +369,12 @@ class Magi2CoreLayerStreamer:
     def attach_moe_streamer(self, moe_streamer: Optional[Any]) -> None:
         self._moe_streamer = moe_streamer
 
+    def attach_gpu_cache(self, gpu_cache: Optional[Any]) -> None:
+        self._gpu_cache = gpu_cache
+
+    def attach_runtime_policy(self, policy: Optional[Any]) -> None:
+        self._runtime_policy = policy
+
     def read_non_layer_tensor(self, key: str) -> torch.Tensor:
         with self._acquire_lock:
             if self._closing or self._closed:
@@ -529,8 +542,13 @@ class Magi2CoreLayerStreamer:
                     self._cancel_prefetch(wait=True)
                     layer = self._materialize_layer(li)
 
-                if layer.is_moe and self._moe_streamer is not None:
-                    layer.mlp.moe_mlp.attach_streamer(self._moe_streamer)
+                if layer.is_moe:
+                    if self._moe_streamer is not None:
+                        layer.mlp.moe_mlp.attach_streamer(self._moe_streamer)
+                    if self._gpu_cache is not None:
+                        layer.mlp.moe_mlp.attach_gpu_cache(self._gpu_cache)
+                    if self._runtime_policy is not None:
+                        layer.mlp.moe_mlp.attach_runtime_policy(self._runtime_policy)
 
                 next_l = self._next_map.get(li)
                 if next_l is not None:

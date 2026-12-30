@@ -796,6 +796,8 @@ class Magi2Transformer(nn.Module):
         self._core_offload_device: Optional[torch.device] = None
         self._activation_offload: bool = False
         self._core_streamer: Optional[Any] = None
+        self._gpu_cache: Optional[Any] = None
+        self._runtime_policy: Optional[Any] = None
         self._streamed_core_layers: set[int] = set()
         self._offload_config: dict[str, int] = {
             "adapter_chunk_rows": 1024,
@@ -988,6 +990,56 @@ class Magi2Transformer(nn.Module):
         if self._core_streamer is not None:
             self._core_streamer.attach_moe_streamer(streamer)
 
+    def attach_gpu_cache(self, gpu_cache: Optional[Any]) -> None:
+        """Bind an optional static GPU packed MoE cache (High-VRAM path only; strictly None in 4GB Legacy)."""
+        self._gpu_cache = gpu_cache
+        for layer in self.block.layers:
+            if layer.is_moe:
+                layer.mlp.moe_mlp.attach_gpu_cache(gpu_cache)
+        if self._core_streamer is not None:
+            self._core_streamer.attach_gpu_cache(gpu_cache)
+
+    def attach_runtime_policy(self, policy: Optional[Any]) -> None:
+        """Bind the resolved `Magi2RuntimePolicy` to all MoE layers & core streamer."""
+        self._runtime_policy = policy
+        for layer in self.block.layers:
+            if layer.is_moe:
+                layer.mlp.moe_mlp.attach_runtime_policy(policy)
+        if self._core_streamer is not None:
+            self._core_streamer.attach_runtime_policy(policy)
+
+    def _reevaluate_gpu_cache_for_sequence(self, seq_tokens: int) -> None:
+        """Shrink GPU MoE cache proactively if an unusually high-res sequence needs extra activation VRAM."""
+        cache = self._gpu_cache
+        pol = self._runtime_policy
+        if cache is None or pol is None or not getattr(pol, "high_vram", False):
+            return
+        dev = cache.device
+        if dev.type != "cuda" or cache.used_bytes <= 0:
+            return
+        act_need = estimate_activation_vram_bytes(self.config, int(seq_tokens), dtype=self.compute_dtype)
+        reserve = int(getattr(pol, "reserve_vram_bytes", 0))
+        ws_need = int(getattr(pol, "workspace_bytes", 0) or 0)
+        try:
+            free_b, _ = torch.cuda.mem_get_info(dev)
+            cached_unused = max(
+                0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev))
+            )
+            eff_free = int(free_b) + cached_unused
+        except RuntimeError:
+            return
+        needed_now = act_need + ws_need + reserve
+        if eff_free < needed_now:
+            deficit = needed_now - eff_free
+            new_cap = max(0, cache.used_bytes - deficit)
+            evicted = cache.reevaluate_budget(new_cap)
+            if evicted > 0:
+                for layer in self.block.layers:
+                    if layer.is_moe and layer.mlp.moe_mlp._layer_streamer is not None:
+                        if hasattr(layer.mlp.moe_mlp._layer_streamer, "set_gpu_cached_layers"):
+                            layer.mlp.moe_mlp._layer_streamer.set_gpu_cached_layers(cache.cached_layer_ids)
+                        break
+
     def prepare_block0_inputs(
         self,
         x: torch.Tensor,
@@ -1129,6 +1181,7 @@ class Magi2Transformer(nn.Module):
                 return out_cpu
 
         # Mode (b): On-demand core streaming WITHOUT activation offload
+        self._reevaluate_gpu_cache_for_sequence(int(x.shape[0]))
         offload_dev = self._core_offload_device
         if self._core_streamer is not None:
             exec_dev = self.execution_device
