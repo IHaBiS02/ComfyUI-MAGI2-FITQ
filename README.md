@@ -4,25 +4,34 @@ Standalone ComfyUI custom nodes, high-performance inference runtime (4 GB VRAM t
 
 ## Pre-Quantized Checkpoints (Hugging Face)
 
-- **MAGI-2 (482B Flagship + Qwen3.5-27B TE)**: [IHaBiS/MAGI-2-FITQ](https://huggingface.co/IHaBiS/MAGI-2-FITQ) — `2.25bpw` DiT (152.26 GB unified & sharded) and `Qwen3.5-27B 3.5bpw` Text Encoder (14.42 GB, unseen Layer-61 cosine `0.9958`) available now; `1.35bpw` DiT (< 100 GB byte-capped mixed precision) & reusable calibration/sensitivity bundles
+- **MAGI-2 (482B Flagship + Qwen3.5-27B TE)**: [IHaBiS/MAGI-2-FITQ](https://huggingface.co/IHaBiS/MAGI-2-FITQ)
+  - **`2.25bpw` DiT** (`152.26 GB` / `141.80 GiB`, unified & sharded) — highest fidelity & background temporal consistency even on long out-of-calibration 720p shots.
+  - **`1.35bpw` DiT** (**`99.17 GB` / `92.36 GiB`**, strictly `< 100 GB`, unified `magi2_flagship_fitq2_1.35bpw.safetensors` & sharded `1.35bpw/`) — ultra-compact mixed precision (`fq1`–`fq4` with protected Core/Attention/Shared Experts) cutting NVMe streaming by ~41%/step while preserving sharp foreground/lighting/audio & DMD2 6-step LoRA compatibility (note: fast-panning background geometry on long OOD 720p shots can occasionally exhibit temporal flicker compared to `2.25bpw`).
+  - **`Qwen3.5-27B 3.5bpw` Text Encoder** (`14.42 GB` / `13.43 GiB`, unseen Layer-61 cosine `0.9958`) + reusable calibration/sensitivity bundles.
 - **MAGI-2-preview (114B + Refiner)**: [IHaBiS/MAGI-2-preview-FITQ](https://huggingface.co/IHaBiS/MAGI-2-preview-FITQ)
 
 ## Highlights
 
 - **Zero-Edit Co-Installation with [ComfyUI-FITQ](https://github.com/IHaBiS02/ComfyUI-FITQ)**: Dynamically locates sibling `ComfyUI-FITQ` (or `comfyui-fitq` / `COMFYUI_FITQ_DIR`) under `ComfyUI/custom_nodes/` and reuses its FITQ 2.0 codec, `FITQLayout`, SM80+ NVRTC CUDA kernels, GPU trellis encoders, and Block LDLQ/GPTAQ math.
 - **482B MAGI-2 on 4 GB VRAM + 32 GB RAM + NVMe SSD**:
-  - Combines descriptor-pinned `os.pread` NVMe streaming (`load_mode="nvme_streaming"`), layer-wise core offload (`core_offload="layer"`), NVMe core streaming (`core_streaming="nvme_streaming"`), and CPU activation offload (`activation_offload="cpu"`).
-  - Live-verified generating audio+video on an **RTX 3050 4 GB Laptop** alongside bounded-VRAM sliding-window **TurboVAED** decoding (~2.6 GB peak VRAM).
-- **High-VRAM, Hybrid RAM Tiering & Triton Autotuning (`16–48 GB+` VRAM)**:
-  - `load_mode="auto"` automatically adapts to available VRAM and system RAM: enabling Static GPU Layer Cache, Hybrid RAM Tiering (`ram_cache_gb`), async double-buffered `os.pread` prefetch, and Triton INT8 grouped-GEMM tile autotuning on high-VRAM GPUs while strictly preserving bounded low-VRAM execution on 4–12 GB GPUs.
+  - Combines descriptor-pinned `os.pread` NVMe streaming (`load_mode="nvme_streaming"`), layer-wise core offload (`core_offload="layer"`), NVMe core streaming (`core_streaming="nvme_streaming"`), CPU activation offload (`activation_offload="cpu"`), and **Expert-Major Grouped Decode (`D_64`)**.
+  - Live-verified generating 5.2s 65-frame audio+video (`640×368`, OOD prompt, `1.35bpw` + DMD2 v3 6-step LoRA) on an **RTX 3050 4 GB Laptop** in 28.8 min at **`0.95 GiB` peak allocated / `1.79 GiB` reserved VRAM** (zero OOM warnings), alongside seamless spatial-tiled **TurboVAED** decoding (up to `1280×720` on 4 GB VRAM).
+- **Hardware-Adaptive Expert-Major MoE (`moe_execution_mode="auto"`)**:
+  - Replaces implicit-sync `torch.bincount` routing with zero-sync `index_add_`, combines global per-head routing with skew-aware expert grouping and Packed-Only async H2D/D2H transfers, and automatically selects the verified strategy per hardware tier (manual override `expert_major` / `token_major` + `expert_group_size` always supported):
+    - **4–12 GB VRAM (`D_64`)**: `-15.4%` end-to-end step time & `-57.2%` peak allocated VRAM on RTX 3050 4 GB (`2.25bpw` Stage-2), conservative default on 6–12 GB.
+    - **16 GB VRAM (`D_128`)**: conservative balanced grouped-decode default.
+    - **24+ GB Single GPU (`Mode C`, full-head Expert-Major)**: verified on `1× RTX 4090` (`1.35bpw`) at **`-30.6%` faster** (`512×320`: `26.3s` vs `38.0s`) and fastest with **`-5.7 GiB` less reserved VRAM** at `896×512`.
+    - **24 GB Multi-GPU (`Mode D_128`)**: verified on `2× RTX 4090` (`1.35bpw`), matching or beating `token_major` while saving **`-4.6 GiB` GPU-0 reserved VRAM** for GPU layer caching and 720p headroom.
+- **High-VRAM, Hybrid RAM Tiering, In-Place mHC & Triton Autotuning (`16–48 GB+` VRAM)**:
+  - `load_mode="auto"` automatically adapts to available VRAM and system RAM: enabling Static GPU Layer Cache (with pre-Step-1 sequence-aware primary VRAM capping), in-place Flagship `mHC` updates (`-2.88 GiB` peak VRAM at 720p, verified OOM-free out-of-the-box at `1280×720` `62,920` tokens on 24 GB GPUs), Hybrid RAM Tiering (`ram_cache_gb`), async double-buffered `os.pread` prefetch, and Triton INT8 grouped-GEMM tile autotuning on `>=16 GB` GPUs.
 - **Single-Process Multi-GPU Head-Parallel MoE**:
   - Set `moe_devices="all"` or e.g. `"cuda:0,cuda:1"` to distribute MAGI-2's 16 MoE routing heads across any number of GPUs (including odd counts or heterogeneous VRAM mixes such as 24 GB + 4 GB) with per-device sharded VRAM budgets and automatic OOM shrink/recovery.
 - **SageAttention 2 & Fused SwiGLU7**:
   - `attention_backend="auto"` automatically accelerates attention with **SageAttention 2** on SM80+ GPUs when installed (optional — falls back cleanly to PyTorch SDPA with exact attention-sink preservation), paired with Triton fused SwiGLU7 and head-shared `sign_in` zero-centre INT8 Triton grouped MoE GEMM.
 - **Zero-Dequant Runtime LoRA Bypass**:
   - Attach PEFT / Kohya / ComfyUI LoRAs — including 3D batched per-modality **DMD2 6-step distilled LoRAs** — directly at runtime via `MAGI2FITQLoRALoader` without dequantizing FITQ 2.0 weights.
-- **Built-in Pure-PyTorch `TurboVAED` & Turnkey ComfyUI UX**:
-  - Self-contained pure-PyTorch `TurboVAED` decoder (`strict=True` safetensors load, zero external `diffusers`/`einops` dependency, bounded-VRAM temporal chunking).
+- **Built-in Pure-PyTorch `TurboVAED` (with Auto Spatial Tiling) & Turnkey ComfyUI UX**:
+  - Self-contained pure-PyTorch `TurboVAED` decoder (`strict=True` safetensors load, zero external `diffusers`/`einops` dependency, bounded-VRAM temporal chunking + automatic seamless linear-feathered spatial tiling on `<=6 GB` GPUs and CUDA OOM fallback).
   - `MAGI2Conditioning` automatically applies official Qwen3.5 Layer 61 (`clip_layer=-3`) and the Flagship prompt template (`prompt_format="flagship"`).
   - Auto-discovering dropdown selectors (with `<custom path>` override) for checkpoints, Video VAEs, and Audio VAEs (including automatic sibling `audio_latent_stats.safetensors` lookup), live ComfyUI `ProgressBar` & cancel/interrupt support, and a ready-to-import workflow in [`workflows/magi2_flagship_fitq2_t2av.json`](workflows/magi2_flagship_fitq2_t2av.json).
 - **Offline Causal Block-Wise GPTAQ/LDLQ Quantizer & Byte-Capped BPW Solver**:
@@ -66,12 +75,13 @@ Restart ComfyUI, place your quantized checkpoint under `ComfyUI/models/diffusion
 
 ### Recommended Loader Settings by Hardware
 
-| Hardware Tier | `load_mode` | `core_offload` | `activation_offload` | `core_streaming` | `moe_devices` |
-|---|---|---|---|---|---|
-| **4–6 GB VRAM + 32 GB RAM + NVMe** | `nvme_streaming` | `layer` | `cpu` | `nvme_streaming` | `auto` |
-| **8–12 GB VRAM + 32–64 GB RAM + NVMe** | `nvme_streaming` | `layer` | `auto` | `auto` | `auto` |
-| **16–48 GB+ VRAM (Single GPU)** | `auto` | `auto` | `auto` | `auto` | `auto` |
-| **Multi-GPU (2+ GPUs)** | `auto` | `auto` | `auto` | `auto` | `all` (or `cuda:0,cuda:1`) |
+| Hardware Tier | `load_mode` | `core_offload` | `activation_offload` | `core_streaming` | `moe_execution_mode` | `moe_devices` |
+|---|---|---|---|---|---|---|
+| **4–6 GB VRAM + 32 GB RAM + NVMe** | `auto` / `nvme_streaming` | `auto` (`layer`) | `auto` (`cpu`) | `auto` (`nvme_streaming`) | `auto` (`D_64`) | `""` |
+| **8–12 GB VRAM + 32–64 GB RAM + NVMe** | `auto` / `nvme_streaming` | `auto` (`layer`) | `auto` | `auto` | `auto` (`D_64`) | `""` |
+| **16 GB VRAM (Single GPU)** | `auto` | `auto` | `auto` | `auto` | `auto` (`D_128`) | `""` |
+| **24–48 GB+ VRAM (Single GPU)** | `auto` | `auto` | `auto` | `auto` | `auto` (`Mode C`) | `""` |
+| **Multi-GPU (2+ GPUs)** | `auto` | `auto` | `auto` | `auto` | `auto` (`D_128` on 24 GB / `C` on 32+ GB) | `all` (or `0,1`) |
 
 ## Offline Quantization CLI
 

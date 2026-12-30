@@ -27,8 +27,10 @@ import torch
 
 from ..fitq_interop import FitqInterop, get_fitq_interop
 from ..runtime_policy import (
+    DecodeGranularity,
     HeadShardPlan,
     MiB,
+    MoEExecutionMode,
     WorkerDevicePolicy,
     _low_vram_conservative_workspace,
     _recommended_workspace_cap,
@@ -419,6 +421,10 @@ class HeadParallelMoEExecutor:
         head_buffer_slots_override: Optional[int] = None,
         oom_fallback: bool = False,
         oom_retry_attempt: int = 0,
+        moe_execution_mode: MoEExecutionMode = "token_major",
+        expert_group_size: Literal["auto"] | int = "auto",
+        decode_granularity: DecodeGranularity = "auto",
+        expert_double_buffer: bool = False,
     ) -> torch.Tensor:
         """Execute all `H` independent MoE heads concurrently across `self.plan.devices`."""
         s_len, num_heads, d_head = x_heads.shape
@@ -467,6 +473,10 @@ class HeadParallelMoEExecutor:
                 head_loras=dict(head_loras) if head_loras else None,
                 gemm_autotune=False if oom_fallback else gemm_autotune,
                 head_buffer_slots_override=head_buffer_slots_override,
+                moe_execution_mode=moe_execution_mode,
+                expert_group_size=expert_group_size,
+                decode_granularity=decode_granularity,
+                expert_double_buffer=False if oom_fallback else expert_double_buffer,
             )
 
         pool_active, worker_streams_active = entered
@@ -492,6 +502,10 @@ class HeadParallelMoEExecutor:
                 head_buffer_slots_override=head_buffer_slots_override,
                 oom_fallback=oom_fallback,
                 oom_retry_attempt=oom_retry_attempt,
+                moe_execution_mode=moe_execution_mode,
+                expert_group_size=expert_group_size,
+                decode_granularity=decode_granularity,
+                expert_double_buffer=expert_double_buffer,
             )
         finally:
             self._leave_parallel_call()
@@ -519,6 +533,10 @@ class HeadParallelMoEExecutor:
         head_buffer_slots_override: Optional[int],
         oom_fallback: bool,
         oom_retry_attempt: int,
+        moe_execution_mode: MoEExecutionMode = "token_major",
+        expert_group_size: Literal["auto"] | int = "auto",
+        decode_granularity: DecodeGranularity = "auto",
+        expert_double_buffer: bool = False,
     ) -> torch.Tensor:
         s_len, num_heads, d_head = x_heads.shape
         primary = x_heads.device
@@ -649,6 +667,10 @@ class HeadParallelMoEExecutor:
                                 head_loras=sub_loras,
                                 gemm_autotune=autotune_g,
                                 head_buffer_slots_override=slots_g,
+                                moe_execution_mode=moe_execution_mode,
+                                expert_group_size=expert_group_size,
+                                decode_granularity=decode_granularity,
+                                expert_double_buffer=False if oom_fallback else expert_double_buffer,
                             )
                             ev_y = torch.cuda.Event()
                             ev_y.record(w_stream)
@@ -674,6 +696,10 @@ class HeadParallelMoEExecutor:
                     head_loras=sub_loras,
                     gemm_autotune=autotune_g,
                     head_buffer_slots_override=slots_g,
+                    moe_execution_mode=moe_execution_mode,
+                    expert_group_size=expert_group_size,
+                    decode_granularity=decode_granularity,
+                    expert_double_buffer=False if oom_fallback else expert_double_buffer,
                 )
                 return shard_idx, y_g, None, None, transferred
 
@@ -794,6 +820,10 @@ class HeadParallelMoEExecutor:
         swiglu_bias: float = 1.0,
         max_activation_bytes: int = 256 << 20,
         head_loras: Optional[Mapping[int, object]] = None,
+        moe_execution_mode: MoEExecutionMode = "token_major",
+        expert_group_size: Literal["auto"] | int = "auto",
+        decode_granularity: DecodeGranularity = "auto",
+        expert_double_buffer: bool = False,
     ) -> torch.Tensor:
         """Execute CPU-activation-offloaded MoE concurrently across `self.plan.devices`, overwriting `x_heads_cpu`."""
         s_len, num_heads, d_head = x_heads_cpu.shape
@@ -834,6 +864,10 @@ class HeadParallelMoEExecutor:
                 swiglu_bias=swiglu_bias,
                 max_activation_bytes=max_activation_bytes,
                 head_loras=dict(head_loras) if head_loras else None,
+                moe_execution_mode=moe_execution_mode,
+                expert_group_size=expert_group_size,
+                decode_granularity=decode_granularity,
+                expert_double_buffer=expert_double_buffer,
             )
 
         pool_active, _ = entered
@@ -877,6 +911,10 @@ class HeadParallelMoEExecutor:
                     swiglu_bias=swiglu_bias,
                     max_activation_bytes=eff_ws,
                     head_loras=sub_loras,
+                    moe_execution_mode=moe_execution_mode,
+                    expert_group_size=expert_group_size,
+                    decode_granularity=decode_granularity,
+                    expert_double_buffer=expert_double_buffer,
                 )
                 return shard_idx, x_shard
 

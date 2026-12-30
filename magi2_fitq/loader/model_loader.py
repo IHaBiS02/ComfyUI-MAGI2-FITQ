@@ -29,8 +29,10 @@ from ..model.rope import freq_bands
 from ..runtime_policy import (
     LEGACY_POLICY,
     AutotuneMode,
+    DecodeGranularity,
     HeadShardPlan,
     Magi2RuntimePolicy,
+    MoEExecutionMode,
     PerformanceMode,
     PlacementPolicy,
     parse_moe_devices,
@@ -964,6 +966,10 @@ def load_magi2_fitq2_checkpoint(
     io_threads: Optional[int] = None,
     placement: PlacementPolicy = "spaced",
     moe_devices: Optional[str | Sequence[torch.device | str]] = None,
+    moe_execution_mode: MoEExecutionMode = "auto",
+    expert_group_size: Literal["auto"] | int = "auto",
+    decode_granularity: DecodeGranularity = "auto",
+    expert_double_buffer: bool = False,
 ) -> Magi2ModelHandle:
     """Load a MAGI-2 FITQ 2.0 checkpoint from EITHER a layer-sharded directory OR a unified single `.safetensors` file.
 
@@ -1492,6 +1498,12 @@ def load_magi2_fitq2_checkpoint(
         if leftover_meta:
             raise RuntimeError(f"Unmaterialized meta tensors remain after load: {leftover_meta[:8]}")
 
+        parsed_moe_devs = parse_moe_devices(
+            moe_devices,
+            dev,
+            performance_mode=performance_mode,
+            max_devices=int(config.moe.num_heads) if config.moe.enabled else 1,
+        )
         total_moe_est_bytes = (
             int(per_layer_moe_bytes) * len(config.moe.moe_layers)
             if (config.moe.enabled and config.moe.moe_layers)
@@ -1515,13 +1527,12 @@ def load_magi2_fitq2_checkpoint(
             pinned_pool_mb=pinned_pool_mb,
             io_threads=io_threads,
             placement=placement,
+            moe_execution_mode=moe_execution_mode,
+            expert_group_size=expert_group_size,
+            decode_granularity=decode_granularity,
+            expert_double_buffer=expert_double_buffer,
             core_already_allocated=True,
-        )
-        parsed_moe_devs = parse_moe_devices(
-            moe_devices,
-            dev,
-            performance_mode=performance_mode,
-            max_devices=int(config.moe.num_heads) if config.moe.enabled else 1,
+            gpu_count=len(parsed_moe_devs),
         )
         hp_executor: Optional[HeadParallelMoEExecutor] = None
         head_shard_plan: Optional[HeadShardPlan] = None

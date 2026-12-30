@@ -4,10 +4,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import threading
-from typing import Literal, Optional
+from typing import Callable, Literal, Optional
 
 import numpy as np
 import torch
@@ -21,28 +21,42 @@ from .triton_grouped_int8 import (
     will_use_triton_grouped_int8,
 )
 
+MoEExecutionMode = Literal["auto", "token_major", "expert_major"]
+DecodeGranularity = Literal["auto", "full_head", "expert_group"]
+
 _DECODE_STREAMS_LOCK = threading.Lock()
 _DECODE_STREAMS: dict[int, torch.cuda.Stream] = {}
 _D2H_STREAMS: dict[int, torch.cuda.Stream] = {}
 _MOE_PIN_POOL = LeasedPinnedBufferPool(max_idle_per_key=8)
 _MOE_EXEC_STATS_LOCK = threading.Lock()
-_MOE_EXEC_STATS: dict[str, int] = {
+_MOE_EXEC_STATS: dict[str, int | str] = {
     "fused_w13_calls": 0,
     "unfused_w13_calls": 0,
     "eager_fallback_calls": 0,
     "last_token_chunk": 0,
+    "expert_major_calls": 0,
+    "token_major_calls": 0,
+    "grouped_decode_calls": 0,
+    "full_head_decode_calls": 0,
+    "oom_retries": 0,
+    "dead_experts_skipped": 0,
+    "mega_hot_subslice_calls": 0,
+    "last_requested_mode": "",
+    "last_resolved_mode": "",
+    "last_decode_granularity": "",
+    "last_group_size": 0,
 }
 
 
-def get_moe_exec_stats() -> dict[str, int]:
+def get_moe_exec_stats() -> dict[str, int | str]:
     with _MOE_EXEC_STATS_LOCK:
         return dict(_MOE_EXEC_STATS)
 
 
 def reset_moe_exec_stats() -> None:
     with _MOE_EXEC_STATS_LOCK:
-        for k in _MOE_EXEC_STATS:
-            _MOE_EXEC_STATS[k] = 0
+        for k, v in list(_MOE_EXEC_STATS.items()):
+            _MOE_EXEC_STATS[k] = "" if isinstance(v, str) else 0
 
 
 def estimate_moe_routed_row_bytes(
@@ -52,6 +66,7 @@ def estimate_moe_routed_row_bytes(
     uses_fused_w13_swiglu: bool,
     uses_triton_w13: bool,
     uses_triton_w2: bool,
+    lora_extra_bytes_per_row: int = 0,
 ) -> int:
     """Explicit 3-path activation workspace estimator (Fused INT8+SwiGLU7 / Unfused INT8 / Eager Fallback).
 
@@ -62,17 +77,450 @@ def estimate_moe_routed_row_bytes(
           gate_up FP32 (2*I*4) + eager SwiGLU7 temporaries (6*I*4) + hidden (I*2) + a2 (I*1) + y_sorted (D*4)
       - Eager fallback (CPU, non-SM80, or non-zero-centre):
           unfused + FP32 activation/weight dequant scratch
+      - Plus optional `lora_extra_bytes_per_row` for per-expert LoRA gathers/intermediates.
     """
     fallback_extra = 0
     if not uses_triton_w13:
         fallback_extra += (d_head + 2 * d_expert) * 4
     if not uses_triton_w2:
         fallback_extra += (d_expert + d_head) * 4
+    lora_extra = max(0, int(lora_extra_bytes_per_row))
     if uses_fused_w13_swiglu and uses_triton_w2:
-        return (d_expert * 3) + (d_head * 6)
+        return (d_expert * 3) + (d_head * 6) + lora_extra
     if uses_fused_w13_swiglu:
-        return (d_expert * 3) + (d_head * 4) + fallback_extra
-    return (8 * d_expert * 4) + (d_expert * 3) + (d_head * 4) + fallback_extra
+        return (d_expert * 3) + (d_head * 4) + fallback_extra + lora_extra
+    return (8 * d_expert * 4) + (d_expert * 3) + (d_head * 4) + fallback_extra + lora_extra
+
+
+def _head_lora_extra_row_bytes(head_lora: Optional[object], *, d_head: int, d_expert: int) -> int:
+    if head_lora is None:
+        return 0
+    fn = getattr(head_lora, "extra_routed_row_bytes", None)
+    if callable(fn):
+        return max(0, int(fn(d_head=d_head, d_expert=d_expert)))
+    extra = 0
+    if bool(getattr(head_lora, "has_w13", False)):
+        extra += int(d_head) * 4
+    if bool(getattr(head_lora, "has_w2", False)):
+        extra += int(d_expert) * 4
+    return extra
+
+
+@dataclass(frozen=True)
+class HeadExecPlan:
+    requested_mode: MoEExecutionMode
+    resolved_mode: Literal["token_major", "expert_major"]
+    requested_decode_granularity: DecodeGranularity
+    decode_granularity: Literal["full_head", "expert_group"]
+    max_group_experts: int       # in [1, E]
+    activation_budget: int       # in [min_single_row_bytes, max_activation_bytes]
+    expert_double_buffer: bool   # False in Phase 1
+    alpha_cache: float           # 0.5 initially, 0.0 after any OOM
+    infeasible: bool = False
+
+    def is_minimum(self, min_row_bytes: int) -> bool:
+        min_b = max(1, int(min_row_bytes))
+        return (
+            (not self.expert_double_buffer)
+            and self.activation_budget <= min_b
+            and (self.decode_granularity == "full_head" or self.max_group_experts <= 1)
+            and (self.requested_mode != "auto" or self.resolved_mode == "expert_major")
+        )
+
+    def shrink(self, min_row_bytes: int) -> "HeadExecPlan":
+        """Strictly decrease plan memory footprint while respecting explicit user mode/granularity choices."""
+        min_b = max(1, int(min_row_bytes))
+        if self.requested_mode == "auto" and self.resolved_mode == "token_major":
+            next_gran: Literal["full_head", "expert_group"] = (
+                "expert_group" if self.requested_decode_granularity == "auto" else self.decode_granularity
+            )
+            next_g = (
+                max(1, self.max_group_experts // 2)
+                if (next_gran == "expert_group" and self.max_group_experts > 1)
+                else self.max_group_experts
+            )
+            next_act = (
+                max(min_b, self.activation_budget // 2)
+                if self.activation_budget > min_b
+                else min_b
+            )
+            return replace(
+                self,
+                resolved_mode="expert_major",
+                decode_granularity=next_gran,
+                max_group_experts=next_g,
+                activation_budget=next_act,
+                expert_double_buffer=False,
+                alpha_cache=0.0,
+            )
+
+        if self.requested_mode == "token_major":
+            # Explicit token_major: NEVER switch resolved_mode to expert_major or flip explicit full_head.
+            if self.expert_double_buffer:
+                return replace(
+                    self,
+                    resolved_mode="token_major",
+                    expert_double_buffer=False,
+                    alpha_cache=0.0,
+                )
+            next_g = (
+                max(1, self.max_group_experts // 2)
+                if (self.decode_granularity == "expert_group" and self.max_group_experts > 1)
+                else self.max_group_experts
+            )
+            next_act = (
+                max(min_b, self.activation_budget // 2)
+                if self.activation_budget > min_b
+                else min_b
+            )
+            return replace(
+                self,
+                resolved_mode="token_major",
+                decode_granularity=self.decode_granularity,
+                max_group_experts=next_g,
+                activation_budget=next_act,
+                expert_double_buffer=False,
+                alpha_cache=0.0,
+            )
+
+        # requested_mode == "expert_major" or resolved_mode == "expert_major"
+        if self.expert_double_buffer:
+            return replace(
+                self,
+                resolved_mode="expert_major",
+                expert_double_buffer=False,
+                alpha_cache=0.0,
+            )
+        next_g = (
+            max(1, self.max_group_experts // 2)
+            if (self.decode_granularity == "expert_group" and self.max_group_experts > 1)
+            else self.max_group_experts
+        )
+        next_act = (
+            max(min_b, self.activation_budget // 2)
+            if self.activation_budget > min_b
+            else min_b
+        )
+        return replace(
+            self,
+            resolved_mode="expert_major",
+            decode_granularity=self.decode_granularity,
+            max_group_experts=next_g,
+            activation_budget=next_act,
+            expert_double_buffer=False,
+            alpha_cache=0.0,
+        )
+
+
+_HeadExecPlan = HeadExecPlan
+
+
+def resolve_head_exec_plan(
+    *,
+    device: torch.device,
+    s_len: int,
+    d_head: int,
+    d_expert: int,
+    num_experts: int,
+    top_k: int,
+    bytes_per_routed_row: int,
+    requested_mode: MoEExecutionMode = "auto",
+    expert_group_size: Literal["auto"] | int = "auto",
+    decode_granularity: DecodeGranularity = "auto",
+    expert_double_buffer: bool = False,
+    max_activation_bytes: Optional[int] = None,
+    predecoded: bool = False,
+    alpha_cache: float = 0.5,
+    _mem_info: Optional[tuple[int, int]] = None,
+    _cached_unused: Optional[int] = None,
+) -> HeadExecPlan:
+    """Conservative post-transfer admission control resolving execution mode, group size, and budget.
+
+    MUST be called AFTER `x_h`, `router_weight`, `expert_bias`, and packed `head_weights` already
+    reside on `device` so live `mem_get_info` already accounts for them.
+    """
+    if requested_mode not in ("auto", "token_major", "expert_major"):
+        raise ValueError(f"Unsupported moe_execution_mode: {requested_mode!r}")
+    if decode_granularity not in ("auto", "full_head", "expert_group"):
+        raise ValueError(f"Unsupported decode_granularity: {decode_granularity!r}")
+    if expert_group_size != "auto":
+        if isinstance(expert_group_size, bool) or not isinstance(expert_group_size, int) or expert_group_size < 1:
+            raise ValueError(f"expert_group_size must be 'auto' or a positive int, got {expert_group_size!r}")
+
+    del expert_double_buffer  # Phase 1 enforces expert_double_buffer=False (Phase 2 gated on telemetry).
+    e_cnt = max(1, int(num_experts))
+    s_val = max(0, int(s_len))
+    k_val = max(0, int(top_k))
+    d_h = max(1, int(d_head))
+    d_e = max(1, int(d_expert))
+    min_single_row_bytes = max(1, int(bytes_per_routed_row))
+    alpha_val = max(0.0, min(1.0, float(alpha_cache)))
+
+    is_cuda_like = device.type == "cuda" or _mem_info is not None
+    if is_cuda_like:
+        if _mem_info is not None:
+            free_b, total_b = int(_mem_info[0]), int(_mem_info[1])
+        else:
+            try:
+                qf, qt = torch.cuda.mem_get_info(device)
+                free_b, total_b = int(qf), int(qt)
+            except RuntimeError:
+                free_b, total_b = 256 << 20, 4 << 30
+        if _cached_unused is not None:
+            cached_unused = max(0, int(_cached_unused))
+        elif device.type == "cuda" and torch.cuda.is_available():
+            try:
+                cached_unused = max(
+                    0,
+                    int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device)),
+                )
+            except RuntimeError:
+                cached_unused = 0
+        else:
+            cached_unused = 0
+    else:
+        free_b, total_b, cached_unused = 0, 0, 0
+
+    # Stage-wise peak sequence-wide NEW allocations (excluding already-resident x_h & packed head_weights):
+    m_quant = (s_val * d_h * 1) + (s_val * 4) + (s_val * 4)
+    route_chunk = min(s_val, 16384) if s_val > 32768 else s_val
+    sk = s_val * k_val
+    m_routing_sort = (
+        (route_chunk * e_cnt * 4)
+        + (sk * 8)
+        + (sk * 4)
+        + (sk * 8)
+        + (sk * 4)
+        + (sk * 4)
+        + (3 * sk * 4)
+    )
+    m_decode_gemm = m_quant + (s_val * d_h * 4) + (sk * 4) + (sk * 4) + ((e_cnt + 1) * 8)
+    seq_wide_new_bytes = max(m_quant, m_routing_sort, m_decode_gemm)
+
+    if is_cuda_like:
+        effective_free = int(free_b) + int(alpha_val * cached_unused)
+        safety_cushion = min(384 << 20, max(192 << 20, int(total_b * 0.08)))
+        available_for_head = max(0, effective_free - safety_cushion - seq_wide_new_bytes)
+    else:
+        available_for_head = 0
+
+    if max_activation_bytes is None:
+        if is_cuda_like:
+            user_max_act = min(2 << 30, max(256 << 20, int(free_b // 4)))
+        else:
+            user_max_act = 256 << 20
+    else:
+        user_max_act = max(min_single_row_bytes, int(max_activation_bytes))
+    max_activation_cap = user_max_act
+    requires_multi_chunk = (sk * min_single_row_bytes) > user_max_act
+
+    if requested_mode == "token_major":
+        resolved_mode: Literal["token_major", "expert_major"] = "token_major"
+        resolved_gran: Literal["full_head", "expert_group"] = (
+            "full_head" if decode_granularity == "auto" else decode_granularity
+        )
+    elif requested_mode == "expert_major":
+        resolved_mode = "expert_major"
+        resolved_gran = (
+            ("full_head" if predecoded else "expert_group")
+            if decode_granularity == "auto"
+            else decode_granularity
+        )
+    else:
+        if predecoded:
+            resolved_mode = "expert_major" if requires_multi_chunk else "token_major"
+            default_gran: Literal["full_head", "expert_group"] = "full_head"
+        elif is_cuda_like and (total_b < (16 << 30) or requires_multi_chunk):
+            resolved_mode = "expert_major"
+            default_gran = "expert_group"
+        else:
+            resolved_mode = "token_major"
+            default_gran = "full_head"
+        resolved_gran = default_gran if decode_granularity == "auto" else decode_granularity
+
+    # Conservatively budget 3 MiB/expert (2*I*D + D*I) when sizing g so mega-hot/future double-buffer stay safe.
+    bytes_per_expert = (2 * d_e * d_h) + (d_h * d_e)
+
+    if resolved_gran == "full_head":
+        weight_buf_bytes = 0 if predecoded else (e_cnt * bytes_per_expert)
+        g = e_cnt
+    else:
+        if expert_group_size == "auto":
+            if not is_cuda_like:
+                cap = min(e_cnt, 64)
+            elif total_b < (12 << 30):
+                cap = min(e_cnt, 64)
+            elif total_b < (24 << 30):
+                cap = min(e_cnt, 128)
+            else:
+                cap = min(e_cnt, 256)
+        else:
+            cap = max(1, min(e_cnt, int(expert_group_size)))
+
+        if not is_cuda_like:
+            g = cap
+            weight_buf_bytes = 0
+        elif predecoded:
+            g = cap
+            weight_buf_bytes = 0
+        else:
+            if bytes_per_expert > 0:
+                max_fit_g = (available_for_head - min_single_row_bytes) // bytes_per_expert
+                min_act_target = min(
+                    max_activation_cap,
+                    max(min_single_row_bytes, min(64 << 20, available_for_head // 2)),
+                )
+                pref_g = (available_for_head - min_act_target) // bytes_per_expert
+                g = max(1, min(cap, max_fit_g, max(1, pref_g)))
+            else:
+                g = cap
+            weight_buf_bytes = g * bytes_per_expert
+
+    if not is_cuda_like:
+        infeasible = False
+        activation_budget = max(min_single_row_bytes, max_activation_cap)
+    else:
+        remaining = available_for_head - weight_buf_bytes
+        if remaining < min_single_row_bytes:
+            if resolved_gran == "expert_group" and g > 1:
+                g = 1
+                weight_buf_bytes = 0 if predecoded else bytes_per_expert
+                remaining = available_for_head - weight_buf_bytes
+            if remaining < min_single_row_bytes:
+                infeasible = True
+                activation_budget = min_single_row_bytes
+            else:
+                infeasible = False
+                activation_budget = min(max_activation_cap, remaining)
+        else:
+            infeasible = False
+            activation_budget = min(max_activation_cap, remaining)
+
+    return HeadExecPlan(
+        requested_mode=requested_mode,
+        resolved_mode=resolved_mode,
+        requested_decode_granularity=decode_granularity,
+        decode_granularity=resolved_gran,
+        max_group_experts=int(g),
+        activation_budget=int(activation_budget),
+        expert_double_buffer=False,
+        alpha_cache=alpha_val,
+        infeasible=infeasible,
+    )
+
+
+def _plan_expert_groups(
+    counts: list[int],
+    max_group_experts: int,
+    max_rows: int,
+    *,
+    dead_run_split: int = 4,
+) -> list[tuple[int, int, bool]]:
+    """Partition `[0..E)` into skew-aware contiguous ranges `(e0, e1, is_mega_hot)`.
+
+    - Skips leading/trailing `counts[e] == 0` experts and splits across internal runs of
+      `>= dead_run_split` consecutive zero-token experts.
+    - Isolates mega-hot experts (`counts[e] > max_rows`) as `(e, e + 1, True)` so they are
+      decoded strictly once and sub-sliced by `max_rows`.
+    - Greedily packs normal contiguous `[e0, e + 1)` while `(e + 1 - e0) <= max_group_experts`
+      and `group_rows + counts[e] <= max_rows`, never emitting trailing zero-token experts.
+    """
+    max_g = max(1, int(max_group_experts))
+    max_r = max(1, int(max_rows))
+    split_run = max(1, int(dead_run_split))
+
+    groups: list[tuple[int, int, bool]] = []
+    e0: Optional[int] = None
+    last_nz = -1
+    group_rows = 0
+    zero_run = 0
+
+    def _flush() -> None:
+        nonlocal e0, last_nz, group_rows, zero_run
+        if e0 is not None:
+            groups.append((e0, last_nz + 1, False))
+            e0 = None
+            last_nz = -1
+            group_rows = 0
+        zero_run = 0
+
+    for e, cnt_raw in enumerate(counts):
+        cnt = int(cnt_raw)
+        if cnt <= 0:
+            if e0 is not None:
+                zero_run += 1
+                if zero_run >= split_run:
+                    _flush()
+            continue
+
+        if cnt > max_r:
+            _flush()
+            groups.append((e, e + 1, True))
+            continue
+
+        if e0 is None:
+            e0 = e
+            last_nz = e
+            group_rows = cnt
+            zero_run = 0
+            continue
+
+        if (e + 1 - e0) <= max_g and (group_rows + cnt) <= max_r:
+            last_nz = e
+            group_rows += cnt
+            zero_run = 0
+        else:
+            _flush()
+            e0 = e
+            last_nz = e
+            group_rows = cnt
+            zero_run = 0
+
+    _flush()
+    return groups
+
+
+def _drain_head_streams(device: torch.device) -> None:
+    """Synchronize current, decode, and D2H CUDA streams for `device` before `empty_cache()`."""
+    if device.type != "cuda":
+        return
+    try:
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    except (RuntimeError, AssertionError):
+        return
+    with _DECODE_STREAMS_LOCK:
+        dec_s = _DECODE_STREAMS.get(dev_idx)
+        d2h_s = _D2H_STREAMS.get(dev_idx)
+    try:
+        torch.cuda.current_stream(device).synchronize()
+    except (RuntimeError, AssertionError):
+        pass
+    for st in (dec_s, d2h_s):
+        if st is not None:
+            try:
+                st.synchronize()
+            except (RuntimeError, AssertionError):
+                pass
+
+
+def _allow_full_head_async_predecode(
+    device: torch.device,
+    moe_execution_mode: MoEExecutionMode,
+    decode_granularity: DecodeGranularity,
+) -> bool:
+    """Prevent old 2-slot 768 MiB full-head async pre-decoder when expert_major / expert_group is active."""
+    if decode_granularity == "expert_group" or moe_execution_mode == "expert_major":
+        return False
+    if moe_execution_mode == "token_major":
+        return True
+    # moe_execution_mode == "auto": only allow full-head 2-slot predecode on >= 16 GiB GPUs.
+    if device.type != "cuda":
+        return False
+    try:
+        _, total_b = torch.cuda.mem_get_info(device)
+        return int(total_b) >= (16 << 30)
+    except RuntimeError:
+        return False
 
 
 def _get_decode_stream(device: torch.device) -> torch.cuda.Stream:
@@ -239,6 +687,915 @@ def _decode_bank_s8_centered(
     return w_s8_cpu.to(device=streams_3d.device), scale_mult, rem_centre
 
 
+def _compute_head_row_bytes(
+    device: torch.device,
+    head_weights: Fitq2HeadWeights,
+    d_head: int,
+    d_expert: int,
+    interop: FitqInterop,
+    head_lora: Optional[object],
+    *,
+    predecoded_w13: Optional[tuple[torch.Tensor, float, float]] = None,
+    predecoded_w2: Optional[tuple[torch.Tensor, float, float]] = None,
+) -> tuple[int, bool, bool, bool, float, float, float, float]:
+    if predecoded_w13 is not None:
+        sm13, rc13 = float(predecoded_w13[1]), float(predecoded_w13[2])
+    else:
+        sm13, rc13 = interop.zero_centre_scale_mult(head_weights.code_w13)
+    if predecoded_w2 is not None:
+        sm2, rc2 = float(predecoded_w2[1]), float(predecoded_w2[2])
+    else:
+        sm2, rc2 = interop.zero_centre_scale_mult(head_weights.code_w2)
+    has_lora_w13 = bool(head_lora is not None and getattr(head_lora, "has_w13", False))
+    uses_fused_w13_swiglu = (
+        not has_lora_w13
+        and device.type == "cuda"
+        and will_use_triton_grouped_int8(device, rem_centre=rc13, n_out=d_expert, k_in=d_head)
+    )
+    uses_triton_w13 = uses_fused_w13_swiglu or will_use_triton_grouped_int8(
+        device, rem_centre=rc13, n_out=2 * d_expert, k_in=d_head
+    )
+    uses_triton_w2 = will_use_triton_grouped_int8(
+        device, rem_centre=rc2, n_out=d_head, k_in=d_expert
+    )
+    lora_extra = _head_lora_extra_row_bytes(head_lora, d_head=d_head, d_expert=d_expert)
+    bytes_per_routed_row = estimate_moe_routed_row_bytes(
+        d_head=d_head,
+        d_expert=d_expert,
+        uses_fused_w13_swiglu=uses_fused_w13_swiglu,
+        uses_triton_w13=uses_triton_w13,
+        uses_triton_w2=uses_triton_w2,
+        lora_extra_bytes_per_row=lora_extra,
+    )
+    return (
+        bytes_per_routed_row,
+        uses_fused_w13_swiglu,
+        uses_triton_w13,
+        uses_triton_w2,
+        sm13,
+        rc13,
+        sm2,
+        rc2,
+    )
+
+
+def _slice_precomputed_routing_for_chunk(
+    routing: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    t0: int,
+    t1: int,
+    s_len: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    g_all, p_all, off_all = routing
+    if g_all.device != device:
+        g_all = g_all.to(device)
+    if p_all.device != device:
+        p_all = p_all.to(device)
+    if off_all.device != device:
+        off_all = off_all.to(device)
+    if t0 == 0 and t1 == s_len:
+        return g_all, p_all, off_all
+    mask = (g_all >= t0) & (g_all < t1)
+    gather_ids = (g_all[mask] - t0).to(torch.int32)
+    probs_sorted = p_all[mask].float()
+    cs0 = torch.zeros((int(mask.numel()) + 1,), device=device, dtype=torch.int64)
+    if mask.numel() > 0:
+        cs0[1:] = mask.to(torch.int64).cumsum(0)
+    offsets = cs0[off_all]
+    return gather_ids, probs_sorted, offsets
+
+
+def _run_expert_groups_into_acc(
+    *,
+    x_src: torch.Tensor,
+    a13_i8: torch.Tensor,
+    x13_scale: torch.Tensor,
+    sum_a13: torch.Tensor,
+    gather_ids: torch.Tensor,
+    probs_sorted: torch.Tensor,
+    offsets: torch.Tensor,
+    offsets_list: list[int],
+    groups: list[tuple[int, int, bool]],
+    out_acc: torch.Tensor,
+    head_weights: Fitq2HeadWeights,
+    eff13: torch.Tensor,
+    raw_eff13: torch.Tensor,
+    eff2: torch.Tensor,
+    raw_eff2: torch.Tensor,
+    rc13: float,
+    rc2: float,
+    d_head: int,
+    d_expert: int,
+    max_rows: int,
+    uses_fused_w13_swiglu: bool,
+    swiglu_alpha: float,
+    swiglu_limit: float,
+    swiglu_bias: float,
+    interop: FitqInterop,
+    hl_dev: Optional[object],
+    has_lora_w13: bool,
+    has_lora_w2: bool,
+    gemm_autotune: bool,
+    w13_full: Optional[torch.Tensor],
+    w2_full: Optional[torch.Tensor],
+) -> int:
+    """Execute skew-aware contiguous expert groups `(e0, e1, is_mega_hot)` accumulating into `out_acc`."""
+    mega_hot_subslice_calls = 0
+    out_dtype = x_src.dtype
+
+    for e0, e1, is_mega_hot in groups:
+        row_start = offsets_list[e0]
+        row_end = offsets_list[e1]
+        group_rows = row_end - row_start
+        if group_rows <= 0:
+            continue
+
+        eff13_g = eff13[e0:e1]
+        raw_eff13_g = raw_eff13[e0:e1]
+        eff2_g = eff2[e0:e1]
+        raw_eff2_g = raw_eff2[e0:e1]
+
+        if is_mega_hot:
+            # Decode single mega-hot expert ONCE (3 MiB on Flagship), then sub-slice by `max_rows`.
+            w13_e = None
+            w2_e = None
+            try:
+                if w13_full is not None:
+                    w13_e = w13_full[e0:e1]
+                else:
+                    w13_e, _, _ = _decode_bank_s8_centered(
+                        head_weights.code_w13, head_weights.w13_streams[e0:e1], 2 * d_expert, d_head, interop
+                    )
+                if w2_full is not None:
+                    w2_e = w2_full[e0:e1]
+                else:
+                    w2_e, _, _ = _decode_bank_s8_centered(
+                        head_weights.code_w2, head_weights.w2_streams[e0:e1], d_head, d_expert, interop
+                    )
+                for sl0 in range(row_start, row_end, max_rows):
+                    sl1 = min(sl0 + max_rows, row_end)
+                    sl_len = sl1 - sl0
+                    mega_hot_subslice_calls += 1
+                    sl_gather = gather_ids[sl0:sl1]
+                    sl_probs = probs_sorted[sl0:sl1]
+                    sl_offsets = torch.tensor([0, sl_len], device=x_src.device, dtype=torch.int64)
+                    sl_off_list = [0, sl_len] if (has_lora_w13 or has_lora_w2) else None
+
+                    if uses_fused_w13_swiglu:
+                        hidden_sl = grouped_int8_gemm_swiglu7(
+                            a13_i8,
+                            x13_scale,
+                            w13_e,
+                            eff13_g,
+                            sl_gather,
+                            sl_offsets,
+                            swiglu_alpha=swiglu_alpha,
+                            swiglu_limit=swiglu_limit,
+                            swiglu_bias=swiglu_bias,
+                            rem_centre=rc13,
+                            sum_a=sum_a13,
+                            w_raw_eff_scale=raw_eff13_g,
+                            out_dtype=out_dtype,
+                            t_total=sl_len,
+                            autotune=gemm_autotune,
+                        )
+                    else:
+                        gate_up_sl = grouped_int8_gemm(
+                            a13_i8,
+                            x13_scale,
+                            w13_e,
+                            eff13_g,
+                            sl_gather,
+                            sl_offsets,
+                            rem_centre=rc13,
+                            sum_a=sum_a13,
+                            w_raw_eff_scale=raw_eff13_g,
+                            out_dtype=torch.float32,
+                            t_total=sl_len,
+                            autotune=gemm_autotune,
+                        )
+                        if has_lora_w13:
+                            assert hl_dev is not None and sl_off_list is not None
+                            hl_dev.apply_w13_inplace(
+                                gate_up_sl, x_src, sl_gather, sl_off_list, expert_offset=e0
+                            )
+                        g_part, u_part = gate_up_sl.chunk(2, dim=-1)
+                        hidden_sl = swiglu7_pair(
+                            g_part, u_part, alpha=swiglu_alpha, limit=swiglu_limit, bias=swiglu_bias
+                        ).to(out_dtype)
+                        del gate_up_sl, g_part, u_part
+
+                    a2_i8, x2_scale, sum_a2 = _quantize_act_head(
+                        hidden_sl, head_weights.w2_sign_in, head_weights.rot_in_w2, interop
+                    )
+                    if not has_lora_w2:
+                        del hidden_sl
+
+                    y_sorted_sl = grouped_int8_gemm(
+                        a2_i8,
+                        x2_scale,
+                        w2_e,
+                        eff2_g,
+                        None,
+                        sl_offsets,
+                        rem_centre=rc2,
+                        sum_a=sum_a2,
+                        w_raw_eff_scale=raw_eff2_g,
+                        out_dtype=torch.float32,
+                        t_total=sl_len,
+                        autotune=gemm_autotune,
+                    )
+                    del a2_i8, x2_scale, sum_a2
+                    if has_lora_w2:
+                        assert hl_dev is not None and sl_off_list is not None
+                        hl_dev.apply_w2_inplace(y_sorted_sl, hidden_sl, sl_off_list, expert_offset=e0)
+                        del hidden_sl
+
+                    out_acc.index_add_(0, sl_gather.long(), y_sorted_sl * sl_probs[:, None])
+                    del y_sorted_sl, sl_offsets, sl_gather, sl_probs
+            finally:
+                w13_e = None
+                w2_e = None
+            continue
+
+        # Normal contiguous expert group [e0:e1): free w13_g BEFORE decoding w2_g!
+        g_gather = gather_ids[row_start:row_end]
+        g_probs = probs_sorted[row_start:row_end]
+        local_offsets = offsets[e0 : e1 + 1] - row_start
+        local_off_list = (
+            [o - row_start for o in offsets_list[e0 : e1 + 1]] if (has_lora_w13 or has_lora_w2) else None
+        )
+
+        w13_g = None
+        w2_g = None
+        hidden_g = None
+        try:
+            if w13_full is not None:
+                w13_g = w13_full[e0:e1]
+            else:
+                w13_g, _, _ = _decode_bank_s8_centered(
+                    head_weights.code_w13, head_weights.w13_streams[e0:e1], 2 * d_expert, d_head, interop
+                )
+
+            if uses_fused_w13_swiglu:
+                hidden_g = grouped_int8_gemm_swiglu7(
+                    a13_i8,
+                    x13_scale,
+                    w13_g,
+                    eff13_g,
+                    g_gather,
+                    local_offsets,
+                    swiglu_alpha=swiglu_alpha,
+                    swiglu_limit=swiglu_limit,
+                    swiglu_bias=swiglu_bias,
+                    rem_centre=rc13,
+                    sum_a=sum_a13,
+                    w_raw_eff_scale=raw_eff13_g,
+                    out_dtype=out_dtype,
+                    t_total=group_rows,
+                    autotune=gemm_autotune,
+                )
+            else:
+                gate_up_g = grouped_int8_gemm(
+                    a13_i8,
+                    x13_scale,
+                    w13_g,
+                    eff13_g,
+                    g_gather,
+                    local_offsets,
+                    rem_centre=rc13,
+                    sum_a=sum_a13,
+                    w_raw_eff_scale=raw_eff13_g,
+                    out_dtype=torch.float32,
+                    t_total=group_rows,
+                    autotune=gemm_autotune,
+                )
+                if has_lora_w13:
+                    assert hl_dev is not None and local_off_list is not None
+                    hl_dev.apply_w13_inplace(gate_up_g, x_src, g_gather, local_off_list, expert_offset=e0)
+                g_part, u_part = gate_up_g.chunk(2, dim=-1)
+                hidden_g = swiglu7_pair(
+                    g_part, u_part, alpha=swiglu_alpha, limit=swiglu_limit, bias=swiglu_bias
+                ).to(out_dtype)
+                del gate_up_g, g_part, u_part
+
+            # Free w13_g IMMEDIATELY before decoding w2_g to cap single-buffer decoded weight residency!
+            w13_g = None
+
+            a2_i8, x2_scale, sum_a2 = _quantize_act_head(
+                hidden_g, head_weights.w2_sign_in, head_weights.rot_in_w2, interop
+            )
+            if not has_lora_w2:
+                hidden_g = None
+
+            if w2_full is not None:
+                w2_g = w2_full[e0:e1]
+            else:
+                w2_g, _, _ = _decode_bank_s8_centered(
+                    head_weights.code_w2, head_weights.w2_streams[e0:e1], d_head, d_expert, interop
+                )
+
+            y_sorted_g = grouped_int8_gemm(
+                a2_i8,
+                x2_scale,
+                w2_g,
+                eff2_g,
+                None,
+                local_offsets,
+                rem_centre=rc2,
+                sum_a=sum_a2,
+                w_raw_eff_scale=raw_eff2_g,
+                out_dtype=torch.float32,
+                t_total=group_rows,
+                autotune=gemm_autotune,
+            )
+            del a2_i8, x2_scale, sum_a2
+            w2_g = None
+
+            if has_lora_w2:
+                assert hl_dev is not None and local_off_list is not None and hidden_g is not None
+                hl_dev.apply_w2_inplace(y_sorted_g, hidden_g, local_off_list, expert_offset=e0)
+                hidden_g = None
+
+            out_acc.index_add_(0, g_gather.long(), y_sorted_g * g_probs[:, None])
+            del y_sorted_g
+        finally:
+            w13_g = None
+            w2_g = None
+            hidden_g = None
+            del local_offsets, g_gather, g_probs
+
+    return mega_hot_subslice_calls
+
+
+def _execute_fitq2_head_with_plan(
+    x_h: torch.Tensor,
+    head_weights: Fitq2HeadWeights,
+    router_weight: torch.Tensor,
+    expert_bias: Optional[torch.Tensor],
+    plan: HeadExecPlan,
+    *,
+    top_k: int,
+    route_scale: float,
+    score_func: Literal["sigmoid", "softmax"] = "sigmoid",
+    route_norm: bool = True,
+    norm_eps: float = 1e-12,
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+    swiglu_bias: float = 1.0,
+    interop: FitqInterop,
+    predecoded_w13: Optional[tuple[torch.Tensor, float, float]] = None,
+    predecoded_w2: Optional[tuple[torch.Tensor, float, float]] = None,
+    head_lora: Optional[object] = None,
+    gemm_autotune: bool = False,
+    precomputed_routing: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    stable_sort: bool = False,
+) -> torch.Tensor:
+    """Execute one MoE head according to `plan` (Modes A / B / C / D) with fresh output allocation."""
+    s_len, d_head = x_h.shape
+    if s_len == 0:
+        return torch.zeros_like(x_h)
+    num_experts, n_w13 = head_weights.w13_s_row.shape
+    d_expert = n_w13 // 2
+
+    (
+        bytes_per_routed_row,
+        uses_fused_w13_swiglu,
+        uses_triton_w13,
+        uses_triton_w2,
+        sm13,
+        rc13,
+        sm2,
+        rc2,
+    ) = _compute_head_row_bytes(
+        x_h.device,
+        head_weights,
+        d_head,
+        d_expert,
+        interop,
+        head_lora,
+        predecoded_w13=predecoded_w13,
+        predecoded_w2=predecoded_w2,
+    )
+
+    raw_eff13 = head_weights.w13_s_row.float() * float(head_weights.unit_w13)
+    eff13 = raw_eff13 * float(sm13)
+    raw_eff2 = head_weights.w2_s_row.float() * float(head_weights.unit_w2)
+    eff2 = raw_eff2 * float(sm2)
+
+    hl_dev = None
+    has_lora_w13 = False
+    has_lora_w2 = False
+    w13_s8: Optional[torch.Tensor] = None
+    w2_s8: Optional[torch.Tensor] = None
+    out_acc: Optional[torch.Tensor] = None
+    dead_skipped_local = 0
+    mega_hot_calls_local = 0
+    reported_token_chunk = int(s_len)
+
+    try:
+        if head_lora is not None and (getattr(head_lora, "has_w13", False) or getattr(head_lora, "has_w2", False)):
+            hl_dev = head_lora.to(x_h.device)
+            has_lora_w13 = bool(hl_dev.has_w13)
+            has_lora_w2 = bool(hl_dev.has_w2)
+
+        if plan.resolved_mode == "expert_major":
+            # Modes C (full_head) & D (expert_group): global routing ONCE + head-shared input quant ONCE.
+            max_rows = max(1, int(plan.activation_budget) // max(1, bytes_per_routed_row))
+            if precomputed_routing is not None:
+                gather_ids, probs_sorted, offsets = _slice_precomputed_routing_for_chunk(
+                    precomputed_routing, 0, s_len, s_len, x_h.device
+                )
+            else:
+                gather_ids, probs_sorted, offsets = route_head_tokens(
+                    x_h,
+                    router_weight,
+                    expert_bias,
+                    top_k=top_k,
+                    route_scale=route_scale,
+                    score_func=score_func,
+                    route_norm=route_norm,
+                    norm_eps=norm_eps,
+                    stable_sort=stable_sort,
+                )
+
+            offsets_list = offsets.tolist()
+            routed_total = offsets_list[-1]
+            out_acc = torch.zeros((s_len, d_head), device=x_h.device, dtype=torch.float32)
+
+            if routed_total == 0:
+                dead_skipped_local = num_experts
+                result = out_acc.to(x_h.dtype)
+            else:
+                counts = [offsets_list[i + 1] - offsets_list[i] for i in range(num_experts)]
+                groups = _plan_expert_groups(counts, plan.max_group_experts, max_rows)
+                covered_experts = sum(e1 - e0 for e0, e1, _ in groups)
+                dead_skipped_local = max(0, num_experts - covered_experts)
+
+                a13_i8, x13_scale, sum_a13 = _quantize_act_head(
+                    x_h, head_weights.w13_sign_in, head_weights.rot_in_w13, interop
+                )
+
+                if plan.decode_granularity == "full_head":
+                    if predecoded_w13 is not None:
+                        w13_s8 = predecoded_w13[0]
+                    else:
+                        w13_s8, _, _ = _decode_bank_s8_centered(
+                            head_weights.code_w13, head_weights.w13_streams, 2 * d_expert, d_head, interop
+                        )
+                    if predecoded_w2 is not None:
+                        w2_s8 = predecoded_w2[0]
+                    else:
+                        w2_s8, _, _ = _decode_bank_s8_centered(
+                            head_weights.code_w2, head_weights.w2_streams, d_head, d_expert, interop
+                        )
+                else:
+                    # Mode D: on-demand [e0:e1] decode (zero-copy slice if caller already predecoded).
+                    w13_s8 = predecoded_w13[0] if predecoded_w13 is not None else None
+                    w2_s8 = predecoded_w2[0] if predecoded_w2 is not None else None
+
+                mega_hot_calls_local = _run_expert_groups_into_acc(
+                    x_src=x_h,
+                    a13_i8=a13_i8,
+                    x13_scale=x13_scale,
+                    sum_a13=sum_a13,
+                    gather_ids=gather_ids,
+                    probs_sorted=probs_sorted,
+                    offsets=offsets,
+                    offsets_list=offsets_list,
+                    groups=groups,
+                    out_acc=out_acc,
+                    head_weights=head_weights,
+                    eff13=eff13,
+                    raw_eff13=raw_eff13,
+                    eff2=eff2,
+                    raw_eff2=raw_eff2,
+                    rc13=rc13,
+                    rc2=rc2,
+                    d_head=d_head,
+                    d_expert=d_expert,
+                    max_rows=max_rows,
+                    uses_fused_w13_swiglu=uses_fused_w13_swiglu,
+                    swiglu_alpha=swiglu_alpha,
+                    swiglu_limit=swiglu_limit,
+                    swiglu_bias=swiglu_bias,
+                    interop=interop,
+                    hl_dev=hl_dev,
+                    has_lora_w13=has_lora_w13,
+                    has_lora_w2=has_lora_w2,
+                    gemm_autotune=gemm_autotune,
+                    w13_full=w13_s8,
+                    w2_full=w2_s8,
+                )
+                del a13_i8, x13_scale, sum_a13, gather_ids, probs_sorted, offsets
+                result = out_acc.to(x_h.dtype)
+        else:
+            # Modes A (token_major + full_head) & B (token_major + expert_group)
+            bytes_per_token = max(1, int(top_k) * bytes_per_routed_row)
+            budget = int(plan.activation_budget)
+            if budget < bytes_per_token:
+                logging.warning(
+                    "execute_fitq2_head: activation_budget=%d < minimum single-token estimate=%d "
+                    "(triton_w13=%s, triton_w2=%s); using 1-token chunks",
+                    budget,
+                    bytes_per_token,
+                    uses_triton_w13,
+                    uses_triton_w2,
+                )
+            token_chunk = min(s_len, max(1, budget // bytes_per_token))
+            reported_token_chunk = int(token_chunk)
+            max_rows = max(1, budget // max(1, bytes_per_routed_row))
+
+            if plan.decode_granularity == "full_head":
+                if predecoded_w13 is not None:
+                    w13_s8 = predecoded_w13[0]
+                else:
+                    w13_s8, _, _ = _decode_bank_s8_centered(
+                        head_weights.code_w13, head_weights.w13_streams, 2 * d_expert, d_head, interop
+                    )
+                if predecoded_w2 is not None:
+                    w2_s8 = predecoded_w2[0]
+                else:
+                    w2_s8, _, _ = _decode_bank_s8_centered(
+                        head_weights.code_w2, head_weights.w2_streams, d_head, d_expert, interop
+                    )
+            else:
+                w13_s8 = predecoded_w13[0] if predecoded_w13 is not None else None
+                w2_s8 = predecoded_w2[0] if predecoded_w2 is not None else None
+
+            out = torch.empty((s_len, d_head), device=x_h.device, dtype=x_h.dtype)
+            for t0 in range(0, s_len, token_chunk):
+                t1 = min(t0 + token_chunk, s_len)
+                xc = x_h[t0:t1]
+                c_len = t1 - t0
+                if precomputed_routing is not None:
+                    gather_ids, probs_sorted, offsets = _slice_precomputed_routing_for_chunk(
+                        precomputed_routing, t0, t1, s_len, x_h.device
+                    )
+                    routed_total = int(gather_ids.numel())
+                else:
+                    gather_ids, probs_sorted, offsets = route_head_tokens(
+                        xc,
+                        router_weight,
+                        expert_bias,
+                        top_k=top_k,
+                        route_scale=route_scale,
+                        score_func=score_func,
+                        route_norm=route_norm,
+                        norm_eps=norm_eps,
+                        stable_sort=stable_sort,
+                    )
+                    routed_total = c_len * int(top_k)
+                if routed_total == 0:
+                    out[t0:t1].zero_()
+                    if plan.decode_granularity == "expert_group":
+                        dead_skipped_local += num_experts
+                    del gather_ids, probs_sorted, offsets
+                    continue
+
+                a13_i8, x13_scale, sum_a13 = _quantize_act_head(
+                    xc, head_weights.w13_sign_in, head_weights.rot_in_w13, interop
+                )
+
+                if plan.decode_granularity == "expert_group":
+                    # Mode B: grouped decode per token chunk (diagnostic ablation mode)
+                    offsets_list = offsets.tolist()
+                    counts = [offsets_list[i + 1] - offsets_list[i] for i in range(num_experts)]
+                    groups = _plan_expert_groups(counts, plan.max_group_experts, max_rows)
+                    dead_skipped_local += max(0, num_experts - sum(e1 - e0 for e0, e1, _ in groups))
+                    chunk_out = torch.zeros((c_len, d_head), device=x_h.device, dtype=torch.float32)
+                    mega_hot_calls_local += _run_expert_groups_into_acc(
+                        x_src=xc,
+                        a13_i8=a13_i8,
+                        x13_scale=x13_scale,
+                        sum_a13=sum_a13,
+                        gather_ids=gather_ids,
+                        probs_sorted=probs_sorted,
+                        offsets=offsets,
+                        offsets_list=offsets_list,
+                        groups=groups,
+                        out_acc=chunk_out,
+                        head_weights=head_weights,
+                        eff13=eff13,
+                        raw_eff13=raw_eff13,
+                        eff2=eff2,
+                        raw_eff2=raw_eff2,
+                        rc13=rc13,
+                        rc2=rc2,
+                        d_head=d_head,
+                        d_expert=d_expert,
+                        max_rows=max_rows,
+                        uses_fused_w13_swiglu=uses_fused_w13_swiglu,
+                        swiglu_alpha=swiglu_alpha,
+                        swiglu_limit=swiglu_limit,
+                        swiglu_bias=swiglu_bias,
+                        interop=interop,
+                        hl_dev=hl_dev,
+                        has_lora_w13=has_lora_w13,
+                        has_lora_w2=has_lora_w2,
+                        gemm_autotune=gemm_autotune,
+                        w13_full=w13_s8,
+                        w2_full=w2_s8,
+                    )
+                    del a13_i8, x13_scale, sum_a13
+                    out[t0:t1] = chunk_out.to(x_h.dtype)
+                    del chunk_out, gather_ids, probs_sorted, offsets
+                    continue
+
+                # Mode A: existing production token_major + full_head path
+                assert w13_s8 is not None and w2_s8 is not None
+                off_list = offsets.tolist() if (has_lora_w13 or has_lora_w2) else None
+                if uses_fused_w13_swiglu:
+                    hidden = grouped_int8_gemm_swiglu7(
+                        a13_i8,
+                        x13_scale,
+                        w13_s8,
+                        eff13,
+                        gather_ids,
+                        offsets,
+                        swiglu_alpha=swiglu_alpha,
+                        swiglu_limit=swiglu_limit,
+                        swiglu_bias=swiglu_bias,
+                        rem_centre=rc13,
+                        sum_a=sum_a13,
+                        w_raw_eff_scale=raw_eff13,
+                        out_dtype=x_h.dtype,
+                        t_total=routed_total,
+                        autotune=gemm_autotune,
+                    )
+                    del a13_i8, x13_scale, sum_a13
+                else:
+                    gate_up = grouped_int8_gemm(
+                        a13_i8,
+                        x13_scale,
+                        w13_s8,
+                        eff13,
+                        gather_ids,
+                        offsets,
+                        rem_centre=rc13,
+                        sum_a=sum_a13,
+                        w_raw_eff_scale=raw_eff13,
+                        out_dtype=torch.float32,
+                        t_total=routed_total,
+                        autotune=gemm_autotune,
+                    )
+                    del a13_i8, x13_scale, sum_a13
+                    if has_lora_w13:
+                        assert hl_dev is not None and off_list is not None
+                        hl_dev.apply_w13_inplace(gate_up, xc, gather_ids, off_list)
+                    g_part, u_part = gate_up.chunk(2, dim=-1)
+                    hidden = swiglu7_pair(
+                        g_part, u_part, alpha=swiglu_alpha, limit=swiglu_limit, bias=swiglu_bias
+                    ).to(x_h.dtype)
+                    del gate_up, g_part, u_part
+
+                a2_i8, x2_scale, sum_a2 = _quantize_act_head(
+                    hidden, head_weights.w2_sign_in, head_weights.rot_in_w2, interop
+                )
+                if not has_lora_w2:
+                    del hidden
+
+                y_sorted = grouped_int8_gemm(
+                    a2_i8,
+                    x2_scale,
+                    w2_s8,
+                    eff2,
+                    None,
+                    offsets,
+                    rem_centre=rc2,
+                    sum_a=sum_a2,
+                    w_raw_eff_scale=raw_eff2,
+                    out_dtype=torch.float32,
+                    t_total=routed_total,
+                    autotune=gemm_autotune,
+                )
+                del a2_i8, x2_scale, sum_a2
+                if has_lora_w2:
+                    assert hl_dev is not None and off_list is not None
+                    hl_dev.apply_w2_inplace(y_sorted, hidden, off_list)
+                    del hidden
+                chunk_out = torch.zeros((c_len, d_head), device=x_h.device, dtype=torch.float32)
+                chunk_out.index_add_(0, gather_ids.long(), y_sorted * probs_sorted[:, None])
+                out[t0:t1] = chunk_out.to(x_h.dtype)
+                del y_sorted, chunk_out, gather_ids, probs_sorted, offsets
+            result = out
+    finally:
+        hl_dev = None
+        w13_s8 = None
+        w2_s8 = None
+        out_acc = None
+
+    with _MOE_EXEC_STATS_LOCK:
+        _MOE_EXEC_STATS["last_token_chunk"] = int(reported_token_chunk)
+        _MOE_EXEC_STATS["last_requested_mode"] = str(plan.requested_mode)
+        _MOE_EXEC_STATS["last_resolved_mode"] = str(plan.resolved_mode)
+        _MOE_EXEC_STATS["last_decode_granularity"] = str(plan.decode_granularity)
+        _MOE_EXEC_STATS["last_group_size"] = int(plan.max_group_experts)
+        if plan.resolved_mode == "expert_major":
+            _MOE_EXEC_STATS["expert_major_calls"] = int(_MOE_EXEC_STATS["expert_major_calls"]) + 1
+        else:
+            _MOE_EXEC_STATS["token_major_calls"] = int(_MOE_EXEC_STATS["token_major_calls"]) + 1
+        if plan.decode_granularity == "expert_group":
+            _MOE_EXEC_STATS["grouped_decode_calls"] = int(_MOE_EXEC_STATS["grouped_decode_calls"]) + 1
+        else:
+            _MOE_EXEC_STATS["full_head_decode_calls"] = int(_MOE_EXEC_STATS["full_head_decode_calls"]) + 1
+        if uses_fused_w13_swiglu:
+            _MOE_EXEC_STATS["fused_w13_calls"] = int(_MOE_EXEC_STATS["fused_w13_calls"]) + 1
+        elif uses_triton_w13:
+            _MOE_EXEC_STATS["unfused_w13_calls"] = int(_MOE_EXEC_STATS["unfused_w13_calls"]) + 1
+        else:
+            _MOE_EXEC_STATS["eager_fallback_calls"] = int(_MOE_EXEC_STATS["eager_fallback_calls"]) + 1
+        if dead_skipped_local:
+            _MOE_EXEC_STATS["dead_experts_skipped"] = (
+                int(_MOE_EXEC_STATS["dead_experts_skipped"]) + int(dead_skipped_local)
+            )
+        if mega_hot_calls_local:
+            _MOE_EXEC_STATS["mega_hot_subslice_calls"] = (
+                int(_MOE_EXEC_STATS["mega_hot_subslice_calls"]) + int(mega_hot_calls_local)
+            )
+    return result
+
+
+def _try_execute_head_plan(
+    x_h: torch.Tensor,
+    head_weights: Fitq2HeadWeights,
+    router_weight: torch.Tensor,
+    expert_bias: Optional[torch.Tensor],
+    plan: HeadExecPlan,
+    *,
+    top_k: int,
+    route_scale: float,
+    score_func: Literal["sigmoid", "softmax"] = "sigmoid",
+    route_norm: bool = True,
+    norm_eps: float = 1e-12,
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+    swiglu_bias: float = 1.0,
+    interop: FitqInterop,
+    predecoded_w13: Optional[tuple[torch.Tensor, float, float]] = None,
+    predecoded_w2: Optional[tuple[torch.Tensor, float, float]] = None,
+    head_lora: Optional[object] = None,
+    gemm_autotune: bool = False,
+    precomputed_routing: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    stable_sort: bool = False,
+) -> tuple[Optional[torch.Tensor], bool]:
+    """Run one head plan in an isolated frame so OOM tracebacks never pin failed GPU tensors."""
+    try:
+        y_dev = _execute_fitq2_head_with_plan(
+            x_h,
+            head_weights,
+            router_weight,
+            expert_bias,
+            plan,
+            top_k=top_k,
+            route_scale=route_scale,
+            score_func=score_func,
+            route_norm=route_norm,
+            norm_eps=norm_eps,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_limit=swiglu_limit,
+            swiglu_bias=swiglu_bias,
+            interop=interop,
+            predecoded_w13=predecoded_w13,
+            predecoded_w2=predecoded_w2,
+            head_lora=head_lora,
+            gemm_autotune=gemm_autotune,
+            precomputed_routing=precomputed_routing,
+            stable_sort=stable_sort,
+        )
+        return y_dev, True
+    except torch.cuda.OutOfMemoryError:
+        return None, False
+
+
+def _execute_head_with_oom_retry(
+    xh_dev: torch.Tensor,
+    hw_dev: Fitq2HeadWeights,
+    rwh_dev: torch.Tensor,
+    ebh_dev: Optional[torch.Tensor],
+    *,
+    head_idx: int,
+    exec_device: torch.device,
+    top_k: int,
+    route_scale: float,
+    score_func: Literal["sigmoid", "softmax"],
+    route_norm: bool,
+    norm_eps: float,
+    swiglu_alpha: float,
+    swiglu_limit: float,
+    swiglu_bias: float,
+    max_activation_bytes: Optional[int],
+    interop: FitqInterop,
+    head_lora: Optional[object],
+    gemm_autotune: bool,
+    moe_execution_mode: MoEExecutionMode,
+    expert_group_size: Literal["auto"] | int,
+    decode_granularity: DecodeGranularity,
+    expert_double_buffer: bool,
+    on_oom_release: Optional[Callable[[], None]] = None,
+) -> torch.Tensor:
+    """Post-transfer admission + traceback-isolated finite shrink OOM retry for one head."""
+    s_len, d_head = xh_dev.shape
+    num_experts, n_w13 = hw_dev.w13_s_row.shape
+    d_expert = n_w13 // 2
+    bytes_per_routed_row = _compute_head_row_bytes(
+        xh_dev.device, hw_dev, d_head, d_expert, interop, head_lora
+    )[0]
+    min_row_bytes = max(1, bytes_per_routed_row)
+
+    plan = resolve_head_exec_plan(
+        device=exec_device,
+        s_len=s_len,
+        d_head=d_head,
+        d_expert=d_expert,
+        num_experts=num_experts,
+        top_k=top_k,
+        bytes_per_routed_row=bytes_per_routed_row,
+        requested_mode=moe_execution_mode,
+        expert_group_size=expert_group_size,
+        decode_granularity=decode_granularity,
+        expert_double_buffer=expert_double_buffer,
+        max_activation_bytes=max_activation_bytes,
+        predecoded=False,
+        alpha_cache=0.5,
+    )
+
+    while True:
+        yh_dev, ok = _try_execute_head_plan(
+            xh_dev,
+            hw_dev,
+            rwh_dev,
+            ebh_dev,
+            plan,
+            top_k=top_k,
+            route_scale=route_scale,
+            score_func=score_func,
+            route_norm=route_norm,
+            norm_eps=norm_eps,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_limit=swiglu_limit,
+            swiglu_bias=swiglu_bias,
+            interop=interop,
+            head_lora=head_lora,
+            gemm_autotune=gemm_autotune,
+        )
+        if ok:
+            assert yh_dev is not None
+            return yh_dev
+        with _MOE_EXEC_STATS_LOCK:
+            _MOE_EXEC_STATS["oom_retries"] = int(_MOE_EXEC_STATS["oom_retries"]) + 1
+        if on_oom_release is not None:
+            on_oom_release()
+        if exec_device.type == "cuda":
+            _drain_head_streams(exec_device)
+            torch.cuda.empty_cache()
+        if plan.is_minimum(min_row_bytes):
+            raise torch.cuda.OutOfMemoryError(
+                f"MoE head {head_idx} failed even at minimum plan "
+                f"(mode={plan.resolved_mode}, gran={plan.decode_granularity}, "
+                f"group_size={plan.max_group_experts}, act={plan.activation_budget})"
+            )
+        shrunk = plan.shrink(min_row_bytes)
+        if exec_device.type == "cuda":
+            remeasured = resolve_head_exec_plan(
+                device=exec_device,
+                s_len=s_len,
+                d_head=d_head,
+                d_expert=d_expert,
+                num_experts=num_experts,
+                top_k=top_k,
+                bytes_per_routed_row=bytes_per_routed_row,
+                requested_mode=shrunk.resolved_mode,
+                expert_group_size=(
+                    shrunk.max_group_experts if shrunk.decode_granularity == "expert_group" else "auto"
+                ),
+                decode_granularity=shrunk.decode_granularity,
+                expert_double_buffer=False,
+                max_activation_bytes=shrunk.activation_budget,
+                predecoded=False,
+                alpha_cache=0.0,
+            )
+            plan = HeadExecPlan(
+                requested_mode=shrunk.requested_mode,
+                resolved_mode=shrunk.resolved_mode,
+                requested_decode_granularity=shrunk.requested_decode_granularity,
+                decode_granularity=shrunk.decode_granularity,
+                max_group_experts=(
+                    min(shrunk.max_group_experts, remeasured.max_group_experts)
+                    if shrunk.decode_granularity == "expert_group"
+                    else shrunk.max_group_experts
+                ),
+                activation_budget=max(
+                    min_row_bytes, min(shrunk.activation_budget, remeasured.activation_budget)
+                ),
+                expert_double_buffer=False,
+                alpha_cache=0.0,
+                infeasible=remeasured.infeasible,
+            )
+        else:
+            plan = shrunk
+
+
 def execute_fitq2_head(
     x_h: torch.Tensor,
     head_weights: Fitq2HeadWeights,
@@ -259,12 +1616,17 @@ def execute_fitq2_head(
     predecoded_w2: Optional[tuple[torch.Tensor, float, float]] = None,
     head_lora: Optional[object] = None,
     gemm_autotune: bool = False,
+    moe_execution_mode: MoEExecutionMode = "token_major",
+    expert_group_size: Literal["auto"] | int = "auto",
+    decode_granularity: DecodeGranularity = "auto",
+    expert_double_buffer: bool = False,
+    precomputed_routing: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    stable_sort: bool = False,
 ) -> torch.Tensor:
-    """Run one routed MoE head (`x_h [S, D]` -> `[S, D]`) using FITQ 2.0 3D banks & head-shared `sign_in`.
+    """Run one routed MoE head (`x_h [S, D]` -> `[S, D]`) supporting Modes A / B / C / D.
 
-    Decodes `w13_s8` and `w2_s8` at most ONCE per head and chunks token slices using an estimated
-    activation workspace budget (`max_activation_bytes`, excluding sequence-dependent `out [S, D]`
-    and backend-specific GEMM scratch; minimum chunk size is 1 token).
+    Aligns all packed tensors onto `x_h.device` BEFORE running conservative post-transfer admission
+    control (`resolve_head_exec_plan`), then executes via `_execute_fitq2_head_with_plan`.
     """
     interop = interop or get_fitq_interop()
     s_len, d_head = x_h.shape
@@ -276,188 +1638,58 @@ def execute_fitq2_head(
         router_weight = router_weight.to(x_h.device)
     if expert_bias is not None and expert_bias.device != x_h.device:
         expert_bias = expert_bias.to(x_h.device)
-    _, n_w13 = head_weights.w13_s_row.shape
+
+    num_experts, n_w13 = head_weights.w13_s_row.shape
     d_expert = n_w13 // 2
+    bytes_per_routed_row = _compute_head_row_bytes(
+        x_h.device,
+        head_weights,
+        d_head,
+        d_expert,
+        interop,
+        head_lora,
+        predecoded_w13=predecoded_w13,
+        predecoded_w2=predecoded_w2,
+    )[0]
 
-    # 1. Decode w13 and w2 banks ONCE per head so token chunking never re-decodes weights.
-    if predecoded_w13 is not None:
-        w13_s8, sm13, rc13 = predecoded_w13
-    else:
-        w13_s8, sm13, rc13 = _decode_bank_s8_centered(
-            head_weights.code_w13, head_weights.w13_streams, 2 * d_expert, d_head, interop
-        )
-    if predecoded_w2 is not None:
-        w2_s8, sm2, rc2 = predecoded_w2
-    else:
-        w2_s8, sm2, rc2 = _decode_bank_s8_centered(
-            head_weights.code_w2, head_weights.w2_streams, d_head, d_expert, interop
-        )
-    raw_eff13 = head_weights.w13_s_row.float() * float(head_weights.unit_w13)
-    eff13 = raw_eff13 * float(sm13)
-    raw_eff2 = head_weights.w2_s_row.float() * float(head_weights.unit_w2)
-    eff2 = raw_eff2 * float(sm2)
-
-    # Explicit 3-path activation workspace estimator (Fused / Unfused / Eager Fallback)
-    has_lora_w13_check = bool(head_lora is not None and getattr(head_lora, "has_w13", False))
-    uses_fused_w13_swiglu = (
-        not has_lora_w13_check
-        and x_h.is_cuda
-        and will_use_triton_grouped_int8(x_h.device, rem_centre=rc13, n_out=d_expert, k_in=d_head)
-    )
-    uses_triton_w13 = uses_fused_w13_swiglu or will_use_triton_grouped_int8(
-        x_h.device, rem_centre=rc13, n_out=2 * d_expert, k_in=d_head
-    )
-    uses_triton_w2 = will_use_triton_grouped_int8(x_h.device, rem_centre=rc2, n_out=d_head, k_in=d_expert)
-    bytes_per_routed_row = estimate_moe_routed_row_bytes(
+    plan = resolve_head_exec_plan(
+        device=x_h.device,
+        s_len=s_len,
         d_head=d_head,
         d_expert=d_expert,
-        uses_fused_w13_swiglu=uses_fused_w13_swiglu,
-        uses_triton_w13=uses_triton_w13,
-        uses_triton_w2=uses_triton_w2,
+        num_experts=num_experts,
+        top_k=top_k,
+        bytes_per_routed_row=bytes_per_routed_row,
+        requested_mode=moe_execution_mode,
+        expert_group_size=expert_group_size,
+        decode_granularity=decode_granularity,
+        expert_double_buffer=expert_double_buffer,
+        max_activation_bytes=max_activation_bytes,
+        predecoded=(predecoded_w13 is not None and predecoded_w2 is not None),
+        alpha_cache=0.5,
     )
-    bytes_per_token = max(1, top_k * bytes_per_routed_row)
-    single_chunk_required = s_len * bytes_per_token
-    if max_activation_bytes is None:
-        if x_h.is_cuda:
-            try:
-                free_vram, _ = torch.cuda.mem_get_info(x_h.device)
-                budget = min(2 << 30, max(256 << 20, int(free_vram // 4)))
-            except RuntimeError:
-                budget = 256 << 20
-        else:
-            budget = 256 << 20
-    else:
-        # Never reserve more workspace than required to run all `s_len` tokens in a single chunk!
-        budget = min(int(max_activation_bytes), max(bytes_per_token, single_chunk_required))
-    if budget < bytes_per_token:
-        logging.warning(
-            "execute_fitq2_head: max_activation_bytes=%d < minimum single-token estimate=%d (triton_w13=%s, triton_w2=%s); using 1-token chunks",
-            budget,
-            bytes_per_token,
-            uses_triton_w13,
-            uses_triton_w2,
-        )
-    token_chunk = min(s_len, max(1, budget // bytes_per_token))
-    with _MOE_EXEC_STATS_LOCK:
-        _MOE_EXEC_STATS["last_token_chunk"] = int(token_chunk)
-        if uses_fused_w13_swiglu:
-            _MOE_EXEC_STATS["fused_w13_calls"] += 1
-        elif uses_triton_w13:
-            _MOE_EXEC_STATS["unfused_w13_calls"] += 1
-        else:
-            _MOE_EXEC_STATS["eager_fallback_calls"] += 1
-    out = torch.empty((s_len, d_head), device=x_h.device, dtype=x_h.dtype)
-    hl_dev = None
-    has_lora_w13 = False
-    has_lora_w2 = False
-
-    try:
-        if head_lora is not None and (getattr(head_lora, "has_w13", False) or getattr(head_lora, "has_w2", False)):
-            hl_dev = head_lora.to(x_h.device)
-            has_lora_w13 = bool(hl_dev.has_w13)
-            has_lora_w2 = bool(hl_dev.has_w2)
-        for t0 in range(0, s_len, token_chunk):
-            t1 = min(t0 + token_chunk, s_len)
-            xc = x_h[t0:t1]
-            c_len = t1 - t0
-            gather_ids, probs_sorted, offsets = route_head_tokens(
-                xc,
-                router_weight,
-                expert_bias,
-                top_k=top_k,
-                route_scale=route_scale,
-                score_func=score_func,
-                route_norm=route_norm,
-                norm_eps=norm_eps,
-            )
-            routed_total = c_len * int(top_k)
-            if routed_total == 0:
-                out[t0:t1].zero_()
-                del gather_ids, probs_sorted, offsets
-                continue
-
-            # Head-shared activation rotation & INT8 quantization ONCE per token chunk.
-            a13_i8, x13_scale, sum_a13 = _quantize_act_head(
-                xc, head_weights.w13_sign_in, head_weights.rot_in_w13, interop
-            )
-            off_list = offsets.tolist() if (has_lora_w13 or has_lora_w2) else None
-            if uses_fused_w13_swiglu:
-                hidden = grouped_int8_gemm_swiglu7(
-                    a13_i8,
-                    x13_scale,
-                    w13_s8,
-                    eff13,
-                    gather_ids,
-                    offsets,
-                    swiglu_alpha=swiglu_alpha,
-                    swiglu_limit=swiglu_limit,
-                    swiglu_bias=swiglu_bias,
-                    rem_centre=rc13,
-                    sum_a=sum_a13,
-                    w_raw_eff_scale=raw_eff13,
-                    out_dtype=x_h.dtype,
-                    t_total=routed_total,
-                    autotune=gemm_autotune,
-                )
-                del a13_i8, x13_scale, sum_a13
-            else:
-                gate_up = grouped_int8_gemm(
-                    a13_i8,
-                    x13_scale,
-                    w13_s8,
-                    eff13,
-                    gather_ids,
-                    offsets,
-                    rem_centre=rc13,
-                    sum_a=sum_a13,
-                    w_raw_eff_scale=raw_eff13,
-                    out_dtype=torch.float32,
-                    t_total=routed_total,
-                    autotune=gemm_autotune,
-                )
-                del a13_i8, x13_scale, sum_a13
-                if has_lora_w13:
-                    assert hl_dev is not None and off_list is not None
-                    hl_dev.apply_w13_inplace(gate_up, xc, gather_ids, off_list)
-                g_part, u_part = gate_up.chunk(2, dim=-1)
-                hidden = swiglu7_pair(
-                    g_part, u_part, alpha=swiglu_alpha, limit=swiglu_limit, bias=swiglu_bias
-                ).to(x_h.dtype)
-                del gate_up, g_part, u_part
-
-            a2_i8, x2_scale, sum_a2 = _quantize_act_head(
-                hidden, head_weights.w2_sign_in, head_weights.rot_in_w2, interop
-            )
-            if not has_lora_w2:
-                del hidden
-
-            y_sorted = grouped_int8_gemm(
-                a2_i8,
-                x2_scale,
-                w2_s8,
-                eff2,
-                None,
-                offsets,
-                rem_centre=rc2,
-                sum_a=sum_a2,
-                w_raw_eff_scale=raw_eff2,
-                out_dtype=torch.float32,
-                t_total=routed_total,
-                autotune=gemm_autotune,
-            )
-            del a2_i8, x2_scale, sum_a2
-            if has_lora_w2:
-                assert hl_dev is not None and off_list is not None
-                hl_dev.apply_w2_inplace(y_sorted, hidden, off_list)
-                del hidden
-            chunk_out = torch.zeros((c_len, d_head), device=x_h.device, dtype=torch.float32)
-            chunk_out.index_add_(0, gather_ids.long(), y_sorted * probs_sorted[:, None])
-            out[t0:t1] = chunk_out.to(x_h.dtype)
-            del y_sorted, chunk_out, gather_ids, probs_sorted, offsets
-    finally:
-        hl_dev = None
-        del w13_s8, w2_s8
-    return out
+    return _execute_fitq2_head_with_plan(
+        x_h,
+        head_weights,
+        router_weight,
+        expert_bias,
+        plan,
+        top_k=top_k,
+        route_scale=route_scale,
+        score_func=score_func,
+        route_norm=route_norm,
+        norm_eps=norm_eps,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_limit=swiglu_limit,
+        swiglu_bias=swiglu_bias,
+        interop=interop,
+        predecoded_w13=predecoded_w13,
+        predecoded_w2=predecoded_w2,
+        head_lora=head_lora,
+        gemm_autotune=gemm_autotune,
+        precomputed_routing=precomputed_routing,
+        stable_sort=stable_sort,
+    )
 
 
 class FITQMHLMoEBank:
@@ -492,11 +1724,17 @@ class FITQMHLMoEBank:
         head_loras: Optional[dict[int, object]] = None,
         gemm_autotune: bool = False,
         head_buffer_slots_override: Optional[int] = None,
+        moe_execution_mode: MoEExecutionMode = "token_major",
+        expert_group_size: Literal["auto"] | int = "auto",
+        decode_granularity: DecodeGranularity = "auto",
+        expert_double_buffer: bool = False,
     ) -> torch.Tensor:
         """Run all `H` independent routing heads (`x_heads [S, H, D]` -> `[S, H, D]`)."""
         s_len, num_heads, d_head = x_heads.shape
         if len(self.heads) != num_heads:
             raise ValueError(f"Expected {num_heads} FITQ2 head banks, got {len(self.heads)}")
+        if s_len == 0:
+            return torch.empty_like(x_heads)
         e_cnt = router_weight.shape[0] // num_heads
         rw = router_weight.view(num_heads, e_cnt, d_head)
         eb = None if expert_bias is None else expert_bias.view(num_heads, e_cnt)
@@ -508,40 +1746,77 @@ class FITQMHLMoEBank:
             if head_buffer_slots_override is None
             else max(1, min(2, int(head_buffer_slots_override)))
         )
+        predecode_next = _allow_full_head_async_predecode(device, moe_execution_mode, decode_granularity)
+        needs_packed_h2d = any(hw.w13_streams.device != device for hw in self.heads)
         use_async = False
         if (
             eff_slots >= 2
             and device.type == "cuda"
             and num_heads > 1
+            and (predecode_next or needs_packed_h2d)
             and self.interop.cuda_rt.is_v2_inference_runtime_available(device)
         ):
             with torch.cuda.device(device):
                 use_async = not torch.cuda.is_current_stream_capturing()
 
         if not use_async:
+            use_head_retry = moe_execution_mode != "token_major" or decode_granularity == "expert_group"
             for h in range(num_heads):
                 hw = self.heads[h]
                 hw_dev = None
                 try:
                     hw_dev = hw if hw.w13_streams.device == device else hw.to(device)
-                    out[:, h] = execute_fitq2_head(
-                        x_heads[:, h],
-                        hw_dev,
-                        rw[h],
-                        None if eb is None else eb[h],
-                        top_k=top_k,
-                        route_scale=route_scale,
-                        score_func=score_func,
-                        route_norm=route_norm,
-                        norm_eps=norm_eps,
-                        swiglu_alpha=swiglu_alpha,
-                        swiglu_limit=swiglu_limit,
-                        swiglu_bias=swiglu_bias,
-                        max_activation_bytes=max_activation_bytes,
-                        interop=self.interop,
-                        head_lora=None if head_loras is None else head_loras.get(h),
-                        gemm_autotune=gemm_autotune,
-                    )
+                    hl_h = None if head_loras is None else head_loras.get(h)
+                    if use_head_retry:
+                        yh = _execute_head_with_oom_retry(
+                            x_heads[:, h],
+                            hw_dev,
+                            rw[h],
+                            None if eb is None else eb[h],
+                            head_idx=h,
+                            exec_device=device,
+                            top_k=top_k,
+                            route_scale=route_scale,
+                            score_func=score_func,
+                            route_norm=route_norm,
+                            norm_eps=norm_eps,
+                            swiglu_alpha=swiglu_alpha,
+                            swiglu_limit=swiglu_limit,
+                            swiglu_bias=swiglu_bias,
+                            max_activation_bytes=max_activation_bytes,
+                            interop=self.interop,
+                            head_lora=hl_h,
+                            gemm_autotune=gemm_autotune,
+                            moe_execution_mode=moe_execution_mode,
+                            expert_group_size=expert_group_size,
+                            decode_granularity=decode_granularity,
+                            expert_double_buffer=expert_double_buffer,
+                        )
+                        out[:, h] = yh
+                        del yh
+                    else:
+                        out[:, h] = execute_fitq2_head(
+                            x_heads[:, h],
+                            hw_dev,
+                            rw[h],
+                            None if eb is None else eb[h],
+                            top_k=top_k,
+                            route_scale=route_scale,
+                            score_func=score_func,
+                            route_norm=route_norm,
+                            norm_eps=norm_eps,
+                            swiglu_alpha=swiglu_alpha,
+                            swiglu_limit=swiglu_limit,
+                            swiglu_bias=swiglu_bias,
+                            max_activation_bytes=max_activation_bytes,
+                            interop=self.interop,
+                            head_lora=hl_h,
+                            gemm_autotune=gemm_autotune,
+                            moe_execution_mode=moe_execution_mode,
+                            expert_group_size=expert_group_size,
+                            decode_granularity=decode_granularity,
+                            expert_double_buffer=expert_double_buffer,
+                        )
                 finally:
                     hw_dev = None
             return out
@@ -554,18 +1829,19 @@ class FITQMHLMoEBank:
             dec_stream.wait_event(ev_in)
 
             stage_w2 = False
-            try:
-                free_b, _ = torch.cuda.mem_get_info(device)
-                cached_unused = max(
-                    0,
-                    int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device)),
-                )
-                h0 = self.heads[0]
-                n_w13_0 = int(h0.w13_s_row.shape[1])
-                w2_dec_b = int(e_cnt) * d_head * (n_w13_0 // 2)
-                stage_w2 = (int(free_b) + cached_unused) >= (w2_dec_b * 3 + (512 << 20))
-            except RuntimeError:
-                stage_w2 = False
+            if predecode_next:
+                try:
+                    free_b, _ = torch.cuda.mem_get_info(device)
+                    cached_unused = max(
+                        0,
+                        int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device)),
+                    )
+                    h0 = self.heads[0]
+                    n_w13_0 = int(h0.w13_s_row.shape[1])
+                    w2_dec_b = int(e_cnt) * d_head * (n_w13_0 // 2)
+                    stage_w2 = (int(free_b) + cached_unused) >= (w2_dec_b * 3 + (512 << 20))
+                except RuntimeError:
+                    stage_w2 = False
 
             def _stage_head(h_idx: int):
                 hw = self.heads[h_idx]
@@ -575,53 +1851,103 @@ class FITQMHLMoEBank:
                         hw_dev.record_stream(dec_stream)
                     else:
                         hw_dev = hw.to(device, non_blocking=True)
-                    n_w13 = hw_dev.w13_s_row.shape[1]
-                    pre_w13 = _decode_bank_s8_centered(
-                        hw_dev.code_w13, hw_dev.w13_streams, n_w13, d_head, self.interop
-                    )
-                    pre_w2 = (
-                        _decode_bank_s8_centered(
-                            hw_dev.code_w2, hw_dev.w2_streams, d_head, n_w13 // 2, self.interop
+                    if predecode_next:
+                        n_w13 = hw_dev.w13_s_row.shape[1]
+                        pre_w13 = _decode_bank_s8_centered(
+                            hw_dev.code_w13, hw_dev.w13_streams, n_w13, d_head, self.interop
                         )
-                        if stage_w2
-                        else None
-                    )
+                        pre_w2 = (
+                            _decode_bank_s8_centered(
+                                hw_dev.code_w2, hw_dev.w2_streams, d_head, n_w13 // 2, self.interop
+                            )
+                            if stage_w2
+                            else None
+                        )
+                    else:
+                        pre_w13 = None
+                        pre_w2 = None
                     ev = torch.cuda.Event()
                     ev.record(dec_stream)
                 return hw_dev, pre_w13, pre_w2, ev
 
             staged = _stage_head(0)
+
+            def _drop_staged_on_oom() -> None:
+                nonlocal staged
+                if staged is not None:
+                    try:
+                        dec_stream.synchronize()
+                    except RuntimeError:
+                        pass
+                    staged = None
+
             try:
                 for h in range(num_heads):
+                    if staged is None:
+                        staged = _stage_head(h)
                     hw_dev, pre_w13, pre_w2, ev = staged
                     staged = None
                     compute_stream.wait_event(ev)
                     hw_dev.record_stream(compute_stream)
-                    pre_w13[0].record_stream(compute_stream)
+                    if pre_w13 is not None:
+                        pre_w13[0].record_stream(compute_stream)
                     if pre_w2 is not None:
                         pre_w2[0].record_stream(compute_stream)
                     if h + 1 < num_heads:
                         staged = _stage_head(h + 1)
-                    out[:, h] = execute_fitq2_head(
-                        x_heads[:, h],
-                        hw_dev,
-                        rw[h],
-                        None if eb is None else eb[h],
-                        top_k=top_k,
-                        route_scale=route_scale,
-                        score_func=score_func,
-                        route_norm=route_norm,
-                        norm_eps=norm_eps,
-                        swiglu_alpha=swiglu_alpha,
-                        swiglu_limit=swiglu_limit,
-                        swiglu_bias=swiglu_bias,
-                        max_activation_bytes=max_activation_bytes,
-                        interop=self.interop,
-                        predecoded_w13=pre_w13,
-                        predecoded_w2=pre_w2,
-                        head_lora=None if head_loras is None else head_loras.get(h),
-                        gemm_autotune=gemm_autotune,
-                    )
+                    if predecode_next:
+                        out[:, h] = execute_fitq2_head(
+                            x_heads[:, h],
+                            hw_dev,
+                            rw[h],
+                            None if eb is None else eb[h],
+                            top_k=top_k,
+                            route_scale=route_scale,
+                            score_func=score_func,
+                            route_norm=route_norm,
+                            norm_eps=norm_eps,
+                            swiglu_alpha=swiglu_alpha,
+                            swiglu_limit=swiglu_limit,
+                            swiglu_bias=swiglu_bias,
+                            max_activation_bytes=max_activation_bytes,
+                            interop=self.interop,
+                            predecoded_w13=pre_w13,
+                            predecoded_w2=pre_w2,
+                            head_lora=None if head_loras is None else head_loras.get(h),
+                            gemm_autotune=gemm_autotune,
+                            moe_execution_mode=moe_execution_mode,
+                            expert_group_size=expert_group_size,
+                            decode_granularity=decode_granularity,
+                            expert_double_buffer=expert_double_buffer,
+                        )
+                    else:
+                        yh = _execute_head_with_oom_retry(
+                            x_heads[:, h],
+                            hw_dev,
+                            rw[h],
+                            None if eb is None else eb[h],
+                            head_idx=h,
+                            exec_device=device,
+                            top_k=top_k,
+                            route_scale=route_scale,
+                            score_func=score_func,
+                            route_norm=route_norm,
+                            norm_eps=norm_eps,
+                            swiglu_alpha=swiglu_alpha,
+                            swiglu_limit=swiglu_limit,
+                            swiglu_bias=swiglu_bias,
+                            max_activation_bytes=max_activation_bytes,
+                            interop=self.interop,
+                            head_lora=None if head_loras is None else head_loras.get(h),
+                            gemm_autotune=gemm_autotune,
+                            moe_execution_mode=moe_execution_mode,
+                            expert_group_size=expert_group_size,
+                            decode_granularity=decode_granularity,
+                            expert_double_buffer=expert_double_buffer,
+                            on_oom_release=_drop_staged_on_oom,
+                        )
+                        out[:, h] = yh
+                        del yh
             finally:
                 if staged is not None:
                     compute_stream.wait_event(staged[-1])
@@ -645,12 +1971,17 @@ class FITQMHLMoEBank:
         swiglu_bias: float = 1.0,
         max_activation_bytes: int = 256 << 20,
         head_loras: Optional[dict[int, object]] = None,
+        moe_execution_mode: MoEExecutionMode = "token_major",
+        expert_group_size: Literal["auto"] | int = "auto",
+        decode_granularity: DecodeGranularity = "auto",
+        expert_double_buffer: bool = False,
     ) -> torch.Tensor:
         """Low-VRAM head-by-head execution overwriting CPU `x_heads_cpu [S, H, D]` in-place.
 
-        Automatically enables VRAM-guarded 2-slot async head prefetch/decode (`dec_stream`) when
-        `head_buffer_slots >= 2` and live free VRAM comfortably fits the staged next head; otherwise
-        falls back to strict 1-head synchronous execution with zero OOM risk.
+        Automatically enables VRAM-guarded 2-slot async head prefetch/decode (`dec_stream`) only
+        when full-head predecoding is permitted and live free VRAM comfortably fits the staged next
+        head; otherwise runs synchronous per-head execution with post-transfer admission control,
+        traceback-isolated finite OOM shrink, and transactional per-head CPU commit.
         """
         s_len, num_heads, d_head = x_heads_cpu.shape
         if len(self.heads) != num_heads:
@@ -661,6 +1992,9 @@ class FITQMHLMoEBank:
         rw = router_weight_cpu.detach().view(num_heads, e_cnt, d_head)
         eb = None if expert_bias_cpu is None else expert_bias_cpu.detach().view(num_heads, e_cnt)
 
+        predecode_next = _allow_full_head_async_predecode(
+            exec_device, moe_execution_mode, decode_granularity
+        )
         use_async = False
         stage_w2 = False
         if (
@@ -678,7 +2012,7 @@ class FITQMHLMoEBank:
                             int(torch.cuda.memory_reserved(exec_device))
                             - int(torch.cuda.memory_allocated(exec_device)),
                         )
-                        eff_free_vram = int(free_vram) + cached_unused
+                        eff_free_vram = int(free_vram) + (cached_unused // 2)
                         h0 = self.heads[0]
                         n_w13 = int(h0.w13_s_row.shape[1])
                         d_exp = n_w13 // 2
@@ -688,14 +2022,39 @@ class FITQMHLMoEBank:
                         w13_dec_b = int(e_cnt) * n_w13 * d_head
                         w2_dec_b = int(e_cnt) * d_head * d_exp
                         xh_b = s_len * d_head * int(x_heads_cpu.element_size())
-                        # Active head (packed + w13 + w2 + xh + out + workspace) + staged next head (packed + w13 + xh) + 384 MiB cushion
-                        est_2slot = (
-                            (packed_b + w13_dec_b + w2_dec_b + 2 * xh_b + int(max_activation_bytes))
-                            + (packed_b + w13_dec_b + xh_b)
-                            + (384 << 20)
-                        )
-                        use_async = eff_free_vram >= est_2slot
-                        stage_w2 = use_async and (eff_free_vram >= est_2slot + w2_dec_b)
+                        if predecode_next:
+                            # Include stream-pending w13 cushion so 4 GB GPUs never thrash 512 MiB cudaMalloc OOMs!
+                            est_2slot = (
+                                (packed_b + w13_dec_b + w2_dec_b + 2 * xh_b + int(max_activation_bytes))
+                                + (packed_b + 2 * w13_dec_b + xh_b)
+                                + (384 << 20)
+                            )
+                            if eff_free_vram >= est_2slot:
+                                use_async = True
+                                stage_w2 = eff_free_vram >= est_2slot + w2_dec_b
+                            else:
+                                # Automatically demote to Packed-Only Async H2D + D2H (eliminates 512 MiB OOM thrash!).
+                                predecode_next = False
+                        if not predecode_next:
+                            # Packed-only async H2D + pinned async D2H reinvestment (ZERO 512 MiB predecode!).
+                            if decode_granularity == "full_head" or moe_execution_mode == "token_major":
+                                active_dec_b = w13_dec_b + w2_dec_b
+                            else:
+                                g_est = (
+                                    int(expert_group_size)
+                                    if isinstance(expert_group_size, int) and not isinstance(expert_group_size, bool)
+                                    else min(64, int(e_cnt))
+                                )
+                                g_est = max(1, min(int(e_cnt), g_est))
+                                active_dec_b = g_est * n_w13 * d_head
+                            act_est = min(int(max_activation_bytes), 256 << 20)
+                            est_2slot = (
+                                (packed_b + active_dec_b + 2 * xh_b + act_est)
+                                + (packed_b + xh_b)
+                                + (384 << 20)
+                            )
+                            use_async = eff_free_vram >= est_2slot
+                            stage_w2 = False
                     except RuntimeError:
                         use_async = False
                         stage_w2 = False
@@ -710,15 +2069,18 @@ class FITQMHLMoEBank:
                     yh_dev = None
                     try:
                         hw = self.heads[h]
+                        # Transfer packed head + inputs onto exec_device FIRST before admission control!
                         hw_dev = hw if hw.w13_streams.device == exec_device else hw.to(exec_device)
                         xh_dev = x_heads_cpu[:, h].contiguous().to(device=exec_device)
                         rwh_dev = rw[h].to(device=exec_device)
                         ebh_dev = None if eb is None else eb[h].to(device=exec_device)
-                        yh_dev = execute_fitq2_head(
+                        yh_dev = _execute_head_with_oom_retry(
                             xh_dev,
                             hw_dev,
                             rwh_dev,
                             ebh_dev,
+                            head_idx=h,
+                            exec_device=exec_device,
                             top_k=top_k,
                             route_scale=route_scale,
                             score_func=score_func,
@@ -730,7 +2092,13 @@ class FITQMHLMoEBank:
                             max_activation_bytes=int(max_activation_bytes),
                             interop=self.interop,
                             head_lora=None if head_loras is None else head_loras.get(h),
+                            gemm_autotune=False,
+                            moe_execution_mode=moe_execution_mode,
+                            expert_group_size=expert_group_size,
+                            decode_granularity=decode_granularity,
+                            expert_double_buffer=expert_double_buffer,
                         )
+                        # Transactional per-head commit: ONLY overwrite x_heads_cpu[:, h] after head h succeeds!
                         x_heads_cpu[:, h].copy_(yh_dev.to(device="cpu", dtype=x_heads_cpu.dtype))
                     finally:
                         yh_dev = None
@@ -806,26 +2174,42 @@ class FITQMHLMoEBank:
                             xh_ev_done[slot_x] = ev_xh
                         rwh_dev = rw[h_idx].to(device=exec_device, non_blocking=True)
                         ebh_dev = None if eb is None else eb[h_idx].to(device=exec_device, non_blocking=True)
-                        n_w13 = hw_dev.w13_s_row.shape[1]
-                        pre_w13 = _decode_bank_s8_centered(
-                            hw_dev.code_w13, hw_dev.w13_streams, n_w13, d_head, self.interop
-                        )
-                        pre_w2 = (
-                            _decode_bank_s8_centered(
-                                hw_dev.code_w2, hw_dev.w2_streams, d_head, n_w13 // 2, self.interop
+                        if predecode_next:
+                            n_w13 = hw_dev.w13_s_row.shape[1]
+                            pre_w13 = _decode_bank_s8_centered(
+                                hw_dev.code_w13, hw_dev.w13_streams, n_w13, d_head, self.interop
                             )
-                            if stage_w2
-                            else None
-                        )
+                            pre_w2 = (
+                                _decode_bank_s8_centered(
+                                    hw_dev.code_w2, hw_dev.w2_streams, d_head, n_w13 // 2, self.interop
+                                )
+                                if stage_w2
+                                else None
+                            )
+                        else:
+                            pre_w13 = None
+                            pre_w2 = None
                         ev = torch.cuda.Event()
                         ev.record(dec_stream)
                     return hw_dev, xh_dev, rwh_dev, ebh_dev, pre_w13, pre_w2, ev
 
                 staged = None
                 had_error = False
+
+                def _drop_staged_cpu_io_on_oom() -> None:
+                    nonlocal staged
+                    if staged is not None:
+                        try:
+                            dec_stream.synchronize()
+                        except RuntimeError:
+                            pass
+                        staged = None
+
                 try:
                     staged = _stage_head_cpu_io(0)
                     for h in range(num_heads):
+                        if staged is None:
+                            staged = _stage_head_cpu_io(h)
                         hw_dev, xh_dev, rwh_dev, ebh_dev, pre_w13, pre_w2, ev = staged
                         staged = None
                         compute_stream.wait_event(ev)
@@ -834,30 +2218,62 @@ class FITQMHLMoEBank:
                         rwh_dev.record_stream(compute_stream)
                         if ebh_dev is not None:
                             ebh_dev.record_stream(compute_stream)
-                        pre_w13[0].record_stream(compute_stream)
+                        if pre_w13 is not None:
+                            pre_w13[0].record_stream(compute_stream)
                         if pre_w2 is not None:
                             pre_w2[0].record_stream(compute_stream)
                         if h + 1 < num_heads:
                             staged = _stage_head_cpu_io(h + 1)
-                        yh_dev = execute_fitq2_head(
-                            xh_dev,
-                            hw_dev,
-                            rwh_dev,
-                            ebh_dev,
-                            top_k=top_k,
-                            route_scale=route_scale,
-                            score_func=score_func,
-                            route_norm=route_norm,
-                            norm_eps=norm_eps,
-                            swiglu_alpha=swiglu_alpha,
-                            swiglu_limit=swiglu_limit,
-                            swiglu_bias=swiglu_bias,
-                            max_activation_bytes=int(max_activation_bytes),
-                            interop=self.interop,
-                            predecoded_w13=pre_w13,
-                            predecoded_w2=pre_w2,
-                            head_lora=None if head_loras is None else head_loras.get(h),
-                        )
+                        if predecode_next:
+                            yh_dev = execute_fitq2_head(
+                                xh_dev,
+                                hw_dev,
+                                rwh_dev,
+                                ebh_dev,
+                                top_k=top_k,
+                                route_scale=route_scale,
+                                score_func=score_func,
+                                route_norm=route_norm,
+                                norm_eps=norm_eps,
+                                swiglu_alpha=swiglu_alpha,
+                                swiglu_limit=swiglu_limit,
+                                swiglu_bias=swiglu_bias,
+                                max_activation_bytes=int(max_activation_bytes),
+                                interop=self.interop,
+                                predecoded_w13=pre_w13,
+                                predecoded_w2=pre_w2,
+                                head_lora=None if head_loras is None else head_loras.get(h),
+                                moe_execution_mode=moe_execution_mode,
+                                expert_group_size=expert_group_size,
+                                decode_granularity=decode_granularity,
+                                expert_double_buffer=expert_double_buffer,
+                            )
+                        else:
+                            yh_dev = _execute_head_with_oom_retry(
+                                xh_dev,
+                                hw_dev,
+                                rwh_dev,
+                                ebh_dev,
+                                head_idx=h,
+                                exec_device=exec_device,
+                                top_k=top_k,
+                                route_scale=route_scale,
+                                score_func=score_func,
+                                route_norm=route_norm,
+                                norm_eps=norm_eps,
+                                swiglu_alpha=swiglu_alpha,
+                                swiglu_limit=swiglu_limit,
+                                swiglu_bias=swiglu_bias,
+                                max_activation_bytes=int(max_activation_bytes),
+                                interop=self.interop,
+                                head_lora=None if head_loras is None else head_loras.get(h),
+                                gemm_autotune=False,
+                                moe_execution_mode=moe_execution_mode,
+                                expert_group_size=expert_group_size,
+                                decode_granularity=decode_granularity,
+                                expert_double_buffer=expert_double_buffer,
+                                on_oom_release=_drop_staged_cpu_io_on_oom,
+                            )
                         if use_async_d2h:
                             slot_y = h & 1
                             _drain_d2h_slot(slot_y)

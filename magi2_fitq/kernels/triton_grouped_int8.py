@@ -118,6 +118,18 @@ def _routed_rows_bucket(t_total: int, num_experts: int) -> str:
     return "gt1024"
 
 
+def _experts_bucket(num_experts: int) -> str:
+    if num_experts <= 1:
+        return "e1"
+    if num_experts <= 16:
+        return "le16"
+    if num_experts <= 64:
+        return "le64"
+    if num_experts <= 256:
+        return "le256"
+    return "gt256"
+
+
 def _make_autotune_key(
     device: torch.device,
     proj_kind: str,
@@ -141,7 +153,7 @@ def _make_autotune_key(
             proj_kind,
             f"N={n_out}",
             f"K={k_in}",
-            f"E={num_experts}",
+            f"Eb={_experts_bucket(num_experts)}",
             f"g={int(has_gather)}",
             str(out_dtype),
             bucket,
@@ -261,6 +273,84 @@ def _select_or_autotune_tile_config(
         return best_cfg, ref_out
 
 
+def route_head_tokens_chunked(
+    x_h: torch.Tensor,
+    router_weight: torch.Tensor,
+    expert_bias: Optional[torch.Tensor],
+    *,
+    top_k: int,
+    route_scale: float,
+    score_func: Literal["sigmoid", "softmax"] = "sigmoid",
+    route_norm: bool = True,
+    norm_eps: float = 1e-12,
+    stable_sort: bool = False,
+    route_chunk_tokens: int = 16384,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Bounded-VRAM chunked FP32 routing for one head (`x_h [S, D]`).
+
+    Computes FP32 router logits and top-k selection in token chunks of `route_chunk_tokens`
+    (keeping router logits peak bounded, e.g. <= 16 MiB at 16k tokens x 256 experts),
+    accumulates expert counts via zero-sync `index_add_` (avoiding `torch.bincount`'s
+    implicit CUDA->CPU sync), and sorts once globally with narrow int16/int32 radix keys.
+    """
+    if score_func not in ("sigmoid", "softmax"):
+        raise ValueError(f"Unsupported routing score_func: {score_func!r}")
+    s_len = int(x_h.shape[0])
+    num_experts = int(router_weight.shape[0])
+    k_val = int(top_k)
+    if s_len == 0 or k_val <= 0:
+        return (
+            torch.empty((0,), device=x_h.device, dtype=torch.int32),
+            torch.empty((0,), device=x_h.device, dtype=torch.float32),
+            torch.zeros((num_experts + 1,), device=x_h.device, dtype=torch.int64),
+        )
+
+    chunk_size = max(1, int(route_chunk_tokens)) if int(route_chunk_tokens) > 0 else s_len
+    sort_key_dtype = torch.int16 if num_experts <= 32767 else torch.int32
+    total_routed = s_len * k_val
+    all_sort_keys = torch.empty((total_routed,), device=x_h.device, dtype=sort_key_dtype)
+    all_probs = torch.empty((total_routed,), device=x_h.device, dtype=torch.float32)
+    counts_i32 = torch.zeros((num_experts,), device=x_h.device, dtype=torch.int32)
+    one_scalar = torch.ones((1,), device=x_h.device, dtype=torch.int32)
+
+    rw_f32_t = router_weight.float().t()
+    eb_f32 = None if expert_bias is None else expert_bias.float().unsqueeze(0)
+    scale_f = float(route_scale)
+
+    for t0 in range(0, s_len, chunk_size):
+        t1 = min(t0 + chunk_size, s_len)
+        logits = torch.matmul(x_h[t0:t1].float(), rw_f32_t)  # [c_len, E]
+        if score_func == "sigmoid":
+            scores = torch.sigmoid(logits)
+        else:
+            scores = F.softmax(logits, dim=-1)
+        choice_scores = scores + eb_f32 if eb_f32 is not None else scores
+        topk_ids = torch.topk(choice_scores, k=k_val, dim=-1).indices  # [c_len, K] int64
+        topk_probs = scores.gather(-1, topk_ids)
+        if route_norm:
+            denom = topk_probs.sum(dim=-1, keepdim=True).clamp_min(norm_eps)
+            topk_probs = topk_probs / denom
+        topk_probs = topk_probs * scale_f
+
+        flat_chunk_ids = topk_ids.reshape(-1)
+        counts_i32.index_add_(0, flat_chunk_ids, one_scalar.expand_as(flat_chunk_ids))
+        r0 = t0 * k_val
+        r1 = t1 * k_val
+        all_sort_keys[r0:r1] = flat_chunk_ids.to(sort_key_dtype)
+        all_probs[r0:r1] = topk_probs.reshape(-1).float()
+        del logits, scores, choice_scores, topk_ids, topk_probs, flat_chunk_ids
+
+    del rw_f32_t, eb_f32, one_scalar
+    order = torch.argsort(all_sort_keys, stable=bool(stable_sort))
+    del all_sort_keys
+    gather_ids = torch.div(order, k_val, rounding_mode="floor").to(torch.int32)
+    probs_sorted = all_probs[order].float()
+    del order, all_probs
+    offsets = torch.zeros((num_experts + 1,), device=x_h.device, dtype=torch.int64)
+    offsets[1:] = counts_i32.to(torch.int64).cumsum(0)
+    return gather_ids, probs_sorted, offsets
+
+
 def route_head_tokens(
     x_h: torch.Tensor,
     router_weight: torch.Tensor,
@@ -271,39 +361,72 @@ def route_head_tokens(
     score_func: Literal["sigmoid", "softmax"] = "sigmoid",
     route_norm: bool = True,
     norm_eps: float = 1e-12,
+    stable_sort: bool = False,
+    route_chunk_tokens: int = 16384,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """FP32 routing for one head (`x_h [S, D]`) returning `(gather_ids, probs_sorted, expert_offsets)`.
 
     Matches FlashInfer `multi_head_latent_moe` & SandAI MAGI-2:
     - `expert_bias` steers top-k selection only; routing weights use unbiased scores.
     - Supports `sigmoid` (default) or `softmax` scoring and optional L1 normalization (`route_norm`).
+    - Automatically delegates to `route_head_tokens_chunked` for large sequences (`S > 32,768`) to
+      bound router logits VRAM, and uses zero-sync `index_add_` + narrow int16/int32 sort keys.
     """
-    num_experts = router_weight.shape[0]
+    if score_func not in ("sigmoid", "softmax"):
+        raise ValueError(f"Unsupported routing score_func: {score_func!r}")
+    s_len = int(x_h.shape[0])
+    num_experts = int(router_weight.shape[0])
+    k_val = int(top_k)
+    if s_len == 0 or k_val <= 0:
+        return (
+            torch.empty((0,), device=x_h.device, dtype=torch.int32),
+            torch.empty((0,), device=x_h.device, dtype=torch.float32),
+            torch.zeros((num_experts + 1,), device=x_h.device, dtype=torch.int64),
+        )
+    chunk_lim = int(route_chunk_tokens)
+    if chunk_lim > 0 and s_len > max(32768, chunk_lim):
+        return route_head_tokens_chunked(
+            x_h,
+            router_weight,
+            expert_bias,
+            top_k=k_val,
+            route_scale=route_scale,
+            score_func=score_func,
+            route_norm=route_norm,
+            norm_eps=norm_eps,
+            stable_sort=stable_sort,
+            route_chunk_tokens=chunk_lim,
+        )
+
     logits = torch.matmul(x_h.float(), router_weight.float().t())  # [S, E]
     if score_func == "sigmoid":
         scores = torch.sigmoid(logits)
-    elif score_func == "softmax":
-        scores = F.softmax(logits, dim=-1)
     else:
-        raise ValueError(f"Unsupported routing score_func: {score_func!r}")
+        scores = F.softmax(logits, dim=-1)
     choice_scores = scores + expert_bias.float().unsqueeze(0) if expert_bias is not None else scores
-    topk_ids = torch.topk(choice_scores, k=top_k, dim=-1).indices  # [S, K]
+    topk_ids = torch.topk(choice_scores, k=k_val, dim=-1).indices  # [S, K] int64
     topk_probs = scores.gather(-1, topk_ids)
     if route_norm:
         denom = topk_probs.sum(dim=-1, keepdim=True).clamp_min(norm_eps)
         topk_probs = topk_probs / denom
     topk_probs = topk_probs * float(route_scale)
 
-    s_len = x_h.shape[0]
-    flat_ids = topk_ids.reshape(-1)  # [S*K]
+    flat_ids = topk_ids.reshape(-1)  # [S*K] int64
     flat_probs = topk_probs.reshape(-1)
-    token_ids = torch.arange(s_len, device=x_h.device, dtype=torch.int32).repeat_interleave(top_k)
+    del logits, scores, choice_scores, topk_ids, topk_probs
 
-    order = torch.argsort(flat_ids, stable=True)
-    gather_ids = token_ids[order]
+    ones = torch.ones((1,), device=x_h.device, dtype=torch.int32).expand_as(flat_ids)
+    counts = torch.zeros((num_experts,), device=x_h.device, dtype=torch.int32).index_add_(0, flat_ids, ones).to(
+        torch.int64
+    )
+    sort_keys = flat_ids.to(torch.int16 if num_experts <= 32767 else torch.int32)
+    del flat_ids, ones
+    order = torch.argsort(sort_keys, stable=bool(stable_sort))
+    del sort_keys
+    gather_ids = torch.div(order, k_val, rounding_mode="floor").to(torch.int32)
     probs_sorted = flat_probs[order].float()
-    counts = torch.bincount(flat_ids, minlength=num_experts).to(torch.int64)
-    offsets = torch.zeros(num_experts + 1, device=x_h.device, dtype=torch.int64)
+    del order, flat_probs
+    offsets = torch.zeros((num_experts + 1,), device=x_h.device, dtype=torch.int64)
     offsets[1:] = counts.cumsum(0)
     return gather_ids, probs_sorted, offsets
 

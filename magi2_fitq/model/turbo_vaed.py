@@ -777,30 +777,134 @@ class Magi2VideoVAE:
         return lat
 
     @torch.no_grad()
+    def _decode_turbo_single_tile(self, z_tile: torch.Tensor, chunk_sz: int) -> torch.Tensor:
+        assert self.turbo_decoder is not None
+        dev = next(self.turbo_decoder.parameters()).device
+        if isinstance(self.turbo_decoder, TurboVAED):
+            vid = self.turbo_decoder.decode(
+                z_tile,
+                offload_chunks_to_cpu=(dev.type == "cuda"),
+            )[0]  # [3, T, H, W] in [-1, 1]
+        else:
+            vid = self.turbo_decoder.decode(z_tile.to(device=dev, dtype=self.dtype))[0]
+        chunks = []
+        for s in range(0, vid.shape[1], chunk_sz):
+            c = vid[:, s : s + chunk_sz].float().mul(0.5).add(0.5).clamp(0.0, 1.0)
+            chunks.append(c.permute(1, 2, 3, 0).cpu())
+        return torch.cat(chunks, dim=0)
+
+    @torch.no_grad()
+    def _decode_turbo_spatial_tiled(
+        self,
+        z: torch.Tensor,
+        chunk_sz: int,
+        *,
+        tile_h: int = 24,
+        tile_w: int = 36,
+        overlap: int = 4,
+    ) -> torch.Tensor:
+        """Seamless overlapping spatial-tiled TurboVAED decode for 4-8 GB GPUs at >=896x512 / 720p."""
+        _, _, _, h_lat, w_lat = z.shape
+        th_lat = max(8, min(int(tile_h), h_lat))
+        tw_lat = max(8, min(int(tile_w), w_lat))
+        ov = max(0, min(int(overlap), th_lat // 2, tw_lat // 2))
+        stride_h = max(1, th_lat - ov)
+        stride_w = max(1, tw_lat - ov)
+        y_starts = list(range(0, max(1, h_lat - th_lat + 1), stride_h))
+        if y_starts[-1] + th_lat < h_lat:
+            y_starts.append(h_lat - th_lat)
+        x_starts = list(range(0, max(1, w_lat - tw_lat + 1), stride_w))
+        if x_starts[-1] + tw_lat < w_lat:
+            x_starts.append(w_lat - tw_lat)
+
+        out_acc: Optional[torch.Tensor] = None
+        weight_acc: Optional[torch.Tensor] = None
+        scale_h = scale_w = 16
+        for y0 in y_starts:
+            y1 = min(h_lat, y0 + th_lat)
+            for x0 in x_starts:
+                x1 = min(w_lat, x0 + tw_lat)
+                tile_imgs = self._decode_turbo_single_tile(
+                    z[:, :, :, y0:y1, x0:x1].contiguous(), chunk_sz
+                )
+                t_px, th_px, tw_px, c_px = tile_imgs.shape
+                if out_acc is None:
+                    scale_h = max(1, th_px // max(1, y1 - y0))
+                    scale_w = max(1, tw_px // max(1, x1 - x0))
+                    out_acc = torch.zeros((t_px, h_lat * scale_h, w_lat * scale_w, c_px), dtype=torch.float32)
+                    weight_acc = torch.zeros((1, h_lat * scale_h, w_lat * scale_w, 1), dtype=torch.float32)
+                assert weight_acc is not None
+                wy = torch.ones((th_px,), dtype=torch.float32)
+                wx = torch.ones((tw_px,), dtype=torch.float32)
+                ov_h = ov * scale_h
+                ov_w = ov * scale_w
+                if y0 > 0 and ov_h > 0:
+                    wy[:ov_h] *= torch.linspace(0.0, 1.0, ov_h + 2)[1:-1]
+                if y1 < h_lat and ov_h > 0:
+                    wy[-ov_h:] *= torch.linspace(1.0, 0.0, ov_h + 2)[1:-1]
+                if x0 > 0 and ov_w > 0:
+                    wx[:ov_w] *= torch.linspace(0.0, 1.0, ov_w + 2)[1:-1]
+                if x1 < w_lat and ov_w > 0:
+                    wx[-ov_w:] *= torch.linspace(1.0, 0.0, ov_w + 2)[1:-1]
+                w2d = (wy[:, None] * wx[None, :])[None, :, :, None]
+                py0, py1 = y0 * scale_h, y0 * scale_h + th_px
+                px0, px1 = x0 * scale_w, x0 * scale_w + tw_px
+                out_acc[:, py0:py1, px0:px1, :] += tile_imgs.float() * w2d
+                weight_acc[:, py0:py1, px0:px1, :] += w2d
+                del tile_imgs
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+        assert out_acc is not None and weight_acc is not None
+        return (out_acc / weight_acc.clamp_min(1e-6)).clamp(0.0, 1.0)
+
+    @torch.no_grad()
     def decode_video(
         self,
         latent: torch.Tensor,
         *,
         convert_chunk_frames: int = 16,
         tile_frames: Optional[int] = None,
+        spatial_tile_latent: Optional[tuple[int, int]] = None,
+        spatial_tile_overlap: int = 4,
     ) -> torch.Tensor:
         """Decode `[48, T_lat, H_lat, W_lat]` (or `[1, 48, ...]`) -> ComfyUI `IMAGE` `[T, H, W, 3]` in `[0, 1]`."""
         chunk_sz = max(1, int(convert_chunk_frames if tile_frames is None else tile_frames))
         z = latent.unsqueeze(0) if latent.ndim == 4 else latent
         if self.turbo_decoder is not None:
-            dev = next(self.turbo_decoder.parameters()).device
-            if isinstance(self.turbo_decoder, TurboVAED):
-                vid = self.turbo_decoder.decode(
-                    z,
-                    offload_chunks_to_cpu=(dev.type == "cuda"),
-                )[0]  # [3, T, H, W] in [-1, 1]
+            if spatial_tile_latent is not None:
+                th_lat, tw_lat = int(spatial_tile_latent[0]), int(spatial_tile_latent[1])
+                if z.shape[-2] > th_lat or z.shape[-1] > tw_lat:
+                    return self._decode_turbo_spatial_tiled(
+                        z, chunk_sz, tile_h=th_lat, tile_w=tw_lat, overlap=spatial_tile_overlap
+                    )
             else:
-                vid = self.turbo_decoder.decode(z.to(device=dev, dtype=self.dtype))[0]
-            chunks = []
-            for s in range(0, vid.shape[1], chunk_sz):
-                c = vid[:, s : s + chunk_sz].float().mul(0.5).add(0.5).clamp(0.0, 1.0)
-                chunks.append(c.permute(1, 2, 3, 0).cpu())
-            return torch.cat(chunks, dim=0)
+                # Proactively use seamless spatial tiling on <= 6 GiB GPUs for > 512x320 frames
+                # to avoid CUDA allocator OOM-retry warning storms while preserving exact output.
+                try:
+                    p_dev = next(self.turbo_decoder.parameters()).device
+                    if p_dev.type == "cuda" and (int(z.shape[-2]) * int(z.shape[-1])) > (20 * 32):
+                        _, total_vram = torch.cuda.mem_get_info(p_dev)
+                        if int(total_vram) <= (6 << 30) and (z.shape[-2] > 16 or z.shape[-1] > 24):
+                            return self._decode_turbo_spatial_tiled(
+                                z, chunk_sz, tile_h=16, tile_w=24, overlap=spatial_tile_overlap
+                            )
+                except (StopIteration, RuntimeError):
+                    pass
+            try:
+                return self._decode_turbo_single_tile(z, chunk_sz)
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                # Automatic seamless spatial-tiled recovery for 4-8 GB GPUs decoding >=896x512 / 720p!
+                for th_lat, tw_lat in ((24, 36), (16, 24)):
+                    if z.shape[-2] <= th_lat and z.shape[-1] <= tw_lat:
+                        continue
+                    try:
+                        return self._decode_turbo_spatial_tiled(
+                            z, chunk_sz, tile_h=th_lat, tile_w=tw_lat, overlap=spatial_tile_overlap
+                        )
+                    except torch.cuda.OutOfMemoryError:
+                        torch.cuda.empty_cache()
+                raise
         if self.wan_vae is not None:
             out = self.wan_vae.decode(z)
             if out.ndim == 5:

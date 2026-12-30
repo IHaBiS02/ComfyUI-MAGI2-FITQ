@@ -214,31 +214,63 @@ class MoEHeadLoRAAdapter:
             total += sum(a.nbytes for a in ads)
         return total
 
+    def extra_routed_row_bytes(self, *, d_head: int, d_expert: int) -> int:
+        """Estimate per-routed-row temporary workspace bytes required by active W13/W2 LoRA adapters."""
+        max_rank_w13 = 0
+        for ba in self.w13_batched:
+            max_rank_w13 = max(max_rank_w13, int(ba.lora_a.shape[1]))
+        for ads in self.w13_sparse.values():
+            for ad in ads:
+                max_rank_w13 = max(max_rank_w13, int(ad.lora_a.shape[0]))
+        max_rank_w2 = 0
+        for ba in self.w2_batched:
+            max_rank_w2 = max(max_rank_w2, int(ba.lora_a.shape[1]))
+        for ads in self.w2_sparse.values():
+            for ad in ads:
+                max_rank_w2 = max(max_rank_w2, int(ad.lora_a.shape[0]))
+        w13_extra = (int(d_head) + 2 * max_rank_w13) * 4 if self.has_w13 else 0
+        w2_extra = (int(d_expert) + 2 * max_rank_w2) * 4 if self.has_w2 else 0
+        return w13_extra + w2_extra
+
     def apply_w13_inplace(
         self,
         gate_up: torch.Tensor,
         x_h: torch.Tensor,
         gather_ids: torch.Tensor,
         offsets_list: list[int],
+        *,
+        expert_offset: int = 0,
     ) -> None:
         """Add routed `w13` LoRA deltas in-place to `gate_up [routed_total, 2*I]`."""
         if not self.has_w13:
             return
-        num_experts = len(offsets_list) - 1
+        num_local_experts = len(offsets_list) - 1
+        if num_local_experts <= 0:
+            return
+        exp_off = int(expert_offset)
+        if exp_off < 0:
+            raise ValueError(f"expert_offset must be >= 0, got {exp_off}")
         active_experts = (
-            range(num_experts)
+            range(num_local_experts)
             if self.w13_batched
-            else sorted(e for e in self.w13_sparse.keys() if 0 <= e < num_experts)
+            else sorted(
+                e - exp_off
+                for e in self.w13_sparse.keys()
+                if exp_off <= e < exp_off + num_local_experts
+            )
         )
-        for e in active_experts:
-            st, en = offsets_list[e], offsets_list[e + 1]
+        for local_e in active_experts:
+            st, en = offsets_list[local_e], offsets_list[local_e + 1]
             if en <= st:
                 continue
+            global_e = exp_off + local_e
             rows_x = x_h.index_select(0, gather_ids[st:en].long())
             out_e = gate_up[st:en]
             for ba in self.w13_batched:
-                _add_single_2d_lora(out_e, rows_x, ba.lora_a[e], ba.lora_b[e], ba.scale, ba.out_slice)
-            sp = self.w13_sparse.get(e)
+                _add_single_2d_lora(
+                    out_e, rows_x, ba.lora_a[global_e], ba.lora_b[global_e], ba.scale, ba.out_slice
+                )
+            sp = self.w13_sparse.get(global_e)
             if sp:
                 for ad in sp:
                     _add_single_2d_lora(out_e, rows_x, ad.lora_a, ad.lora_b, ad.scale, ad.out_slice)
@@ -248,25 +280,39 @@ class MoEHeadLoRAAdapter:
         y_sorted: torch.Tensor,
         hidden: torch.Tensor,
         offsets_list: list[int],
+        *,
+        expert_offset: int = 0,
     ) -> None:
         """Add routed `w2` LoRA deltas in-place to `y_sorted [routed_total, D]`."""
         if not self.has_w2:
             return
-        num_experts = len(offsets_list) - 1
+        num_local_experts = len(offsets_list) - 1
+        if num_local_experts <= 0:
+            return
+        exp_off = int(expert_offset)
+        if exp_off < 0:
+            raise ValueError(f"expert_offset must be >= 0, got {exp_off}")
         active_experts = (
-            range(num_experts)
+            range(num_local_experts)
             if self.w2_batched
-            else sorted(e for e in self.w2_sparse.keys() if 0 <= e < num_experts)
+            else sorted(
+                e - exp_off
+                for e in self.w2_sparse.keys()
+                if exp_off <= e < exp_off + num_local_experts
+            )
         )
-        for e in active_experts:
-            st, en = offsets_list[e], offsets_list[e + 1]
+        for local_e in active_experts:
+            st, en = offsets_list[local_e], offsets_list[local_e + 1]
             if en <= st:
                 continue
+            global_e = exp_off + local_e
             rows_h = hidden[st:en]
             out_e = y_sorted[st:en]
             for ba in self.w2_batched:
-                _add_single_2d_lora(out_e, rows_h, ba.lora_a[e], ba.lora_b[e], ba.scale, ba.out_slice)
-            sp = self.w2_sparse.get(e)
+                _add_single_2d_lora(
+                    out_e, rows_h, ba.lora_a[global_e], ba.lora_b[global_e], ba.scale, ba.out_slice
+                )
+            sp = self.w2_sparse.get(global_e)
             if sp:
                 for ad in sp:
                     _add_single_2d_lora(out_e, rows_h, ad.lora_a, ad.lora_b, ad.scale, ad.out_slice)

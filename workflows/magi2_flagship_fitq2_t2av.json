@@ -65,7 +65,9 @@
         0,
         "spaced",
         "",
-        ""
+        "",
+        "auto",
+        "auto"
       ],
       "widgets_values_named": {
         "checkpoint_dir": "MAGI-2-FITQ/2.25bpw",
@@ -88,7 +90,9 @@
         "io_threads": 0,
         "cache_placement": "spaced",
         "moe_devices": "",
-        "custom_checkpoint_path": ""
+        "custom_checkpoint_path": "",
+        "moe_execution_mode": "auto",
+        "expert_group_size": "auto"
       }
     },
     {

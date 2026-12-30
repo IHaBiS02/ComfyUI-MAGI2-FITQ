@@ -25,6 +25,8 @@ MiB = 1 << 20
 PerformanceMode = Literal["auto", "legacy", "high_vram"]
 AutotuneMode = Literal["auto", "disabled", "enabled"]
 PlacementPolicy = Literal["spaced", "contiguous"]
+MoEExecutionMode = Literal["auto", "token_major", "expert_major"]
+DecodeGranularity = Literal["auto", "full_head", "expert_group"]
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,14 @@ class Magi2RuntimePolicy:
     # Optional Head-Parallel Multi-GPU MoE controls (strictly empty/False in LEGACY_POLICY & single-GPU)
     moe_devices: tuple[str, ...] = ()
     head_parallel_moe: bool = False
+
+    # Expert-Major MoE execution controls (LEGACY_POLICY stays strictly on token_major)
+    moe_execution_mode: MoEExecutionMode = "token_major"
+    expert_group_size: Literal["auto"] | int = "auto"
+    decode_granularity: DecodeGranularity = "auto"
+    expert_double_buffer: bool = False
+    quant_bpw_est: Optional[float] = None
+    gpu_arch: Optional[str] = None
 
 
 LEGACY_POLICY = Magi2RuntimePolicy()
@@ -537,6 +547,113 @@ def _recommended_vram_reserve(total_vram_bytes: int) -> int:
     return int(1.5 * GiB)
 
 
+def estimate_moe_bpw(config: Magi2Config, per_layer_moe_bytes: int) -> Optional[float]:
+    """Estimate effective bits-per-weight of a quantized MoE layer from its packed byte size."""
+    if not config.moe.enabled or per_layer_moe_bytes <= 0:
+        return None
+    params_per_layer = (
+        int(config.moe.num_heads)
+        * int(config.moe.num_experts)
+        * 3
+        * int(config.moe_d_head)
+        * int(config.moe.expert_intermediate_size)
+    )
+    if params_per_layer <= 0:
+        return None
+    return round((float(per_layer_moe_bytes) * 8.0) / float(params_per_layer), 3)
+
+
+def resolve_moe_execution_policy(
+    *,
+    moe_execution_mode: MoEExecutionMode,
+    decode_granularity: DecodeGranularity,
+    expert_group_size: Literal["auto"] | int,
+    expert_double_buffer: bool,
+    exec_device: torch.device,
+    total_vram_bytes: Optional[int],
+    free_vram_bytes: Optional[int],
+    avail_ram_bytes: Optional[int],
+    gpu_count: int = 1,
+    num_experts: int = 256,
+    performance_mode: PerformanceMode = "auto",
+    quant_bpw_est: Optional[float] = None,
+    gpu_arch: Optional[str] = None,
+) -> tuple[
+    Literal["token_major", "expert_major"],
+    DecodeGranularity,
+    Literal["auto"] | int,
+    bool,
+]:
+    """Resolve hardware-adaptive Expert-Major execution policy independently inside `runtime_policy`.
+
+    Policy matrix (when `moe_execution_mode == 'auto'`):
+      - `performance_mode == 'legacy'` or non-CUDA device -> `token_major` (strict legacy isolation).
+      - CUDA `<= 12 GiB` (`< 14 GiB`, incl. verified 4 GB RTX 3050; conservative default on 6/8/12 GB)
+        -> `expert_major` + `expert_group` (`G=64`).
+      - CUDA `16 GiB` tier (`14..20 GiB`, conservative default on unverified tier)
+        -> `expert_major` + `expert_group` (`G=128`).
+      - CUDA `>= 20 GiB` single-GPU (verified 1x RTX 4090 24 GB)
+        -> `expert_major` + `full_head` (Mode C: fastest & lowest fragmentation).
+      - CUDA `20..30 GiB` multi-GPU (verified 2x RTX 4090 24 GB)
+        -> `expert_major` + `expert_group` (`G=128`, Mode D_128: preserves GPU-0 VRAM headroom for cache & 720p).
+      - CUDA `>= 30 GiB` multi-GPU (32/48/80+ GB)
+        -> `expert_major` + `full_head` (Mode C).
+    Explicit user overrides (`token_major`, `expert_major`, non-`auto` granularity or integer group size)
+    are always respected verbatim.
+    """
+    _ = (free_vram_bytes, avail_ram_bytes, quant_bpw_est, gpu_arch)
+    resolved_group_size: Literal["auto"] | int = (
+        "auto" if expert_group_size == "auto" else int(expert_group_size)
+    )
+    resolved_double_buffer = bool(expert_double_buffer)
+    e_cap = max(1, int(num_experts))
+    g_cnt = max(1, int(gpu_count))
+
+    if moe_execution_mode != "auto":
+        return (
+            moe_execution_mode,
+            decode_granularity,
+            resolved_group_size,
+            resolved_double_buffer,
+        )
+
+    if performance_mode == "legacy" or exec_device.type != "cuda":
+        return (
+            "token_major",
+            "full_head" if decode_granularity == "auto" else decode_granularity,
+            resolved_group_size,
+            False,
+        )
+
+    if total_vram_bytes is None or int(total_vram_bytes) < 14 * GiB:
+        # 4 GB (verified RTX 3050) and 6/8/12 GB (conservative default; manual override supported)
+        auto_gran: DecodeGranularity = "expert_group"
+        auto_group: Literal["auto"] | int = min(64, e_cap)
+    elif int(total_vram_bytes) < 20 * GiB:
+        # 16 GB tier (explicitly covered conservative default; manual override supported)
+        auto_gran = "expert_group"
+        auto_group = min(128, e_cap)
+    elif g_cnt >= 2 and int(total_vram_bytes) < 30 * GiB:
+        # Verified 2x RTX 4090 24 GB: Mode D_128 saves ~4.6 GiB GPU-0 reserved VRAM at equal/faster speed
+        auto_gran = "expert_group"
+        auto_group = min(128, e_cap)
+    else:
+        # Verified 1x RTX 4090 24 GB (Mode C: -30.6% at 512x320, fastest + -5.7 GiB at 896x512) & >=32 GB GPUs
+        auto_gran = "full_head"
+        auto_group = "auto"
+
+    if decode_granularity != "auto":
+        final_gran: DecodeGranularity = decode_granularity
+    elif isinstance(resolved_group_size, int) and resolved_group_size < e_cap:
+        final_gran = "expert_group"
+    else:
+        final_gran = auto_gran
+    final_group: Literal["auto"] | int = (
+        auto_group if resolved_group_size == "auto" else resolved_group_size
+    )
+    return ("expert_major", final_gran, final_group, resolved_double_buffer)
+
+
 def resolve_runtime_policy(
     *,
     exec_device: torch.device,
@@ -556,11 +673,18 @@ def resolve_runtime_policy(
     pinned_pool_mb: int = -1,
     io_threads: Optional[int] = None,
     placement: PlacementPolicy = "spaced",
+    moe_execution_mode: MoEExecutionMode = "auto",
+    expert_group_size: Literal["auto"] | int = "auto",
+    decode_granularity: DecodeGranularity = "auto",
+    expert_double_buffer: bool = False,
     core_already_allocated: bool = False,
+    gpu_count: int = 1,
+    quant_bpw_est: Optional[float] = None,
     _total_vram_bytes: Optional[int] = None,
     _free_vram_bytes: Optional[int] = None,
     _avail_ram_bytes: Optional[int] = None,
     _total_ram_bytes: Optional[int] = None,
+    _gpu_arch: Optional[str] = None,
 ) -> Magi2RuntimePolicy:
     """Resolve independent VRAM & Host-RAM policies without double-deducting already allocated memory."""
     if performance_mode not in ("auto", "legacy", "high_vram"):
@@ -569,22 +693,60 @@ def resolve_runtime_policy(
         raise ValueError(f"Unsupported gemm_autotune: {gemm_autotune!r}")
     if placement not in ("spaced", "contiguous"):
         raise ValueError(f"Unsupported placement policy: {placement!r}")
-
+    if moe_execution_mode not in ("auto", "token_major", "expert_major"):
+        raise ValueError(f"Unsupported moe_execution_mode: {moe_execution_mode!r}")
+    if decode_granularity not in ("auto", "full_head", "expert_group"):
+        raise ValueError(f"Unsupported decode_granularity: {decode_granularity!r}")
+    if expert_group_size != "auto" and (
+        isinstance(expert_group_size, bool)
+        or not isinstance(expert_group_size, int)
+        or expert_group_size < 1
+    ):
+        raise ValueError(
+            f"Unsupported expert_group_size: {expert_group_size!r} (expected 'auto' or positive int >= 1)"
+        )
     resolved_io_threads = default_io_threads(io_threads)
     total_vram = _total_vram_bytes
     free_vram = _free_vram_bytes
-    if exec_device.type == "cuda" and (total_vram is None or free_vram is None):
-        try:
-            q_free, q_total = torch.cuda.mem_get_info(exec_device)
-            if free_vram is None:
-                free_vram = int(q_free)
-            if total_vram is None:
-                total_vram = int(q_total)
-        except RuntimeError:
-            pass
+    gpu_arch = _gpu_arch
+    if exec_device.type == "cuda":
+        if total_vram is None or free_vram is None:
+            try:
+                q_free, q_total = torch.cuda.mem_get_info(exec_device)
+                if free_vram is None:
+                    free_vram = int(q_free)
+                if total_vram is None:
+                    total_vram = int(q_total)
+            except RuntimeError:
+                pass
+        if gpu_arch is None and torch.cuda.is_available():
+            try:
+                maj, mn = torch.cuda.get_device_capability(exec_device)
+                gpu_arch = f"sm_{maj}{mn}"
+            except RuntimeError:
+                pass
 
     avail_ram = _avail_ram_bytes if _avail_ram_bytes is not None else available_host_ram_bytes()
     total_ram = _total_ram_bytes if _total_ram_bytes is not None else total_host_ram_bytes()
+    bpw_est = quant_bpw_est if quant_bpw_est is not None else estimate_moe_bpw(config, per_layer_moe_bytes)
+
+    resolved_moe_mode, resolved_dec_gran, resolved_group_size, resolved_double_buffer = (
+        resolve_moe_execution_policy(
+            moe_execution_mode=moe_execution_mode,
+            decode_granularity=decode_granularity,
+            expert_group_size=expert_group_size,
+            expert_double_buffer=expert_double_buffer,
+            exec_device=exec_device,
+            total_vram_bytes=total_vram,
+            free_vram_bytes=free_vram,
+            avail_ram_bytes=avail_ram,
+            gpu_count=gpu_count,
+            num_experts=int(config.moe.num_experts) if config.moe.enabled else 256,
+            performance_mode=performance_mode,
+            quant_bpw_est=bpw_est,
+            gpu_arch=gpu_arch,
+        )
+    )
 
     # 1. Independent Host-RAM policy (usable even on 4 GB GPUs when system RAM is plentiful!)
     if ram_reserve_gb >= 0.0:
@@ -652,6 +814,12 @@ def resolve_runtime_policy(
             pinned_pool_bytes=pinned_bytes if ram_cache_bytes > 0 else 0,
             io_threads=resolved_io_threads,
             placement=placement,
+            moe_execution_mode=resolved_moe_mode,
+            expert_group_size=resolved_group_size,
+            decode_granularity=resolved_dec_gran,
+            expert_double_buffer=resolved_double_buffer,
+            quant_bpw_est=bpw_est,
+            gpu_arch=gpu_arch,
         )
 
     assert total_vram is not None
@@ -714,6 +882,12 @@ def resolve_runtime_policy(
         pinned_pool_bytes=pinned_bytes,
         io_threads=resolved_io_threads,
         placement=placement,
+        moe_execution_mode=resolved_moe_mode,
+        expert_group_size=resolved_group_size,
+        decode_granularity=resolved_dec_gran,
+        expert_double_buffer=resolved_double_buffer,
+        quant_bpw_est=bpw_est,
+        gpu_arch=gpu_arch,
     )
 
 

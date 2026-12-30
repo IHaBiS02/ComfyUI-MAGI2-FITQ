@@ -298,6 +298,15 @@ class StaticGPULayerCache:
             return self.shrink(new_cap)
         return 0
 
+    @property
+    def primary_used_bytes(self) -> int:
+        return self.used_bytes
+
+    def cap_primary_budget(self, max_primary_bytes: int) -> int:
+        """Cap primary GPU admission budget (even before Step 1 admits any layers) and evict if over cap."""
+        target = min(self.budget_bytes, max(0, int(max_primary_bytes)))
+        return self.reevaluate_budget(target)
+
     def free_primary_vram(self, deficit_bytes: int) -> int:
         """Free at least `deficit_bytes` on the primary GPU by shrinking cached layers."""
         deficit = max(0, int(deficit_bytes))
@@ -685,6 +694,37 @@ class MultiGPUHeadCache:
             effective_total = min(new_cap, self.budget_bytes)
             while self._banks and (
                 self._used_bytes > effective_total or self._any_shard_over_budget_locked()
+            ):
+                b = self._evict_highest_locked()
+                if b is not None:
+                    to_drop.append(b)
+                b = None
+                evicted += 1
+        to_drop.clear()
+        del to_drop
+        if evicted > 0:
+            self._empty_cuda_caches()
+        return evicted
+
+    @property
+    def primary_used_bytes(self) -> int:
+        with self._lock:
+            return sum(self._used_per_shard[i] for i in self._primary_shard_indices)
+
+    def cap_primary_budget(self, max_primary_bytes: int) -> int:
+        """Cap primary GPU shard budget (even before Step 1 admission) and evict complete layers if over cap."""
+        if not self._primary_shard_indices:
+            return 0
+        prim_target = max(0, int(max_primary_bytes))
+        evicted = 0
+        to_drop: list[ShardedFITQ2LayerBank] = []
+        with self._lock:
+            for i in self._primary_shard_indices:
+                self.shard_budgets_bytes[i] = min(self.shard_budgets_bytes[i], prim_target)
+            self.budget_bytes = sum(self.shard_budgets_bytes)
+            while self._banks and (
+                sum(self._used_per_shard[i] for i in self._primary_shard_indices) > prim_target
+                or self._any_shard_over_budget_locked()
             ):
                 b = self._evict_highest_locked()
                 if b is not None:

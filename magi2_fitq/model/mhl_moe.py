@@ -450,6 +450,10 @@ class MultiHeadMoE(nn.Module):
         is_high_vram = bool(policy is not None and getattr(policy, "high_vram", False))
         ws_bytes: Optional[int] = getattr(policy, "workspace_bytes", None) if is_high_vram else None
         use_autotune = bool(getattr(policy, "gemm_autotune", False)) if is_high_vram else False
+        moe_execution_mode = getattr(policy, "moe_execution_mode", "token_major") if policy is not None else "token_major"
+        expert_group_size = getattr(policy, "expert_group_size", "auto") if policy is not None else "auto"
+        decode_granularity = getattr(policy, "decode_granularity", "auto") if policy is not None else "auto"
+        expert_double_buffer = bool(getattr(policy, "expert_double_buffer", False)) if policy is not None else False
 
         hp_exec = self._head_parallel_executor
         use_hp = bool(hp_exec is not None and hp_exec.is_active)
@@ -483,6 +487,10 @@ class MultiHeadMoE(nn.Module):
                     head_buffer_slots_override=head_buffer_slots_override,
                     oom_fallback=oom_fallback,
                     oom_retry_attempt=oom_retry_attempt,
+                    moe_execution_mode=moe_execution_mode,
+                    expert_group_size=expert_group_size,
+                    decode_granularity=decode_granularity,
+                    expert_double_buffer=False if oom_fallback else expert_double_buffer,
                 )
             return bank_obj.forward(
                 x_heads,
@@ -500,6 +508,10 @@ class MultiHeadMoE(nn.Module):
                 head_loras=head_loras,
                 gemm_autotune=use_autotune,
                 head_buffer_slots_override=head_buffer_slots_override,
+                moe_execution_mode=moe_execution_mode,
+                expert_group_size=expert_group_size,
+                decode_granularity=decode_granularity,
+                expert_double_buffer=False if oom_fallback else expert_double_buffer,
             )
 
         gpu_cache = self._gpu_cache if is_high_vram else None
@@ -672,6 +684,11 @@ class MultiHeadMoE(nn.Module):
         x_heads_cpu = x_moe_cpu.view(s_len, self.num_heads, self.d_head)
         lora_stack = get_active_lora_stack()
         head_loras = lora_stack.get_moe_layer(self.layer_idx) if lora_stack is not None else None
+        policy = self._runtime_policy
+        moe_execution_mode = getattr(policy, "moe_execution_mode", "token_major") if policy is not None else "token_major"
+        expert_group_size = getattr(policy, "expert_group_size", "auto") if policy is not None else "auto"
+        decode_granularity = getattr(policy, "decode_granularity", "auto") if policy is not None else "auto"
+        expert_double_buffer = bool(getattr(policy, "expert_double_buffer", False)) if policy is not None else False
         hp_exec = self._head_parallel_executor
         use_hp = bool(hp_exec is not None and hp_exec.is_active)
         if self._layer_streamer is not None:
@@ -692,6 +709,10 @@ class MultiHeadMoE(nn.Module):
                         swiglu_bias=self.swiglu_bias,
                         max_activation_bytes=max_activation_bytes,
                         head_loras=head_loras,
+                        moe_execution_mode=moe_execution_mode,
+                        expert_group_size=expert_group_size,
+                        decode_granularity=decode_granularity,
+                        expert_double_buffer=expert_double_buffer,
                     )
                 else:
                     bank.forward_cpu_io_inplace(
@@ -709,6 +730,10 @@ class MultiHeadMoE(nn.Module):
                         swiglu_bias=self.swiglu_bias,
                         max_activation_bytes=max_activation_bytes,
                         head_loras=head_loras,
+                        moe_execution_mode=moe_execution_mode,
+                        expert_group_size=expert_group_size,
+                        decode_granularity=decode_granularity,
+                        expert_double_buffer=expert_double_buffer,
                     )
         elif self._fitq2_bank is not None:
             if use_hp:
@@ -727,6 +752,10 @@ class MultiHeadMoE(nn.Module):
                     swiglu_bias=self.swiglu_bias,
                     max_activation_bytes=max_activation_bytes,
                     head_loras=head_loras,
+                    moe_execution_mode=moe_execution_mode,
+                    expert_group_size=expert_group_size,
+                    decode_granularity=decode_granularity,
+                    expert_double_buffer=expert_double_buffer,
                 )
             else:
                 self._fitq2_bank.forward_cpu_io_inplace(
@@ -744,6 +773,10 @@ class MultiHeadMoE(nn.Module):
                     swiglu_bias=self.swiglu_bias,
                     max_activation_bytes=max_activation_bytes,
                     head_loras=head_loras,
+                    moe_execution_mode=moe_execution_mode,
+                    expert_group_size=expert_group_size,
+                    decode_granularity=decode_granularity,
+                    expert_double_buffer=expert_double_buffer,
                 )
         else:
             # Dense BF16/FP32 reference fallback: process 1 head at a time on exec_device

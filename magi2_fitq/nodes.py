@@ -555,6 +555,20 @@ class MAGI2ModelLoader:
                         "tooltip": "Optional explicit path to a layer-sharded checkpoint directory or unified .safetensors file (overrides checkpoint_dir when non-empty).",
                     },
                 ),
+                "moe_execution_mode": (
+                    ["auto", "expert_major", "token_major"],
+                    {
+                        "default": "auto",
+                        "tooltip": "MoE execution backend ('auto' selects hardware-verified Expert-Major policy: D_64 on <=12 GB, D_128 on 16 GB & 2x24 GB multi-GPU, full-head Mode C on 1x24+ GB; 'token_major' forces legacy backend).",
+                    },
+                ),
+                "expert_group_size": (
+                    ["auto", "16", "32", "64", "128", "256"],
+                    {
+                        "default": "auto",
+                        "tooltip": "Optional override for Expert-Major grouped decode size ('auto' follows hardware policy).",
+                    },
+                ),
             },
         }
 
@@ -586,6 +600,8 @@ class MAGI2ModelLoader:
         cache_placement: str = "spaced",
         moe_devices: str = "",
         custom_checkpoint_path: str = "",
+        moe_execution_mode: str = "auto",
+        expert_group_size: str = "auto",
     ) -> tuple[Magi2ModelHandle]:
         set_attention_backend(attention_backend)  # type: ignore[arg-type]
         get_fitq_interop().ensure_comfy_bridge_installed()
@@ -601,6 +617,9 @@ class MAGI2ModelLoader:
         resolved_ckpt = _resolve_magi2_checkpoint_path(checkpoint_dir, custom_checkpoint_path)
         dt = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[dtype]
         exp_sha = expected_sha256.strip() or None
+        parsed_group: Any = (
+            "auto" if str(expert_group_size).strip().lower() == "auto" else int(str(expert_group_size).strip())
+        )
         handle = load_magi2_fitq2_checkpoint(
             resolved_ckpt,
             load_mode=load_mode,
@@ -621,6 +640,8 @@ class MAGI2ModelLoader:
             io_threads=None if int(io_threads) <= 0 else int(io_threads),
             placement=cache_placement,  # type: ignore[arg-type]
             moe_devices=moe_devices.strip() or None,
+            moe_execution_mode=moe_execution_mode,  # type: ignore[arg-type]
+            expert_group_size=parsed_group,
         )
         return (handle,)
 

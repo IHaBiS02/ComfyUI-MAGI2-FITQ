@@ -513,6 +513,8 @@ class Magi2TransformerLayer(nn.Module):
         h_post_a: Optional[torch.Tensor],
         h_res_a: Optional[torch.Tensor],
         ctx: ForwardContext,
+        *,
+        inplace_state: bool = False,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor]:
         """Finish the attention residual/mHC/post-norm given `attn_out`, returning `(state, h_post_m, h_res_m, mlp_in)`."""
         if not self.mhc_enabled:
@@ -522,9 +524,14 @@ class Magi2TransformerLayer(nn.Module):
             return x_mid, None, None, x_mid
 
         s = x.view(x.shape[0], self.num_stream, -1)
-        post_fn = FlagshipHyperConnection.post if self.mhc_style == "flagship" else preview_mhc_post
         assert h_post_a is not None and h_res_a is not None
-        s = post_fn(s, attn_out, h_post_a, h_res_a)
+        if inplace_state and self.mhc_style == "flagship" and not torch.is_grad_enabled():
+            s = FlagshipHyperConnection.post_inplace_chunked(
+                s, attn_out, h_post_a, h_res_a, chunk_rows=4096
+            )
+        else:
+            post_fn = FlagshipHyperConnection.post if self.mhc_style == "flagship" else preview_mhc_post
+            s = post_fn(s, attn_out, h_post_a, h_res_a)
         h_post_m, h_res_m, inp_m = self.mhc_pre_mlp(s, ctx)
         return s, h_post_m, h_res_m, inp_m
 
@@ -536,20 +543,23 @@ class Magi2TransformerLayer(nn.Module):
         *,
         local_attn_spec: Optional[LocalAttnSpec] = None,
         allow_unmasked_local: bool = False,
+        inplace_state: bool = False,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor]:
         """Run the attention branch + residual/mHC/post-norm, returning `(state_after_attn, h_post_mlp, h_res_mlp, mlp_in)`."""
         if not self.mhc_enabled:
             attn_out = self.attention(
                 x, rope, ctx, local_attn_spec=local_attn_spec, allow_unmasked_local=allow_unmasked_local
             )
-            return self.finish_attention_residual(x, attn_out, None, None, ctx)
+            return self.finish_attention_residual(x, attn_out, None, None, ctx, inplace_state=inplace_state)
 
         s = x.view(x.shape[0], self.num_stream, -1)
         h_post_a, h_res_a, inp_a = self.mhc_pre_attn(s, ctx)
         attn_out = self.attention(
             inp_a, rope, ctx, local_attn_spec=local_attn_spec, allow_unmasked_local=allow_unmasked_local
         )
-        return self.finish_attention_residual(x, attn_out, h_post_a, h_res_a, ctx)
+        return self.finish_attention_residual(
+            x, attn_out, h_post_a, h_res_a, ctx, inplace_state=inplace_state
+        )
 
     def forward_mlp_from_residual(
         self,
@@ -558,6 +568,8 @@ class Magi2TransformerLayer(nn.Module):
         h_res_m: Optional[torch.Tensor],
         mlp_in: torch.Tensor,
         ctx: ForwardContext,
+        *,
+        inplace_state: bool = False,
     ) -> torch.Tensor:
         """Run only the MLP + residual/mHC/post-norm branch from cached post-attention state."""
         mlp_out = self.mlp(mlp_in, ctx)
@@ -565,8 +577,13 @@ class Magi2TransformerLayer(nn.Module):
             if self.mlp_post_norm is not None:
                 mlp_out = self.mlp_post_norm(mlp_out, ctx.sizes)
             return state + mlp_out
-        post_fn = FlagshipHyperConnection.post if self.mhc_style == "flagship" else preview_mhc_post
         assert h_post_m is not None and h_res_m is not None
+        if inplace_state and self.mhc_style == "flagship" and not torch.is_grad_enabled():
+            out_s = FlagshipHyperConnection.post_inplace_chunked(
+                state, mlp_out, h_post_m, h_res_m, chunk_rows=4096
+            )
+            return out_s.reshape(state.shape[0], -1)
+        post_fn = FlagshipHyperConnection.post if self.mhc_style == "flagship" else preview_mhc_post
         return post_fn(state, mlp_out, h_post_m, h_res_m).reshape(state.shape[0], -1)
 
     def forward(
@@ -577,11 +594,19 @@ class Magi2TransformerLayer(nn.Module):
         *,
         local_attn_spec: Optional[LocalAttnSpec] = None,
         allow_unmasked_local: bool = False,
+        inplace_state: bool = False,
     ) -> torch.Tensor:
         state, h_post_m, h_res_m, mlp_in = self.forward_attention_residual(
-            x, rope, ctx, local_attn_spec=local_attn_spec, allow_unmasked_local=allow_unmasked_local
+            x,
+            rope,
+            ctx,
+            local_attn_spec=local_attn_spec,
+            allow_unmasked_local=allow_unmasked_local,
+            inplace_state=inplace_state,
         )
-        return self.forward_mlp_from_residual(state, h_post_m, h_res_m, mlp_in, ctx)
+        return self.forward_mlp_from_residual(
+            state, h_post_m, h_res_m, mlp_in, ctx, inplace_state=inplace_state
+        )
 
     def forward_activation_offload(
         self,
@@ -1019,39 +1044,53 @@ class Magi2Transformer(nn.Module):
             self._core_streamer.attach_head_parallel_executor(executor)
 
     def _reevaluate_gpu_cache_for_sequence(self, seq_tokens: int) -> None:
-        """Shrink GPU MoE cache proactively if an unusually high-res sequence needs extra activation VRAM."""
+        """Cap/shrink GPU MoE cache proactively (even before Step 1 admission!) for high-res sequences."""
         cache = self._gpu_cache
         pol = self._runtime_policy
         if cache is None or pol is None or not getattr(pol, "high_vram", False):
             return
         dev = cache.device
-        if dev.type != "cuda" or cache.used_bytes <= 0:
+        if dev.type != "cuda":
             return
         act_need = estimate_activation_vram_bytes(self.config, int(seq_tokens), dtype=self.compute_dtype)
         reserve = int(getattr(pol, "reserve_vram_bytes", 0))
         ws_need = int(getattr(pol, "workspace_bytes", 0) or 0)
+        moe_working = 0
+        if self.config.moe.enabled and self.config.moe.moe_layers:
+            per_head_w13 = int(self.config.moe.num_experts) * (
+                2 * int(self.config.moe.expert_intermediate_size) * int(self.config.moe_d_head)
+            )
+            per_head_w2 = int(self.config.moe.num_experts) * (
+                int(self.config.moe_d_head) * int(self.config.moe.expert_intermediate_size)
+            )
+            moe_working = per_head_w13 * 2 + per_head_w2
         try:
             free_b, _ = torch.cuda.mem_get_info(dev)
             cached_unused = max(
                 0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev))
             )
-            eff_free = int(free_b) + cached_unused
+            # Conservative alpha_cache=0.5 prevents fragmented unused blocks from masking 720p OOM pressure!
+            eff_free = int(free_b) + (cached_unused // 2)
         except RuntimeError:
             return
-        needed_now = act_need + ws_need + reserve
-        if eff_free < needed_now:
+        prim_used = int(getattr(cache, "primary_used_bytes", cache.used_bytes))
+        needed_now = act_need + moe_working + ws_need + reserve
+        max_safe_primary = max(0, eff_free + prim_used - needed_now)
+        evicted = 0
+        if hasattr(cache, "cap_primary_budget"):
+            evicted = int(cache.cap_primary_budget(max_safe_primary))
+        elif cache.used_bytes > 0 and eff_free < needed_now:
             deficit = needed_now - eff_free
             if hasattr(cache, "free_primary_vram"):
-                evicted = cache.free_primary_vram(deficit)
+                evicted = int(cache.free_primary_vram(deficit))
             else:
-                new_cap = max(0, cache.used_bytes - deficit)
-                evicted = cache.reevaluate_budget(new_cap)
-            if evicted > 0:
-                for layer in self.block.layers:
-                    if layer.is_moe and layer.mlp.moe_mlp._layer_streamer is not None:
-                        if hasattr(layer.mlp.moe_mlp._layer_streamer, "set_gpu_cached_layers"):
-                            layer.mlp.moe_mlp._layer_streamer.set_gpu_cached_layers(cache.cached_layer_ids)
-                        break
+                evicted = int(cache.reevaluate_budget(max(0, cache.used_bytes - deficit)))
+        if evicted > 0:
+            for layer in self.block.layers:
+                if layer.is_moe and layer.mlp.moe_mlp._layer_streamer is not None:
+                    if hasattr(layer.mlp.moe_mlp._layer_streamer, "set_gpu_cached_layers"):
+                        layer.mlp.moe_mlp._layer_streamer.set_gpu_cached_layers(cache.cached_layer_ids)
+                    break
 
     def prepare_block0_inputs(
         self,
@@ -1224,7 +1263,13 @@ class Magi2Transformer(nn.Module):
                 try:
                     with torch.inference_mode(False), torch.no_grad():
                         layer.to(offload_dev)
-                    hidden = layer(hidden, rope, ctx, local_attn_spec=local_spec)
+                    hidden = layer(
+                        hidden,
+                        rope,
+                        ctx,
+                        local_attn_spec=local_spec,
+                        inplace_state=(not torch.is_grad_enabled()),
+                    )
                 finally:
                     with torch.inference_mode(False), torch.no_grad():
                         layer.to(torch.device("cpu"))
@@ -1237,6 +1282,12 @@ class Magi2Transformer(nn.Module):
                 with torch.inference_mode(False), torch.no_grad():
                     self.post_adapter.to(torch.device("cpu"))
         for layer in self.block.layers:
-            hidden = layer(hidden, rope, ctx, local_attn_spec=local_spec)
+            hidden = layer(
+                hidden,
+                rope,
+                ctx,
+                local_attn_spec=local_spec,
+                inplace_state=(not torch.is_grad_enabled()),
+            )
         hidden = hidden[ctx.inv_perm]
         return self.post_adapter(hidden, modality)
