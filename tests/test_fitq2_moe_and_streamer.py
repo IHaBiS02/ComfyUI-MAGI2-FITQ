@@ -251,7 +251,12 @@ class TestFitq2MoEAndStreamer(unittest.TestCase):
                     ckpt_dir, load_mode="nvme_streaming", core_offload="none", device="cuda:0", dtype=torch.bfloat16
                 )
                 h_gpu_off = load_magi2_fitq2_checkpoint(
-                    ckpt_dir, load_mode="nvme_streaming", core_offload="layer", device="cuda:0", dtype=torch.bfloat16
+                    ckpt_dir,
+                    load_mode="nvme_streaming",
+                    core_offload="layer",
+                    activation_offload="none",
+                    device="cuda:0",
+                    dtype=torch.bfloat16,
                 )
                 try:
                     self.assertEqual(h_gpu_none.core_offload, "none")

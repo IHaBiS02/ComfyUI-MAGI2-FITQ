@@ -233,6 +233,116 @@ if _HAS_TRITON:
             mask=mask_m[:, None] & mask_n[None, :],
         )
 
+    @triton.jit
+    def _grouped_int8_gemm_swiglu7_kernel(
+        a_ptr,
+        xs_ptr,
+        w_ptr,
+        ws_ptr,
+        out_ptr,
+        gather_ptr,
+        offsets_ptr,
+        cu_tiles_ptr,
+        stride_a_m,
+        stride_a_k,
+        stride_w_e,
+        stride_w_n,
+        stride_w_k,
+        stride_ws_e,
+        stride_ws_n,
+        stride_out_m,
+        stride_out_n,
+        I,
+        K,
+        num_experts,
+        swiglu_alpha,
+        swiglu_limit,
+        swiglu_bias,
+        HAS_GATHER: tl.constexpr,
+        LOG2_EXPERTS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Fused chunked gate+up INT8 GEMM -> FP32 rescale -> clamped SwiGLU7 -> out_dtype.
+
+        Reads `a_blk` ONCE for both gate `[0..I)` and up `[I..2I)` and writes `hidden [T, I]` directly,
+        eliminating the entire FP32 `gate_up [T, 2I]` VRAM round-trip and 6 eager PyTorch SwiGLU kernels.
+        """
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+
+        total_m_tiles = tl.load(cu_tiles_ptr + num_experts)
+        if pid_m >= total_m_tiles:
+            return
+
+        expert_id = _binary_search_expert(cu_tiles_ptr, pid_m, num_experts, LOG2_EXPERTS)
+        expert_i64 = expert_id.to(tl.int64)
+        tile_in_e = (pid_m - tl.load(cu_tiles_ptr + expert_id)).to(tl.int64)
+        t_start = tl.load(offsets_ptr + expert_id).to(tl.int64) + tile_in_e * BLOCK_M
+        t_end = tl.load(offsets_ptr + expert_id + 1).to(tl.int64)
+        m_valid = tl.minimum(t_start + BLOCK_M, t_end) - t_start
+
+        offs_m = tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_n_u = I + offs_n
+        offs_k = tl.arange(0, BLOCK_K)
+        mask_m = offs_m < m_valid
+        mask_n = offs_n < I
+
+        out_row_idx = t_start + offs_m
+        if HAS_GATHER:
+            src_rows = tl.load(gather_ptr + out_row_idx, mask=mask_m, other=0).to(tl.int64)
+        else:
+            src_rows = out_row_idx.to(tl.int64)
+
+        xs = tl.load(xs_ptr + src_rows, mask=mask_m, other=0.0).to(tl.float32)
+        ws_g = tl.load(
+            ws_ptr + expert_i64 * stride_ws_e + offs_n * stride_ws_n,
+            mask=mask_n,
+            other=0.0,
+        ).to(tl.float32)
+        ws_u = tl.load(
+            ws_ptr + expert_i64 * stride_ws_e + offs_n_u * stride_ws_n,
+            mask=mask_n,
+            other=0.0,
+        ).to(tl.float32)
+
+        acc_g = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.int32)
+        acc_u = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.int32)
+        w_e_base = w_ptr + expert_i64 * stride_w_e
+        for k0 in tl.range(0, K, BLOCK_K):
+            k_offs = k0 + offs_k
+            mask_k = k_offs < K
+            a_blk = tl.load(
+                a_ptr + src_rows[:, None] * stride_a_m + k_offs[None, :] * stride_a_k,
+                mask=mask_m[:, None] & mask_k[None, :],
+                other=0,
+            )
+            wg_blk = tl.load(
+                w_e_base + offs_n[None, :] * stride_w_n + k_offs[:, None] * stride_w_k,
+                mask=mask_k[:, None] & mask_n[None, :],
+                other=0,
+            )
+            acc_g = tl.dot(a_blk, wg_blk, acc_g, out_dtype=tl.int32)
+            wu_blk = tl.load(
+                w_e_base + offs_n_u[None, :] * stride_w_n + k_offs[:, None] * stride_w_k,
+                mask=mask_k[:, None] & mask_n[None, :],
+                other=0,
+            )
+            acc_u = tl.dot(a_blk, wu_blk, acc_u, out_dtype=tl.int32)
+
+        g = acc_g.to(tl.float32) * xs[:, None] * ws_g[None, :]
+        u = acc_u.to(tl.float32) * xs[:, None] * ws_u[None, :]
+        g_c = tl.minimum(g, swiglu_limit)
+        u_c = tl.minimum(tl.maximum(u, -swiglu_limit), swiglu_limit)
+        hid = g_c * tl.sigmoid(swiglu_alpha * g_c) * (u_c + swiglu_bias)
+        tl.store(
+            out_ptr + out_row_idx[:, None] * stride_out_m + offs_n[None, :] * stride_out_n,
+            hid.to(out_ptr.dtype.element_ty),
+            mask=mask_m[:, None] & mask_n[None, :],
+        )
+
 
 def will_use_triton_grouped_int8(
     device: torch.device,
@@ -343,6 +453,127 @@ def grouped_int8_gemm(
             n_out,
             k_in,
             num_experts,
+            HAS_GATHER=gather_ids is not None,
+            LOG2_EXPERTS=log2_e,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            num_stages=2,
+            num_warps=4,
+        )
+    return out
+
+
+def grouped_int8_gemm_swiglu7(
+    a_i8: torch.Tensor,
+    x_scale: torch.Tensor,
+    w13_s8: torch.Tensor,
+    w13_eff_scale: torch.Tensor,
+    gather_ids: Optional[torch.Tensor],
+    expert_offsets: torch.Tensor,
+    *,
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+    swiglu_bias: float = 1.0,
+    rem_centre: float = 0.0,
+    sum_a: Optional[torch.Tensor] = None,
+    w_raw_eff_scale: Optional[torch.Tensor] = None,
+    out_dtype: torch.dtype = torch.bfloat16,
+    t_total: Optional[int] = None,
+) -> torch.Tensor:
+    """Fused chunked `w13` Grouped INT8 GEMM + SwiGLU7 returning `[T, I]` in `out_dtype`.
+
+    Uses `_grouped_int8_gemm_swiglu7_kernel` on CUDA SM80+ when zero-centre (`rem_centre == 0.0`),
+    otherwise falls back cleanly to exact `grouped_int8_gemm` + `swiglu7_pair`.
+    """
+    t_total = int(expert_offsets[-1].item()) if t_total is None else int(t_total)
+    num_experts, two_i, k_in = w13_s8.shape
+    if (two_i % 2) != 0:
+        raise ValueError(f"grouped_int8_gemm_swiglu7 requires even N=2*I, got {two_i}")
+    d_expert = two_i // 2
+    if (
+        a_i8.device != w13_s8.device
+        or a_i8.device != x_scale.device
+        or a_i8.device != w13_eff_scale.device
+        or a_i8.device != expert_offsets.device
+        or (gather_ids is not None and gather_ids.device != a_i8.device)
+    ):
+        raise ValueError(
+            f"All grouped_int8_gemm_swiglu7 inputs must reside on the same device "
+            f"(got a_i8={a_i8.device}, w13_s8={w13_s8.device})"
+        )
+
+    can_use_triton = (
+        will_use_triton_grouped_int8(a_i8.device, rem_centre=rem_centre, n_out=d_expert, k_in=k_in)
+        and w13_s8.is_cuda
+        and a_i8.dtype == torch.int8
+        and w13_s8.dtype == torch.int8
+        and t_total > 0
+    )
+    if not can_use_triton:
+        from ..model.mhc import swiglu7_pair
+
+        gu = grouped_int8_gemm(
+            a_i8,
+            x_scale,
+            w13_s8,
+            w13_eff_scale,
+            gather_ids,
+            expert_offsets,
+            rem_centre=rem_centre,
+            sum_a=sum_a,
+            w_raw_eff_scale=w_raw_eff_scale,
+            out_dtype=torch.float32,
+            t_total=t_total,
+        )
+        g_part, u_part = gu.chunk(2, dim=-1)
+        return swiglu7_pair(
+            g_part, u_part, alpha=swiglu_alpha, limit=swiglu_limit, bias=swiglu_bias
+        ).to(out_dtype)
+
+    a_i8 = a_i8.contiguous()
+    x_scale = x_scale.contiguous()
+    w13_s8 = w13_s8.contiguous()
+    w13_eff_scale = w13_eff_scale.contiguous()
+    expert_offsets = expert_offsets.contiguous()
+    if gather_ids is not None:
+        gather_ids = gather_ids.contiguous()
+
+    with torch.cuda.device(a_i8.device):
+        out = torch.empty((t_total, d_expert), device=a_i8.device, dtype=out_dtype)
+        block_m, block_n, block_k = 64, 32, 64
+        counts = expert_offsets.diff()
+        tiles_per_expert = (counts + block_m - 1) // block_m
+        cu_tiles = torch.zeros(num_experts + 1, device=a_i8.device, dtype=torch.int32)
+        cu_tiles[1:] = torch.cumsum(tiles_per_expert, dim=0, dtype=torch.int32)
+        max_m_tiles = (t_total + block_m - 1) // block_m + num_experts
+        log2_e = 9 if num_experts <= 512 else max(1, math.ceil(math.log2(num_experts + 1)))
+        grid = (max_m_tiles, triton.cdiv(d_expert, block_n))
+
+        _grouped_int8_gemm_swiglu7_kernel[grid](
+            a_i8,
+            x_scale,
+            w13_s8,
+            w13_eff_scale,
+            out,
+            gather_ids if gather_ids is not None else expert_offsets,
+            expert_offsets,
+            cu_tiles,
+            a_i8.stride(0),
+            a_i8.stride(1),
+            w13_s8.stride(0),
+            w13_s8.stride(1),
+            w13_s8.stride(2),
+            w13_eff_scale.stride(0),
+            w13_eff_scale.stride(1),
+            out.stride(0),
+            out.stride(1),
+            d_expert,
+            k_in,
+            num_experts,
+            float(swiglu_alpha),
+            float(swiglu_limit),
+            float(swiglu_bias),
             HAS_GATHER=gather_ids is not None,
             LOG2_EXPERTS=log2_e,
             BLOCK_M=block_m,

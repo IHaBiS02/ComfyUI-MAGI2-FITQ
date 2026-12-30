@@ -52,6 +52,27 @@ class TestCudaParityOptional(unittest.TestCase):
             ).cpu()
         self.assertTrue(torch.allclose(y_cpu, y_triton, atol=1e-3, rtol=1e-3))
 
+        # Verify fused Triton INT8 GEMM + SwiGLU7 matches exact unfused FP32 GEMM + swiglu7_pair!
+        from magi2_fitq.kernels.triton_grouped_int8 import grouped_int8_gemm_swiglu7
+        from magi2_fitq.model.mhc import swiglu7_pair
+
+        g_ref, u_ref = y_cpu.chunk(2, dim=-1)
+        hid_ref = swiglu7_pair(g_ref, u_ref, alpha=1.702, limit=7.0, bias=1.0).to(torch.bfloat16)
+        with patch.object(tgi_mod, "grouped_int8_gemm", side_effect=AssertionError("Fused SwiGLU7 fallback triggered")):
+            hid_fused = grouped_int8_gemm_swiglu7(
+                a_i8.to(dev),
+                a_scale.to(dev),
+                w_s8.to(dev),
+                w_eff.to(dev),
+                gather.to(dev),
+                offsets.to(dev),
+                swiglu_alpha=1.702,
+                swiglu_limit=7.0,
+                swiglu_bias=1.0,
+                out_dtype=torch.bfloat16,
+            ).cpu()
+        self.assertTrue(torch.allclose(hid_ref.float(), hid_fused.float(), atol=2e-2, rtol=2e-2))
+
     def test_async_double_buffered_bank_executes_async_path_and_matches_single_slot(self):
         torch.manual_seed(1)
         dev = torch.device("cuda", torch.cuda.current_device())

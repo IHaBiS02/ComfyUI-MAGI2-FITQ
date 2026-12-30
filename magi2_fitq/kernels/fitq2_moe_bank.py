@@ -14,10 +14,18 @@ import torch
 
 from ..fitq_interop import FitqInterop, get_fitq_interop
 from ..model.mhc import swiglu7_pair
-from .triton_grouped_int8 import grouped_int8_gemm, route_head_tokens, will_use_triton_grouped_int8
+from .triton_grouped_int8 import (
+    grouped_int8_gemm,
+    grouped_int8_gemm_swiglu7,
+    route_head_tokens,
+    will_use_triton_grouped_int8,
+)
 
 _DECODE_STREAMS_LOCK = threading.Lock()
 _DECODE_STREAMS: dict[int, torch.cuda.Stream] = {}
+_D2H_STREAMS: dict[int, torch.cuda.Stream] = {}
+_PIN_POOL_LOCK = threading.Lock()
+_PIN_POOL: dict[str, torch.Tensor] = {}
 
 
 def _get_decode_stream(device: torch.device) -> torch.cuda.Stream:
@@ -28,6 +36,34 @@ def _get_decode_stream(device: torch.device) -> torch.cuda.Stream:
             stream = torch.cuda.Stream(device=device)
             _DECODE_STREAMS[dev_idx] = stream
         return stream
+
+
+def _get_d2h_stream(device: torch.device) -> torch.cuda.Stream:
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    with _DECODE_STREAMS_LOCK:
+        stream = _D2H_STREAMS.get(dev_idx)
+        if stream is None:
+            stream = torch.cuda.Stream(device=device)
+            _D2H_STREAMS[dev_idx] = stream
+        return stream
+
+
+def _get_pinned_view(slot_name: str, shape: tuple[int, ...], dtype: torch.dtype) -> Optional[torch.Tensor]:
+    """Return a reusable pinned CPU tensor view of `(shape, dtype)`, growing only as needed (None if pinning fails)."""
+    nbytes = int(dtype.itemsize)
+    for d in shape:
+        nbytes *= int(d)
+    if nbytes <= 0:
+        return None
+    with _PIN_POOL_LOCK:
+        buf = _PIN_POOL.get(slot_name)
+        if buf is None or buf.numel() < nbytes:
+            try:
+                buf = torch.empty((nbytes,), dtype=torch.uint8, pin_memory=True)
+            except RuntimeError:
+                return None
+            _PIN_POOL[slot_name] = buf
+        return buf[:nbytes].view(dtype).view(shape)
 
 
 @dataclass
@@ -233,16 +269,28 @@ def execute_fitq2_head(
 
     # Estimated simultaneous live eager activation temporaries per routed row
     # (excluding sequence-dependent `out [S, D]` and decoded weight banks):
-    # gate_up FP32 (2*I*4) + eager SwiGLU7 intermediates (~6*I*4) + hidden BF16 (I*2) + a2 INT8 (I*1) + y_sorted FP32 (D*4)
-    # plus eager GEMM fallback FP32 activation/scaling overhead whenever Triton is ineligible (CPU, non-SM80, or rem_centre != 0).
-    uses_triton_w13 = will_use_triton_grouped_int8(x_h.device, rem_centre=rc13, n_out=2 * d_expert, k_in=d_head)
+    # - Fused Triton w13+SwiGLU7 (no LoRA on w13): skips FP32 gate_up + 6 eager SwiGLU7 buffers!
+    #   Only hidden BF16 (I*2) + a2 INT8 (I*1) + y_sorted FP32 (D*4) stay live (~9x smaller chunks!).
+    # - Unfused path (LoRA on w13 or non-Triton fallback): gate_up FP32 (2*I*4) + eager SwiGLU7 (~6*I*4) + hidden + a2 + y_sorted.
+    has_lora_w13_check = bool(head_lora is not None and getattr(head_lora, "has_w13", False))
+    uses_fused_w13_swiglu = (
+        not has_lora_w13_check
+        and x_h.is_cuda
+        and will_use_triton_grouped_int8(x_h.device, rem_centre=rc13, n_out=d_expert, k_in=d_head)
+    )
+    uses_triton_w13 = uses_fused_w13_swiglu or will_use_triton_grouped_int8(
+        x_h.device, rem_centre=rc13, n_out=2 * d_expert, k_in=d_head
+    )
     uses_triton_w2 = will_use_triton_grouped_int8(x_h.device, rem_centre=rc2, n_out=d_head, k_in=d_expert)
     fallback_extra = 0
     if not uses_triton_w13:
         fallback_extra += (d_head + 2 * d_expert) * 4
     if not uses_triton_w2:
         fallback_extra += (d_expert + d_head) * 4
-    bytes_per_routed_row = (8 * d_expert * 4) + (d_expert * 3) + (d_head * 4) + fallback_extra
+    if uses_fused_w13_swiglu:
+        bytes_per_routed_row = (d_expert * 3) + (d_head * 4) + fallback_extra
+    else:
+        bytes_per_routed_row = (8 * d_expert * 4) + (d_expert * 3) + (d_head * 4) + fallback_extra
     bytes_per_token = max(1, top_k * bytes_per_routed_row)
     if max_activation_bytes is None:
         if x_h.is_cuda:
@@ -298,29 +346,48 @@ def execute_fitq2_head(
             a13_i8, x13_scale, sum_a13 = _quantize_act_head(
                 xc, head_weights.w13_sign_in, head_weights.rot_in_w13, interop
             )
-            gate_up = grouped_int8_gemm(
-                a13_i8,
-                x13_scale,
-                w13_s8,
-                eff13,
-                gather_ids,
-                offsets,
-                rem_centre=rc13,
-                sum_a=sum_a13,
-                w_raw_eff_scale=raw_eff13,
-                out_dtype=torch.float32,
-                t_total=routed_total,
-            )
-            del a13_i8, x13_scale, sum_a13
             off_list = offsets.tolist() if (has_lora_w13 or has_lora_w2) else None
-            if has_lora_w13:
-                assert hl_dev is not None and off_list is not None
-                hl_dev.apply_w13_inplace(gate_up, xc, gather_ids, off_list)
-            g_part, u_part = gate_up.chunk(2, dim=-1)
-            hidden = swiglu7_pair(
-                g_part, u_part, alpha=swiglu_alpha, limit=swiglu_limit, bias=swiglu_bias
-            ).to(x_h.dtype)
-            del gate_up, g_part, u_part
+            if uses_fused_w13_swiglu:
+                hidden = grouped_int8_gemm_swiglu7(
+                    a13_i8,
+                    x13_scale,
+                    w13_s8,
+                    eff13,
+                    gather_ids,
+                    offsets,
+                    swiglu_alpha=swiglu_alpha,
+                    swiglu_limit=swiglu_limit,
+                    swiglu_bias=swiglu_bias,
+                    rem_centre=rc13,
+                    sum_a=sum_a13,
+                    w_raw_eff_scale=raw_eff13,
+                    out_dtype=x_h.dtype,
+                    t_total=routed_total,
+                )
+                del a13_i8, x13_scale, sum_a13
+            else:
+                gate_up = grouped_int8_gemm(
+                    a13_i8,
+                    x13_scale,
+                    w13_s8,
+                    eff13,
+                    gather_ids,
+                    offsets,
+                    rem_centre=rc13,
+                    sum_a=sum_a13,
+                    w_raw_eff_scale=raw_eff13,
+                    out_dtype=torch.float32,
+                    t_total=routed_total,
+                )
+                del a13_i8, x13_scale, sum_a13
+                if has_lora_w13:
+                    assert hl_dev is not None and off_list is not None
+                    hl_dev.apply_w13_inplace(gate_up, xc, gather_ids, off_list)
+                g_part, u_part = gate_up.chunk(2, dim=-1)
+                hidden = swiglu7_pair(
+                    g_part, u_part, alpha=swiglu_alpha, limit=swiglu_limit, bias=swiglu_bias
+                ).to(x_h.dtype)
+                del gate_up, g_part, u_part
 
             a2_i8, x2_scale, sum_a2 = _quantize_act_head(
                 hidden, head_weights.w2_sign_in, head_weights.rot_in_w2, interop
@@ -525,6 +592,7 @@ class FITQMHLMoEBank:
         eb = None if expert_bias_cpu is None else expert_bias_cpu.detach().view(num_heads, e_cnt)
 
         use_async = False
+        stage_w2 = False
         if (
             self.head_buffer_slots >= 2
             and exec_device.type == "cuda"
@@ -557,8 +625,10 @@ class FITQMHLMoEBank:
                             + (384 << 20)
                         )
                         use_async = eff_free_vram >= est_2slot
+                        stage_w2 = use_async and (eff_free_vram >= est_2slot + w2_dec_b)
                     except RuntimeError:
                         use_async = False
+                        stage_w2 = False
 
         with torch.inference_mode(False), torch.no_grad():
             if not use_async:
@@ -603,34 +673,77 @@ class FITQMHLMoEBank:
             with torch.cuda.device(exec_device):
                 compute_stream = torch.cuda.current_stream(exec_device)
                 dec_stream = _get_decode_stream(exec_device)
+                d2h_stream = _get_d2h_stream(exec_device)
                 ev_in = torch.cuda.Event()
                 ev_in.record(compute_stream)
                 dec_stream.wait_event(ev_in)
 
+                xh_pins = [
+                    _get_pinned_view(f"moe_xh_{slot}", (s_len, d_head), x_heads_cpu.dtype)
+                    for slot in range(2)
+                ]
+                yh_pins = [
+                    _get_pinned_view(f"moe_yh_{slot}", (s_len, d_head), x_heads_cpu.dtype)
+                    for slot in range(2)
+                ]
+                use_async_d2h = yh_pins[0] is not None and yh_pins[1] is not None
+                xh_ev_done: list[Optional[torch.cuda.Event]] = [None, None]
+                pending_d2h: list[Optional[tuple[int, torch.cuda.Event]]] = [None, None]
+
+                def _drain_d2h_slot(slot_i: int) -> None:
+                    pend = pending_d2h[slot_i]
+                    if pend is not None:
+                        prev_h, ev_d = pend
+                        ev_d.synchronize()
+                        pin_buf = yh_pins[slot_i]
+                        assert pin_buf is not None
+                        x_heads_cpu[:, prev_h].copy_(pin_buf)
+                        pending_d2h[slot_i] = None
+
                 def _stage_head_cpu_io(h_idx: int):
+                    slot_x = h_idx & 1
                     hw = self.heads[h_idx]
-                    xh_contig = x_heads_cpu[:, h_idx].contiguous()
+                    x_pin = xh_pins[slot_x]
+                    if x_pin is not None:
+                        if xh_ev_done[slot_x] is not None:
+                            xh_ev_done[slot_x].synchronize()
+                            xh_ev_done[slot_x] = None
+                        x_pin.copy_(x_heads_cpu[:, h_idx])
+                        xh_src = x_pin
+                    else:
+                        xh_src = x_heads_cpu[:, h_idx].contiguous()
                     with torch.cuda.stream(dec_stream):
                         if hw.w13_streams.device == exec_device:
                             hw_dev = hw
                             hw_dev.record_stream(dec_stream)
                         else:
                             hw_dev = hw.to(exec_device, non_blocking=True)
-                        xh_dev = xh_contig.to(device=exec_device, non_blocking=True)
+                        xh_dev = xh_src.to(device=exec_device, non_blocking=True)
+                        if x_pin is not None:
+                            ev_xh = torch.cuda.Event()
+                            ev_xh.record(dec_stream)
+                            xh_ev_done[slot_x] = ev_xh
                         rwh_dev = rw[h_idx].to(device=exec_device, non_blocking=True)
                         ebh_dev = None if eb is None else eb[h_idx].to(device=exec_device, non_blocking=True)
                         n_w13 = hw_dev.w13_s_row.shape[1]
                         pre_w13 = _decode_bank_s8_centered(
                             hw_dev.code_w13, hw_dev.w13_streams, n_w13, d_head, self.interop
                         )
+                        pre_w2 = (
+                            _decode_bank_s8_centered(
+                                hw_dev.code_w2, hw_dev.w2_streams, d_head, n_w13 // 2, self.interop
+                            )
+                            if stage_w2
+                            else None
+                        )
                         ev = torch.cuda.Event()
                         ev.record(dec_stream)
-                    return hw_dev, xh_dev, rwh_dev, ebh_dev, pre_w13, ev
+                    return hw_dev, xh_dev, rwh_dev, ebh_dev, pre_w13, pre_w2, ev
 
                 staged = _stage_head_cpu_io(0)
                 try:
                     for h in range(num_heads):
-                        hw_dev, xh_dev, rwh_dev, ebh_dev, pre_w13, ev = staged
+                        hw_dev, xh_dev, rwh_dev, ebh_dev, pre_w13, pre_w2, ev = staged
                         staged = None
                         compute_stream.wait_event(ev)
                         hw_dev.record_stream(compute_stream)
@@ -639,6 +752,8 @@ class FITQMHLMoEBank:
                         if ebh_dev is not None:
                             ebh_dev.record_stream(compute_stream)
                         pre_w13[0].record_stream(compute_stream)
+                        if pre_w2 is not None:
+                            pre_w2[0].record_stream(compute_stream)
                         if h + 1 < num_heads:
                             staged = _stage_head_cpu_io(h + 1)
                         yh_dev = execute_fitq2_head(
@@ -657,13 +772,39 @@ class FITQMHLMoEBank:
                             max_activation_bytes=int(max_activation_bytes),
                             interop=self.interop,
                             predecoded_w13=pre_w13,
+                            predecoded_w2=pre_w2,
                             head_lora=None if head_loras is None else head_loras.get(h),
                         )
-                        x_heads_cpu[:, h].copy_(yh_dev.to(device="cpu", dtype=x_heads_cpu.dtype))
-                        del yh_dev, xh_dev, rwh_dev, ebh_dev, hw_dev, pre_w13
+                        if use_async_d2h:
+                            slot_y = h & 1
+                            _drain_d2h_slot(slot_y)
+                            ev_comp = torch.cuda.Event()
+                            ev_comp.record(compute_stream)
+                            with torch.cuda.stream(d2h_stream):
+                                d2h_stream.wait_event(ev_comp)
+                                yh_dev.record_stream(d2h_stream)
+                                pin_out = yh_pins[slot_y]
+                                assert pin_out is not None
+                                pin_out.copy_(yh_dev, non_blocking=True)
+                                ev_d = torch.cuda.Event()
+                                ev_d.record(d2h_stream)
+                            pending_d2h[slot_y] = (h, ev_d)
+                            # Opportunistically drain the other slot if already finished while GPU runs h+1
+                            other_slot = slot_y ^ 1
+                            if pending_d2h[other_slot] is not None and pending_d2h[other_slot][1].query():
+                                _drain_d2h_slot(other_slot)
+                        else:
+                            x_heads_cpu[:, h].copy_(yh_dev.to(device="cpu", dtype=x_heads_cpu.dtype))
+                        del yh_dev, xh_dev, rwh_dev, ebh_dev, hw_dev, pre_w13, pre_w2
+                    for slot_i in range(2):
+                        _drain_d2h_slot(slot_i)
                 finally:
                     if staged is not None:
                         compute_stream.wait_event(staged[-1])
                         staged = None
+                    for ev_xh in xh_ev_done:
+                        if ev_xh is not None:
+                            ev_xh.synchronize()
                     compute_stream.wait_stream(dec_stream)
+                    d2h_stream.synchronize()
         return x_heads_cpu

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from typing import Optional
 
 import torch
@@ -13,6 +14,26 @@ import torch.nn.functional as F
 
 from ..config import Magi2MHCConfig, SwigluLayout
 from ..loader.lora import get_active_lora_stack
+
+_MHC_PIN_LOCK = threading.Lock()
+_MHC_PIN_POOL: dict[str, torch.Tensor] = {}
+
+
+def _get_mhc_pinned(slot_name: str, shape: tuple[int, ...], dtype: torch.dtype) -> Optional[torch.Tensor]:
+    nbytes = int(dtype.itemsize)
+    for d in shape:
+        nbytes *= int(d)
+    if nbytes <= 0:
+        return None
+    with _MHC_PIN_LOCK:
+        buf = _MHC_PIN_POOL.get(slot_name)
+        if buf is None or buf.numel() < nbytes:
+            try:
+                buf = torch.empty((nbytes,), dtype=torch.uint8, pin_memory=True)
+            except RuntimeError:
+                return None
+            _MHC_PIN_POOL[slot_name] = buf
+        return buf[:nbytes].view(dtype).view(shape)
 
 VIDEO, AUDIO, TEXT = 0, 1, 2
 NUM_MODALITY = 3
@@ -405,16 +426,28 @@ class FlagshipHyperConnection(nn.Module):
                 bias_f = self.bias.float()
             proj_dt = self.proj.weight.dtype
 
+            use_pin = move and run_dev.type == "cuda"
             for t0 in range(0, t, step):
                 t1 = min(t0 + step, t)
-                s_blk = s[t0:t1].to(device=run_dev) if move else s[t0:t1]
-                blk_sizes = _slice_modality_sizes(ctx.sizes, t0, t1) if self.proj.num_modality > 1 else [t1 - t0]
+                cur_n = t1 - t0
+                if use_pin:
+                    s_pin = _get_mhc_pinned("mhc_s", (cur_n, n, c), s.dtype)
+                    if s_pin is not None:
+                        s_pin.copy_(s[t0:t1])
+                        s_blk = s_pin.to(device=run_dev, non_blocking=True)
+                    else:
+                        s_blk = s[t0:t1].to(device=run_dev)
+                elif move:
+                    s_blk = s[t0:t1].to(device=run_dev)
+                else:
+                    s_blk = s[t0:t1]
+                blk_sizes = _slice_modality_sizes(ctx.sizes, t0, t1) if self.proj.num_modality > 1 else [cur_n]
                 x = rms_norm(s_blk.flatten(1), None, [], 1e-6, torch.float32)
                 h = self.proj(x.to(proj_dt), blk_sizes).float() + bias_f
                 del x
                 pre, post, res = h.split([n, n, n * n], dim=-1)
                 m = sinkhorn_knopp_from_logits(
-                    res.view(t1 - t0, n, n),
+                    res.view(cur_n, n, n),
                     num_iters=self.sinkhorn_iters,
                     eps=self.sinkhorn_eps,
                     use_row_softmax_init=True,
@@ -423,9 +456,16 @@ class FlagshipHyperConnection(nn.Module):
                 h_res_b = m.to(s.dtype)
                 mixed_b = torch.einsum("tn,tnc->tc", torch.sigmoid(pre).to(s.dtype).float(), s_blk.float()).to(s.dtype)
                 if move:
-                    h_post[t0:t1].copy_(h_post_b.to(device=s.device))
-                    h_res[t0:t1].copy_(h_res_b.to(device=s.device))
-                    mixed[t0:t1].copy_(mixed_b.to(device=s.device))
+                    mix_pin = _get_mhc_pinned("mhc_mix", (cur_n, c), s.dtype) if use_pin else None
+                    if mix_pin is not None:
+                        mix_pin.copy_(mixed_b, non_blocking=True)
+                        h_post[t0:t1].copy_(h_post_b.to(device=s.device))
+                        h_res[t0:t1].copy_(h_res_b.to(device=s.device))
+                        mixed[t0:t1].copy_(mix_pin)
+                    else:
+                        h_post[t0:t1].copy_(h_post_b.to(device=s.device))
+                        h_res[t0:t1].copy_(h_res_b.to(device=s.device))
+                        mixed[t0:t1].copy_(mixed_b.to(device=s.device))
                 else:
                     h_post[t0:t1] = h_post_b
                     h_res[t0:t1] = h_res_b
@@ -462,23 +502,39 @@ class FlagshipHyperConnection(nn.Module):
         exec_device: Optional[torch.device] = None,
     ) -> torch.Tensor:
         """Overwrite `s [T, n, c]` in-place in bounded chunks (optionally accelerated chunk-by-chunk on `exec_device`)."""
-        t = int(s.shape[0])
+        t, n, c = int(s.shape[0]), int(s.shape[1]), int(s.shape[2])
         run_dev = s.device if exec_device is None else torch.device(exec_device)
         move = run_dev != s.device
+        use_pin = move and run_dev.type == "cuda"
         for t0 in range(0, t, chunk_rows):
             t1 = min(t0 + chunk_rows, t)
+            cur_n = t1 - t0
             if move:
-                s_b = s[t0:t1].to(device=run_dev)
+                s_pin = _get_mhc_pinned("mhc_s", (cur_n, n, c), s.dtype) if use_pin else None
+                out_pin = _get_mhc_pinned("mhc_out", (cur_n, c), out.dtype) if use_pin else None
+                if s_pin is not None:
+                    s_pin.copy_(s[t0:t1])
+                    s_b = s_pin.to(device=run_dev, non_blocking=True)
+                else:
+                    s_b = s[t0:t1].to(device=run_dev)
                 hr_b = h_res[t0:t1].to(device=run_dev)
                 res_f = torch.einsum("tij,tjc->tic", hr_b.float(), s_b.float())
                 del s_b, hr_b
                 hp_b = h_post[t0:t1].to(device=run_dev)
-                out_b = out[t0:t1].to(device=run_dev)
+                if out_pin is not None:
+                    out_pin.copy_(out[t0:t1])
+                    out_b = out_pin.to(device=run_dev, non_blocking=True)
+                else:
+                    out_b = out[t0:t1].to(device=run_dev)
                 res_f.add_(torch.einsum("tn,tc->tnc", hp_b.float(), out_b.float()))
                 del hp_b, out_b
                 updated = res_f.to(s.dtype)
                 del res_f
-                s[t0:t1].copy_(updated.to(device=s.device))
+                if s_pin is not None:
+                    s_pin.copy_(updated, non_blocking=False)
+                    s[t0:t1].copy_(s_pin)
+                else:
+                    s[t0:t1].copy_(updated.to(device=s.device))
                 del updated
             else:
                 spread = torch.einsum("tn,tc->tnc", h_post[t0:t1].float(), out[t0:t1].float())
