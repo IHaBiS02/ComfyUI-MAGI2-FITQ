@@ -633,6 +633,48 @@ class TestMagi2FitqLoRA(unittest.TestCase):
                 h_layer.close()
                 h_act.close()
 
+    def test_batched_3d_per_modality_lora_exact_parity(self) -> None:
+        """Verify 3D batched per-modality LoRA (`[3, r, in]`, `[3, out, r]` as in LatentFlow DMD2) matches explicit weight merge."""
+        torch.manual_seed(303)
+        cfg = _tiny_moe_config(variant="flagship", swiglu_layout="chunked")
+        model = Magi2Transformer(cfg, allocate_dense_experts=True, dtype=torch.float32).eval()
+        r = 4
+        # `modality_gate_up_proj`: num_modality=3, in=32, out=32 (2 * specific=16)
+        a_gu = torch.randn(3, r, 32) * 0.1
+        b_gu = torch.randn(3, 32, r) * 0.1
+        # `modality_down_proj`: num_modality=3, in=16, out=32
+        a_dn = torch.randn(3, r, 16) * 0.1
+        b_dn = torch.randn(3, 32, r) * 0.1
+
+        sd = {
+            "block.layers.1.mlp.modality_gate_up_proj.lora_A": a_gu,
+            "block.layers.1.mlp.modality_gate_up_proj.lora_B": b_gu,
+            "block.layers.1.mlp.modality_down_proj.lora_A": a_dn,
+            "block.layers.1.mlp.modality_down_proj.lora_B": b_dn,
+        }
+        stack = load_magi2_lora_state_dict(
+            sd, cfg, strength_model=0.75, metadata={"lora_alpha": str(r)}, strict_keys=True
+        )
+        self.assertEqual(stack.sources[0].matched_linear_adapters, 2)
+        self.assertEqual(len(stack.get_linear("block.layers.1.mlp.modality_gate_up_proj") or ()), 3)
+
+        x, text, coords, mod, tf, valid = _make_sample_inputs(cfg, seed=77, dtype=torch.float32)
+        with torch.no_grad():
+            with activate_lora_stack(stack):
+                y_runtime = model(x, text, coords, mod, tf, valid)
+
+            # Merge exact deltas into model weights and compare!
+            merged = copy.deepcopy(model)
+            scale = 0.75
+            gu_w = merged.block.layers[1].mlp.modality_gate_up_proj.weight.data.view(3, 32, 32)
+            dn_w = merged.block.layers[1].mlp.modality_down_proj.weight.data.view(3, 32, 16)
+            for m in range(3):
+                gu_w[m] += scale * (b_gu[m] @ a_gu[m])
+                dn_w[m] += scale * (b_dn[m] @ a_dn[m])
+            y_merged = merged(x, text, coords, mod, tf, valid)
+
+        self.assertLess((y_runtime - y_merged).abs().max().item(), 1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

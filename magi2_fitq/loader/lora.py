@@ -846,6 +846,34 @@ def load_magi2_lora_state_dict(
         # 2. Match core / adapter / dense / MoE-wrapper linear targets
         spec = linear_specs.get(lookup_base)
         if spec is not None:
+            if mod_idx is None and spec.num_modality > 1 and a_t.ndim == 3 and b_t.ndim == 3:
+                # Community 3D batched per-modality LoRA format (e.g. LatentFlow DMD2:
+                # `[num_modality, rank, in_features]` and `[num_modality, out_features, rank]`).
+                rank = _validate_3d_lora_pair(
+                    raw_base,
+                    a_t,
+                    b_t,
+                    expected_batch=spec.num_modality,
+                    expected_in=spec.in_features,
+                    expected_out=spec.out_features,
+                )
+                alpha_val = _resolve_alpha(alpha_t, rank, meta)
+                eff_scale = sm * (alpha_val / float(rank))
+                if eff_scale != 0.0:
+                    for m_i in range(spec.num_modality):
+                        linear_map[spec.canonical_path].append(
+                            LoRALinearAdapter(
+                                lora_a=a_t[m_i].contiguous(),
+                                lora_b=b_t[m_i].contiguous(),
+                                scale=eff_scale,
+                                out_slice=spec.out_slice,
+                                modality_idx=m_i,
+                                stacked_modalities=1,
+                            )
+                        )
+                matched_linear += 1
+                continue
+
             if mod_idx is not None:
                 if spec.num_modality <= 1 or mod_idx < 0 or mod_idx >= spec.num_modality:
                     raise ValueError(
