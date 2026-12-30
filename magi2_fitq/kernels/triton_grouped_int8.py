@@ -4,8 +4,13 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import math
-from typing import Literal, Optional
+import os
+from pathlib import Path
+import threading
+from typing import Callable, Literal, Optional
 
 import torch
 import torch.nn.functional as F
@@ -19,6 +24,229 @@ except Exception:
     triton = None
     tl = None
     _HAS_TRITON = False
+
+TileConfig = tuple[int, int, int, int, int]  # (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages)
+
+LEGACY_GEMM_CONFIG: TileConfig = (64, 64, 64, 4, 2)
+LEGACY_FUSED_SWIGLU_CONFIG: TileConfig = (64, 32, 64, 4, 2)
+
+HIGH_VRAM_GEMM_CONFIGS: tuple[TileConfig, ...] = (
+    (32, 64, 64, 4, 2),
+    (32, 128, 64, 4, 3),
+    (64, 64, 64, 4, 2),
+    (64, 128, 64, 4, 3),
+    (128, 64, 64, 4, 3),
+    (128, 128, 64, 8, 3),
+    (128, 128, 128, 8, 3),
+)
+
+HIGH_VRAM_FUSED_SWIGLU_CONFIGS: tuple[TileConfig, ...] = (
+    (32, 32, 64, 4, 2),
+    (64, 32, 64, 4, 2),
+    (64, 64, 64, 4, 3),
+    (64, 64, 64, 8, 3),
+    (128, 32, 64, 8, 3),
+    (128, 64, 64, 8, 3),
+)
+
+_AUTOTUNE_LOCK = threading.Lock()
+_AUTOTUNE_CACHE: dict[str, TileConfig] = {}
+_AUTOTUNE_CACHE_LOADED: bool = False
+_AUTOTUNE_STATS: dict[str, int] = {"tune_runs": 0, "cache_hits": 0, "candidates_tested": 0, "fallbacks": 0}
+
+
+def get_autotune_stats() -> dict[str, int]:
+    with _AUTOTUNE_LOCK:
+        return dict(_AUTOTUNE_STATS)
+
+
+def reset_autotune_stats() -> None:
+    with _AUTOTUNE_LOCK:
+        for k in _AUTOTUNE_STATS:
+            _AUTOTUNE_STATS[k] = 0
+
+
+def _autotune_cache_path() -> Path:
+    custom = os.environ.get("MAGI2_AUTOTUNE_CACHE", "").strip()
+    if custom:
+        return Path(custom)
+    return Path.home() / ".cache/magi2_fitq/triton_autotune_v1.json"
+
+
+def _load_autotune_cache_locked() -> None:
+    global _AUTOTUNE_CACHE_LOADED
+    if _AUTOTUNE_CACHE_LOADED:
+        return
+    _AUTOTUNE_CACHE_LOADED = True
+    for p in (_autotune_cache_path(), Path("/tmp/magi2_fitq_triton_autotune_v1.json")):
+        try:
+            if p.is_file():
+                doc = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(doc, dict):
+                    for k, v in doc.items():
+                        if isinstance(v, list) and len(v) == 5 and all(isinstance(x, int) for x in v):
+                            _AUTOTUNE_CACHE[str(k)] = (v[0], v[1], v[2], v[3], v[4])
+                    return
+        except Exception:
+            continue
+
+
+def _save_autotune_cache_locked() -> None:
+    payload = json.dumps({k: list(v) for k, v in _AUTOTUNE_CACHE.items()}, indent=2, sort_keys=True)
+    for p in (_autotune_cache_path(), Path("/tmp/magi2_fitq_triton_autotune_v1.json")):
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(f".tmp.{os.getpid()}")
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, p)
+            return
+        except OSError:
+            continue
+
+
+def _routed_rows_bucket(t_total: int, num_experts: int) -> str:
+    avg = float(t_total) / float(max(1, num_experts))
+    if avg <= 16.0:
+        return "le16"
+    if avg <= 64.0:
+        return "le64"
+    if avg <= 256.0:
+        return "le256"
+    if avg <= 1024.0:
+        return "le1024"
+    return "gt1024"
+
+
+def _make_autotune_key(
+    device: torch.device,
+    proj_kind: str,
+    n_out: int,
+    k_in: int,
+    num_experts: int,
+    has_gather: bool,
+    out_dtype: torch.dtype,
+    t_total: int,
+) -> str:
+    gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"
+    cc = torch.cuda.get_device_capability(device) if device.type == "cuda" else (0, 0)
+    triton_ver = getattr(triton, "__version__", "none") if _HAS_TRITON else "none"
+    bucket = _routed_rows_bucket(t_total, num_experts)
+    return "|".join(
+        [
+            gpu_name,
+            f"sm{cc[0]}{cc[1]}",
+            f"triton={triton_ver}",
+            f"torch={torch.__version__}",
+            proj_kind,
+            f"N={n_out}",
+            f"K={k_in}",
+            f"E={num_experts}",
+            f"g={int(has_gather)}",
+            str(out_dtype),
+            bucket,
+        ]
+    )
+
+
+def _build_tile_metadata(
+    counts: torch.Tensor,
+    block_m: int,
+    t_total: int,
+    num_experts: int,
+    n_out: int,
+    block_n: int,
+) -> tuple[torch.Tensor, tuple[int, int]]:
+    """Build exact `(cu_tiles, grid)` for a given `block_m` & `block_n` (prevents BLOCK_M tile mismatch!)."""
+    tiles_per_expert = (counts + block_m - 1) // block_m
+    cu_tiles = torch.zeros(num_experts + 1, device=counts.device, dtype=torch.int32)
+    cu_tiles[1:] = torch.cumsum(tiles_per_expert, dim=0, dtype=torch.int32)
+    max_m_tiles = (t_total + block_m - 1) // block_m + num_experts
+    n_tiles = (n_out + block_n - 1) // block_n
+    return cu_tiles, (int(max_m_tiles), int(n_tiles))
+
+
+def _select_or_autotune_tile_config(
+    *,
+    device: torch.device,
+    autotune: bool,
+    proj_kind: str,
+    legacy_cfg: TileConfig,
+    candidates: tuple[TileConfig, ...],
+    n_out: int,
+    k_in: int,
+    num_experts: int,
+    has_gather: bool,
+    out_dtype: torch.dtype,
+    t_total: int,
+    run_fn: Callable[[TileConfig], torch.Tensor],
+) -> tuple[TileConfig, Optional[torch.Tensor]]:
+    """Select tile config, running verified Python-wrapper autotuning ONLY when `autotune=True`."""
+    if not autotune or device.type != "cuda":
+        return legacy_cfg, None
+    with torch.cuda.device(device):
+        if torch.cuda.is_current_stream_capturing():
+            return legacy_cfg, None
+
+    key = _make_autotune_key(device, proj_kind, n_out, k_in, num_experts, has_gather, out_dtype, t_total)
+    with _AUTOTUNE_LOCK:
+        _load_autotune_cache_locked()
+        cached = _AUTOTUNE_CACHE.get(key)
+        if cached is not None:
+            _AUTOTUNE_STATS["cache_hits"] += 1
+            return cached, None
+
+    # Benchmark baseline `legacy_cfg` FIRST so we have exact reference output & latency floor!
+    with torch.cuda.device(device):
+        def _measure(cfg: TileConfig) -> tuple[float, torch.Tensor]:
+            out_w = run_fn(cfg)
+            torch.cuda.synchronize(device)
+            times: list[float] = []
+            for _ in range(3):
+                ev0 = torch.cuda.Event(enable_timing=True)
+                ev1 = torch.cuda.Event(enable_timing=True)
+                ev0.record()
+                _ = run_fn(cfg)
+                ev1.record()
+                torch.cuda.synchronize(device)
+                times.append(float(ev0.elapsed_time(ev1)))
+            times.sort()
+            return times[len(times) // 2], out_w
+
+        best_cfg = legacy_cfg
+        try:
+            base_ms, ref_out = _measure(legacy_cfg)
+        except Exception as exc:
+            with _AUTOTUNE_LOCK:
+                _AUTOTUNE_STATS["fallbacks"] += 1
+            logging.warning("Triton autotune baseline failed for %s (%s); keeping legacy config", proj_kind, exc)
+            return legacy_cfg, None
+
+        best_ms = base_ms
+        ref_f32 = ref_out.float()
+        tested = 1
+        for cand in candidates:
+            if cand == legacy_cfg:
+                continue
+            tested += 1
+            try:
+                cand_ms, cand_out = _measure(cand)
+                if not bool(torch.isfinite(cand_out).all()):
+                    continue
+                if not torch.allclose(cand_out.float(), ref_f32, atol=5e-2, rtol=5e-2):
+                    continue
+                # Require >=2% measured improvement over current best before replacing legacy
+                if cand_ms < best_ms * 0.98:
+                    best_ms = cand_ms
+                    best_cfg = cand
+            except Exception:
+                continue
+
+    with _AUTOTUNE_LOCK:
+        _AUTOTUNE_CACHE[key] = best_cfg
+        _AUTOTUNE_STATS["tune_runs"] += 1
+        _AUTOTUNE_STATS["candidates_tested"] += tested
+        _save_autotune_cache_locked()
+    return best_cfg, ref_out
 
 
 def route_head_tokens(
@@ -375,6 +603,7 @@ def grouped_int8_gemm(
     w_raw_eff_scale: Optional[torch.Tensor] = None,
     out_dtype: torch.dtype = torch.float32,
     t_total: Optional[int] = None,
+    autotune: bool = False,
 ) -> torch.Tensor:
     """Dispatch Grouped INT8 GEMM to Triton on CUDA (when zero-centre) or exact eager fallback."""
     t_total = int(expert_offsets[-1].item()) if t_total is None else int(t_total)
@@ -420,47 +649,64 @@ def grouped_int8_gemm(
         gather_ids = gather_ids.contiguous()
 
     with torch.cuda.device(a_i8.device):
-        out = torch.empty((t_total, n_out), device=a_i8.device, dtype=out_dtype)
-        block_m, block_n, block_k = 64, 64, 64
         counts = expert_offsets.diff()
-        tiles_per_expert = (counts + block_m - 1) // block_m
-        cu_tiles = torch.zeros(num_experts + 1, device=a_i8.device, dtype=torch.int32)
-        cu_tiles[1:] = torch.cumsum(tiles_per_expert, dim=0, dtype=torch.int32)
-        max_m_tiles = (t_total + block_m - 1) // block_m + num_experts
         # Bucket LOG2_EXPERTS to 9 for all typical expert counts (<=512) so variable-size slices
         # reuse ONE compiled Triton kernel per (device, HAS_GATHER, out_dtype) without JIT races.
         log2_e = 9 if num_experts <= 512 else max(1, math.ceil(math.log2(num_experts + 1)))
-        grid = (max_m_tiles, triton.cdiv(n_out, block_n))
+        has_gather = gather_ids is not None
+        g_ptr = gather_ids if gather_ids is not None else expert_offsets
+        proj_kind = "w13_unfused" if has_gather else "w2"
 
-        _grouped_int8_gemm_kernel[grid](
-            a_i8,
-            x_scale,
-            w_s8,
-            w_eff_scale,
-            out,
-            gather_ids if gather_ids is not None else expert_offsets,
-            expert_offsets,
-            cu_tiles,
-            a_i8.stride(0),
-            a_i8.stride(1),
-            w_s8.stride(0),
-            w_s8.stride(1),
-            w_s8.stride(2),
-            w_eff_scale.stride(0),
-            w_eff_scale.stride(1),
-            out.stride(0),
-            out.stride(1),
-            n_out,
-            k_in,
-            num_experts,
-            HAS_GATHER=gather_ids is not None,
-            LOG2_EXPERTS=log2_e,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            BLOCK_K=block_k,
-            num_stages=2,
-            num_warps=4,
+        def _launch(cfg: TileConfig) -> torch.Tensor:
+            bm, bn, bk, warps, stages = cfg
+            out_buf = torch.empty((t_total, n_out), device=a_i8.device, dtype=out_dtype)
+            cu_tiles, grid = _build_tile_metadata(counts, bm, t_total, num_experts, n_out, bn)
+            _grouped_int8_gemm_kernel[grid](
+                a_i8,
+                x_scale,
+                w_s8,
+                w_eff_scale,
+                out_buf,
+                g_ptr,
+                expert_offsets,
+                cu_tiles,
+                a_i8.stride(0),
+                a_i8.stride(1),
+                w_s8.stride(0),
+                w_s8.stride(1),
+                w_s8.stride(2),
+                w_eff_scale.stride(0),
+                w_eff_scale.stride(1),
+                out_buf.stride(0),
+                out_buf.stride(1),
+                n_out,
+                k_in,
+                num_experts,
+                HAS_GATHER=has_gather,
+                LOG2_EXPERTS=log2_e,
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                BLOCK_K=bk,
+                num_stages=stages,
+                num_warps=warps,
+            )
+            return out_buf
+
+        chosen_cfg, precomputed = _select_or_autotune_tile_config(
+            device=a_i8.device,
+            autotune=bool(autotune),
+            proj_kind=proj_kind,
+            legacy_cfg=LEGACY_GEMM_CONFIG,
+            candidates=HIGH_VRAM_GEMM_CONFIGS,
+            n_out=n_out,
+            k_in=k_in,
+            num_experts=num_experts,
+            has_gather=has_gather,
+            out_dtype=out_dtype,
+            t_total=t_total,
+            run_fn=_launch,
         )
+        out = precomputed if precomputed is not None else _launch(chosen_cfg)
     return out
 
 
@@ -480,6 +726,7 @@ def grouped_int8_gemm_swiglu7(
     w_raw_eff_scale: Optional[torch.Tensor] = None,
     out_dtype: torch.dtype = torch.bfloat16,
     t_total: Optional[int] = None,
+    autotune: bool = False,
 ) -> torch.Tensor:
     """Fused chunked `w13` Grouped INT8 GEMM + SwiGLU7 returning `[T, I]` in `out_dtype`.
 
@@ -540,46 +787,62 @@ def grouped_int8_gemm_swiglu7(
         gather_ids = gather_ids.contiguous()
 
     with torch.cuda.device(a_i8.device):
-        out = torch.empty((t_total, d_expert), device=a_i8.device, dtype=out_dtype)
-        block_m, block_n, block_k = 64, 32, 64
         counts = expert_offsets.diff()
-        tiles_per_expert = (counts + block_m - 1) // block_m
-        cu_tiles = torch.zeros(num_experts + 1, device=a_i8.device, dtype=torch.int32)
-        cu_tiles[1:] = torch.cumsum(tiles_per_expert, dim=0, dtype=torch.int32)
-        max_m_tiles = (t_total + block_m - 1) // block_m + num_experts
         log2_e = 9 if num_experts <= 512 else max(1, math.ceil(math.log2(num_experts + 1)))
-        grid = (max_m_tiles, triton.cdiv(d_expert, block_n))
+        has_gather = gather_ids is not None
+        g_ptr = gather_ids if gather_ids is not None else expert_offsets
 
-        _grouped_int8_gemm_swiglu7_kernel[grid](
-            a_i8,
-            x_scale,
-            w13_s8,
-            w13_eff_scale,
-            out,
-            gather_ids if gather_ids is not None else expert_offsets,
-            expert_offsets,
-            cu_tiles,
-            a_i8.stride(0),
-            a_i8.stride(1),
-            w13_s8.stride(0),
-            w13_s8.stride(1),
-            w13_s8.stride(2),
-            w13_eff_scale.stride(0),
-            w13_eff_scale.stride(1),
-            out.stride(0),
-            out.stride(1),
-            d_expert,
-            k_in,
-            num_experts,
-            float(swiglu_alpha),
-            float(swiglu_limit),
-            float(swiglu_bias),
-            HAS_GATHER=gather_ids is not None,
-            LOG2_EXPERTS=log2_e,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            BLOCK_K=block_k,
-            num_stages=2,
-            num_warps=4,
+        def _launch_fused(cfg: TileConfig) -> torch.Tensor:
+            bm, bn, bk, warps, stages = cfg
+            out_buf = torch.empty((t_total, d_expert), device=a_i8.device, dtype=out_dtype)
+            cu_tiles, grid = _build_tile_metadata(counts, bm, t_total, num_experts, d_expert, bn)
+            _grouped_int8_gemm_swiglu7_kernel[grid](
+                a_i8,
+                x_scale,
+                w13_s8,
+                w13_eff_scale,
+                out_buf,
+                g_ptr,
+                expert_offsets,
+                cu_tiles,
+                a_i8.stride(0),
+                a_i8.stride(1),
+                w13_s8.stride(0),
+                w13_s8.stride(1),
+                w13_s8.stride(2),
+                w13_eff_scale.stride(0),
+                w13_eff_scale.stride(1),
+                out_buf.stride(0),
+                out_buf.stride(1),
+                d_expert,
+                k_in,
+                num_experts,
+                float(swiglu_alpha),
+                float(swiglu_limit),
+                float(swiglu_bias),
+                HAS_GATHER=has_gather,
+                LOG2_EXPERTS=log2_e,
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                BLOCK_K=bk,
+                num_stages=stages,
+                num_warps=warps,
+            )
+            return out_buf
+
+        chosen_cfg, precomputed = _select_or_autotune_tile_config(
+            device=a_i8.device,
+            autotune=bool(autotune),
+            proj_kind="w13_fused_swiglu7",
+            legacy_cfg=LEGACY_FUSED_SWIGLU_CONFIG,
+            candidates=HIGH_VRAM_FUSED_SWIGLU_CONFIGS,
+            n_out=d_expert,
+            k_in=k_in,
+            num_experts=num_experts,
+            has_gather=has_gather,
+            out_dtype=out_dtype,
+            t_total=t_total,
+            run_fn=_launch_fused,
         )
+        out = precomputed if precomputed is not None else _launch_fused(chosen_cfg)
     return out

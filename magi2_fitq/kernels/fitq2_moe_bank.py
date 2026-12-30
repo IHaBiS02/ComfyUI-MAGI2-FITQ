@@ -416,6 +416,7 @@ def execute_fitq2_head(
                     w_raw_eff_scale=raw_eff13,
                     out_dtype=x_h.dtype,
                     t_total=routed_total,
+                    autotune=gemm_autotune,
                 )
                 del a13_i8, x13_scale, sum_a13
             else:
@@ -431,6 +432,7 @@ def execute_fitq2_head(
                     w_raw_eff_scale=raw_eff13,
                     out_dtype=torch.float32,
                     t_total=routed_total,
+                    autotune=gemm_autotune,
                 )
                 del a13_i8, x13_scale, sum_a13
                 if has_lora_w13:
@@ -460,6 +462,7 @@ def execute_fitq2_head(
                 w_raw_eff_scale=raw_eff2,
                 out_dtype=torch.float32,
                 t_total=routed_total,
+                autotune=gemm_autotune,
             )
             del a2_i8, x2_scale, sum_a2
             if has_lora_w2:

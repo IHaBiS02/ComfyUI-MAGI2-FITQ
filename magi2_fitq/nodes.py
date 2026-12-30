@@ -96,7 +96,7 @@ class MAGI2ModelLoader:
                         "tooltip": "Path to a layer-sharded MAGI-2 FITQ 2.0 checkpoint directory OR a single unified .safetensors file.",
                     },
                 ),
-                "load_mode": (["auto", "nvme_streaming", "resident"], {"default": "auto"}),
+                "load_mode": (["auto", "hybrid", "nvme_streaming", "resident"], {"default": "auto"}),
                 "head_buffer_slots": ([2, 1], {"default": 2}),
                 "device": (["auto", "cuda", "cpu"], {"default": "auto"}),
                 "dtype": (["bfloat16", "float16", "float32"], {"default": "bfloat16"}),
@@ -139,6 +139,77 @@ class MAGI2ModelLoader:
                         "tooltip": "Attention kernel backend ('auto' uses SageAttention 2 on SM80+ when installed, else FlashAttention-2 / SDPA).",
                     },
                 ),
+                "performance_mode": (
+                    ["auto", "legacy", "high_vram"],
+                    {
+                        "default": "auto",
+                        "tooltip": "Execution policy ('legacy' forces original low-VRAM path; 'auto' keeps 4-12GB on legacy VRAM and enables High-VRAM optimizations on >=16GB GPUs).",
+                    },
+                ),
+                "gpu_cache_gb": (
+                    "FLOAT",
+                    {
+                        "default": -1.0,
+                        "min": -1.0,
+                        "max": 512.0,
+                        "step": 0.5,
+                        "tooltip": "Static packed MoE GPU VRAM cache budget in GiB (-1 = auto on >=16GB GPUs, 0 = disabled).",
+                    },
+                ),
+                "ram_cache_gb": (
+                    "FLOAT",
+                    {
+                        "default": -1.0,
+                        "min": -1.0,
+                        "max": 1024.0,
+                        "step": 1.0,
+                        "tooltip": "Hybrid RAM MoE layer cache budget in GiB (-1 = auto independent of GPU VRAM, 0 = disabled).",
+                    },
+                ),
+                "ram_reserve_gb": (
+                    "FLOAT",
+                    {
+                        "default": -1.0,
+                        "min": -1.0,
+                        "max": 256.0,
+                        "step": 1.0,
+                        "tooltip": "Host RAM safety reserve floor in GiB (-1 = auto).",
+                    },
+                ),
+                "moe_workspace_gb": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 32.0,
+                        "step": 0.5,
+                        "tooltip": "High-VRAM MoE activation workspace cap in GiB (0 = auto smart cap).",
+                    },
+                ),
+                "gemm_autotune": (
+                    ["auto", "disabled", "enabled"],
+                    {
+                        "default": "auto",
+                        "tooltip": "Projection-aware Triton Grouped INT8 GEMM autotuning (High-VRAM >=16GB GPUs only; always disabled on 4-12GB Legacy).",
+                    },
+                ),
+                "io_threads": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 8,
+                        "step": 1,
+                        "tooltip": "Parallel os.pread NVMe stripe threads (0 = auto up to 4).",
+                    },
+                ),
+                "cache_placement": (
+                    ["spaced", "contiguous"],
+                    {
+                        "default": "spaced",
+                        "tooltip": "Tiered GPU/RAM/SSD layer placement ('spaced' spreads SSD layers evenly to maximize async prefetch overlap).",
+                    },
+                ),
             },
         }
 
@@ -160,6 +231,14 @@ class MAGI2ModelLoader:
         core_streaming: str = "auto",
         expected_sha256: str = "",
         attention_backend: str = "auto",
+        performance_mode: str = "auto",
+        gpu_cache_gb: float = -1.0,
+        ram_cache_gb: float = -1.0,
+        ram_reserve_gb: float = -1.0,
+        moe_workspace_gb: float = 0.0,
+        gemm_autotune: str = "auto",
+        io_threads: int = 0,
+        cache_placement: str = "spaced",
     ) -> tuple[Magi2ModelHandle]:
         set_attention_backend(attention_backend)  # type: ignore[arg-type]
         get_fitq_interop().ensure_comfy_bridge_installed()
@@ -176,6 +255,14 @@ class MAGI2ModelLoader:
             dtype=dt,
             verify_hashes=bool(verify_hashes),
             expected_sha256=exp_sha,
+            performance_mode=performance_mode,  # type: ignore[arg-type]
+            gpu_cache_gb=float(gpu_cache_gb),
+            ram_cache_gb=float(ram_cache_gb),
+            ram_reserve_gb=float(ram_reserve_gb),
+            moe_workspace_gb=float(moe_workspace_gb),
+            gemm_autotune=gemm_autotune,  # type: ignore[arg-type]
+            io_threads=None if int(io_threads) <= 0 else int(io_threads),
+            placement=cache_placement,  # type: ignore[arg-type]
         )
         return (handle,)
 

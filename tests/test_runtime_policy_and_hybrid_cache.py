@@ -488,6 +488,86 @@ class TestRuntimePolicyAndHybridCache(unittest.TestCase):
             self.assertTrue(gpu_cache._closed)
             self.assertEqual(gpu_cache.used_bytes, 0)
 
+    def test_phase3_autotune_tile_metadata_legacy_zero_calls_and_nodes_schema(self) -> None:
+        from magi2_fitq.kernels.triton_grouped_int8 import (
+            LEGACY_FUSED_SWIGLU_CONFIG,
+            LEGACY_GEMM_CONFIG,
+            _build_tile_metadata,
+            _make_autotune_key,
+            _select_or_autotune_tile_config,
+            get_autotune_stats,
+            reset_autotune_stats,
+        )
+        from magi2_fitq.nodes import MAGI2ModelLoader
+
+        # 1. Verify _build_tile_metadata recomputes exact cu_tiles & grid for every BLOCK_M (32, 64, 128)!
+        counts = torch.tensor([1, 32, 33, 128, 0, 65], dtype=torch.int64)
+        t_total = int(counts.sum().item())
+        for bm in (32, 64, 128):
+            cu_tiles, grid = _build_tile_metadata(counts, bm, t_total, len(counts), 4096, 64)
+            expected = [0]
+            for c in counts.tolist():
+                expected.append(expected[-1] + ((c + bm - 1) // bm if c > 0 else 0))
+            self.assertEqual(cu_tiles.tolist(), expected)
+            self.assertGreaterEqual(grid[0], expected[-1])
+            self.assertEqual(grid[1], 4096 // 64)
+
+        # 2. Verify 4GB Legacy (`autotune=False`) triggers ZERO autotune runs & ZERO candidate compiles!
+        reset_autotune_stats()
+        invoked = 0
+
+        def _never_called(cfg):
+            nonlocal invoked
+            invoked += 1
+            return torch.zeros(1)
+
+        chosen, pre = _select_or_autotune_tile_config(
+            device=torch.device("cpu"),
+            autotune=False,
+            proj_kind="w13_fused_swiglu7",
+            legacy_cfg=LEGACY_FUSED_SWIGLU_CONFIG,
+            candidates=(LEGACY_FUSED_SWIGLU_CONFIG,),
+            n_out=2048,
+            k_in=512,
+            num_experts=256,
+            has_gather=True,
+            out_dtype=torch.bfloat16,
+            t_total=4096,
+            run_fn=_never_called,
+        )
+        self.assertEqual(chosen, LEGACY_FUSED_SWIGLU_CONFIG)
+        self.assertIsNone(pre)
+        self.assertEqual(invoked, 0)
+        self.assertEqual(get_autotune_stats()["tune_runs"], 0)
+        self.assertEqual(get_autotune_stats()["candidates_tested"], 0)
+
+        # 3. Verify distinct cache keys for W13 fused vs W13 unfused vs W2!
+        k_fused = _make_autotune_key(torch.device("cpu"), "w13_fused_swiglu7", 2048, 512, 256, True, torch.bfloat16, 8192)
+        k_unfused = _make_autotune_key(torch.device("cpu"), "w13_unfused", 4096, 512, 256, True, torch.float32, 8192)
+        k_w2 = _make_autotune_key(torch.device("cpu"), "w2", 512, 2048, 256, False, torch.float32, 8192)
+        self.assertEqual(len({k_fused, k_unfused, k_w2}), 3)
+
+        # 4. Verify ComfyUI MAGI2ModelLoader exposes all optional High-VRAM & Hybrid RAM controls without breaking defaults
+        inp = MAGI2ModelLoader.INPUT_TYPES()
+        self.assertIn("hybrid", inp["required"]["load_mode"][0])
+        opt = inp["optional"]
+        for key in (
+            "performance_mode",
+            "gpu_cache_gb",
+            "ram_cache_gb",
+            "ram_reserve_gb",
+            "moe_workspace_gb",
+            "gemm_autotune",
+            "io_threads",
+            "cache_placement",
+        ):
+            self.assertIn(key, opt, f"Missing optional ComfyUI input {key}")
+        self.assertEqual(opt["performance_mode"][1]["default"], "auto")
+        self.assertEqual(opt["gpu_cache_gb"][1]["default"], -1.0)
+        self.assertEqual(opt["ram_cache_gb"][1]["default"], -1.0)
+        self.assertEqual(opt["gemm_autotune"][1]["default"], "auto")
+        self.assertEqual(LEGACY_GEMM_CONFIG, (64, 64, 64, 4, 2))
+
 
 if __name__ == "__main__":
     unittest.main()
