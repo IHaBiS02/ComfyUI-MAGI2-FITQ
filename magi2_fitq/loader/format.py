@@ -15,7 +15,8 @@ import stat
 import struct
 import sys
 import tempfile
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
+import uuid
 
 from safetensors import safe_open
 from safetensors.torch import load as load_safetensors_bytes, save_file
@@ -49,17 +50,216 @@ def is_moe_head_bank_key(key: str) -> bool:
 
 
 def _safe_shard_path(base_dir: Path, filename: str) -> Path:
-    """Resolve `filename` strictly as a direct child of `base_dir` (prevents path traversal)."""
+    """Resolve `filename` strictly as a direct non-symlink child of `base_dir` (prevents path traversal & symlink escape)."""
     if not isinstance(filename, str) or not filename:
         raise ValueError(f"Invalid shard filename: {filename!r}")
     p = Path(filename)
     if p.is_absolute() or p.name != filename or filename in (".", "..") or "/" in filename or "\\" in filename:
         raise ValueError(f"Unsafe shard filename (must be a plain basename): {filename!r}")
+    candidate = base_dir / filename
+    if candidate.is_symlink():
+        raise ValueError(f"Refusing symlink checkpoint artifact: {filename!r}")
     resolved_base = base_dir.resolve()
     resolved_file = (resolved_base / filename).resolve()
     if resolved_file.parent != resolved_base:
         raise ValueError(f"Shard path escapes checkpoint directory: {filename!r}")
-    return base_dir / filename
+    return candidate
+
+
+def _fsync_fd_strict(fd: int) -> None:
+    """Fsync an open file descriptor, ignoring only unsupported-fs errors and never swallowing I/O errors."""
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        ignored = {errno.EINVAL, errno.EROFS}
+        for attr in ("EOPNOTSUPP", "ENOTSUP"):
+            val = getattr(errno, attr, None)
+            if val is not None:
+                ignored.add(val)
+        if exc.errno not in ignored:
+            raise
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Best-effort POSIX directory fsync for durable atomic `os.replace` transitions."""
+    try:
+        fd = os.open(str(directory), os.O_RDONLY)
+        try:
+            _fsync_fd_strict(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        ignored = {errno.EINVAL, errno.EROFS, errno.EACCES, errno.EPERM}
+        for attr in ("EOPNOTSUPP", "ENOTSUP"):
+            val = getattr(errno, attr, None)
+            if val is not None:
+                ignored.add(val)
+        if exc.errno not in ignored:
+            raise
+
+
+_TORCH_DTYPE_TO_ST: dict[torch.dtype, str] = {
+    torch.bool: "BOOL",
+    torch.uint8: "U8",
+    torch.int8: "I8",
+    torch.int16: "I16",
+    torch.int32: "I32",
+    torch.int64: "I64",
+    torch.float16: "F16",
+    torch.bfloat16: "BF16",
+    torch.float32: "F32",
+    torch.float64: "F64",
+}
+for _st_attr, _st_code in (
+    ("float8_e4m3fn", "F8_E4M3"),
+    ("float8_e5m2", "F8_E5M2"),
+    ("uint16", "U16"),
+    ("uint32", "U32"),
+    ("uint64", "U64"),
+):
+    _dt_obj = getattr(torch, _st_attr, None)
+    if _dt_obj is not None:
+        _TORCH_DTYPE_TO_ST[_dt_obj] = _st_code
+
+
+def _tensor_raw_uint8_view(t: torch.Tensor) -> memoryview:
+    """Zero-copy contiguous CPU byte view for safetensors streaming serialization."""
+    cpu_t = t.detach().cpu().contiguous()
+    if cpu_t.numel() == 0:
+        return memoryview(b"")
+    raw_u8 = cpu_t.reshape(-1).view(torch.uint8)
+    return memoryview(raw_u8.numpy())
+
+
+def _write_safetensors_to_open_fd(
+    fd: int,
+    tensors: dict[str, torch.Tensor],
+    metadata: Optional[dict[str, str]] = None,
+) -> tuple[str, int]:
+    """Stream safetensors directly through an already-open exclusive `fd` (zero path reopen, O(1) extra RAM).
+
+    Takes ownership of `fd` (closes it before returning or raising), computes streaming SHA-256 over the
+    exact bytes written, flushes and fsyncs strictly, and returns `(sha256_hex, total_bytes)`.
+    """
+    fd_owned = True
+    try:
+        items: list[tuple[str, torch.Tensor, str, list[int], int]] = []
+        header: dict[str, Any] = {}
+        if metadata:
+            header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
+        cursor = 0
+        for key in sorted(tensors.keys()):
+            val = tensors[key]
+            st_dt = _TORCH_DTYPE_TO_ST.get(val.dtype)
+            if st_dt is None:
+                raise ValueError(f"Unsupported safetensors dtype {val.dtype} for tensor {key!r}")
+            nbytes = int(val.numel()) * int(val.element_size())
+            shape = [int(d) for d in val.shape]
+            header[key] = {
+                "dtype": st_dt,
+                "shape": shape,
+                "data_offsets": [cursor, cursor + nbytes],
+            }
+            items.append((key, val, st_dt, shape, nbytes))
+            cursor += nbytes
+
+        header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        pad = (-len(header_bytes)) % 8
+        if pad:
+            header_bytes += b" " * pad
+        prefix = struct.pack("<Q", len(header_bytes))
+
+        hasher = hashlib.sha256()
+        total_bytes = 0
+        chunk_bytes = 8 << 20
+        with os.fdopen(fd, "wb") as fh:
+            fd_owned = False
+            fh.write(prefix)
+            hasher.update(prefix)
+            total_bytes += len(prefix)
+            fh.write(header_bytes)
+            hasher.update(header_bytes)
+            total_bytes += len(header_bytes)
+            for _, val, _, _, nbytes in items:
+                if nbytes == 0:
+                    continue
+                mv = _tensor_raw_uint8_view(val)
+                if len(mv) != nbytes:
+                    raise RuntimeError(f"Safetensors byte view length mismatch: {len(mv)} != {nbytes}")
+                off = 0
+                while off < nbytes:
+                    sub = mv[off : off + chunk_bytes]
+                    fh.write(sub)
+                    hasher.update(sub)
+                    off += len(sub)
+                total_bytes += nbytes
+            fh.flush()
+            _fsync_fd_strict(fh.fileno())
+        return hasher.hexdigest(), total_bytes
+    finally:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _create_exclusive_temp_file(dst_path: Path) -> tuple[int, Path]:
+    """Atomically create a unique private temporary file (`O_CREAT|O_EXCL|O_NOFOLLOW`) sibling to `dst_path`."""
+    if dst_path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink path: {dst_path}")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
+    for _ in range(16):
+        tmp = dst_path.parent / f".{dst_path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+        try:
+            fd = os.open(str(tmp), flags, 0o600)
+            return fd, tmp
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"Failed to create unique temporary file for {dst_path}")
+
+
+def _atomic_save_safetensors_exclusive(
+    dst_path: Path,
+    tensors: dict[str, torch.Tensor],
+    metadata: Optional[dict[str, str]] = None,
+    *,
+    overwrite: bool = True,
+) -> tuple[str, int]:
+    """Write safetensors through a single pinned exclusive fd and publish atomically (returns `(sha256, bytes)`)."""
+    fd, tmp = _create_exclusive_temp_file(dst_path)
+    try:
+        digest, nbytes = _write_safetensors_to_open_fd(fd, tensors, metadata=metadata)
+        _publish_temp_file_atomic(tmp, dst_path, overwrite=overwrite)
+        _fsync_dir(dst_path.parent)
+        return digest, nbytes
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text_exclusive(dst_path: Path, text: str, *, overwrite: bool = True) -> None:
+    """Atomically write UTF-8 text via an exclusive unique temp file with strict file + directory fsync."""
+    raw = text.encode("utf-8")
+    fd, tmp = _create_exclusive_temp_file(dst_path)
+    fd_owned = True
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd_owned = False
+            fh.write(raw)
+            fh.flush()
+            _fsync_fd_strict(fh.fileno())
+        _publish_temp_file_atomic(tmp, dst_path, overwrite=overwrite)
+        _fsync_dir(dst_path.parent)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def sha256_file(path: str | Path) -> str:
@@ -256,26 +456,21 @@ def write_moe_layer_shard(
             "in_features": int(d_expert),
         })
 
-    tmp_path = out_path.with_suffix(".safetensors.tmp")
-    try:
-        save_file(
-            tensors,
-            str(tmp_path),
-            metadata={
-                "format": FORMAT_VERSION,
-                "layer_idx": str(layer_idx),
-                "num_heads": str(len(heads)),
-            },
-        )
-        os.replace(tmp_path, out_path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    shard_sha256, shard_bytes = _atomic_save_safetensors_exclusive(
+        out_path,
+        tensors,
+        metadata={
+            "format": FORMAT_VERSION,
+            "layer_idx": str(layer_idx),
+            "num_heads": str(len(heads)),
+        },
+        overwrite=True,
+    )
     return {
         "layer_idx": int(layer_idx),
         "file": out_path.name,
-        "bytes": int(out_path.stat().st_size),
-        "sha256": sha256_file(out_path),
+        "bytes": int(shard_bytes),
+        "sha256": shard_sha256,
         "num_heads": len(heads),
         "code_w13": heads[0].code_w13 if heads else None,
         "code_w2": heads[0].code_w2 if heads else None,
@@ -504,28 +699,16 @@ def write_manifest(
         "quant_summary": quant_summary or {},
     }
     man_path = d / MANIFEST_NAME
-    tmp = man_path.with_suffix(".json.tmp")
-    try:
-        tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(tmp, man_path)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
+    _atomic_write_text_exclusive(man_path, json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
     cfg_path = d / "config.json"
-    cfg_tmp = cfg_path.with_suffix(".json.tmp")
     cfg_doc = dict(config.to_dict())
     cfg_doc["quantization_config"] = {
         "quant_method": "fitq2_mhl_moe",
         "version": "2.0",
         "manifest": MANIFEST_NAME,
     }
-    try:
-        cfg_tmp.write_text(json.dumps(cfg_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(cfg_tmp, cfg_path)
-    except Exception:
-        cfg_tmp.unlink(missing_ok=True)
-        raise
+    _atomic_write_text_exclusive(cfg_path, json.dumps(cfg_doc, indent=2, sort_keys=True) + "\n")
     return man_path
 
 
@@ -662,6 +845,7 @@ def _publish_temp_file_atomic(tmp_path: Path, out_path: Path, *, overwrite: bool
         raise ValueError(f"Output path is a directory, expected file path: {out_path}")
     if overwrite:
         os.replace(tmp_path, out_path)
+        _fsync_dir(out_path.parent)
         return
     try:
         os.link(tmp_path, out_path)
@@ -672,12 +856,45 @@ def _publish_temp_file_atomic(tmp_path: Path, out_path: Path, *, overwrite: bool
     except OSError as exc:
         if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
             raise
-        if out_path.exists():
+        # Kernel-enforced atomic no-clobber fallback on filesystems without hardlink support:
+        # create `out_path` strictly via `O_CREAT|O_EXCL|O_NOFOLLOW` instead of racy `exists()+replace()`.
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        try:
+            dst_fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+        except FileExistsError as exists_exc:
             raise FileExistsError(
                 f"Destination file already exists: {out_path}; pass overwrite=True to replace."
-            ) from exc
-        os.replace(tmp_path, out_path)
+            ) from exists_exc
+        dst_fd_owned = True
+        try:
+            src_fd = os.open(str(tmp_path), os.O_RDONLY | nofollow)
+            try:
+                with os.fdopen(dst_fd, "wb") as dst_fh:
+                    dst_fd_owned = False
+                    while True:
+                        buf = os.read(src_fd, 8 << 20)
+                        if not buf:
+                            break
+                        dst_fh.write(buf)
+                    dst_fh.flush()
+                    _fsync_fd_strict(dst_fh.fileno())
+            finally:
+                os.close(src_fd)
+            _fsync_dir(out_path.parent)
+        except BaseException:
+            if dst_fd_owned:
+                try:
+                    os.close(dst_fd)
+                except OSError:
+                    pass
+            out_path.unlink(missing_ok=True)
+            raise
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
         return
+    _fsync_dir(out_path.parent)
     try:
         os.unlink(tmp_path)
     except OSError:
@@ -829,12 +1046,7 @@ def _merge_safetensors_streaming(
         hdr_prefix = struct.pack("<Q", len(header_bytes))
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_fd, tmp_name = tempfile.mkstemp(
-            dir=str(out_path.parent),
-            prefix=f".{out_path.name}.tmp-",
-            suffix=".safetensors",
-        )
-        tmp_path = Path(tmp_name)
+        tmp_fd, tmp_path = _create_exclusive_temp_file(out_path)
         buf_size = 8 << 20
         hasher = hashlib.sha256()
         try:
@@ -881,10 +1093,7 @@ def _merge_safetensors_streaming(
                                     rem -= len(chunk)
                                 idx += 1
                 out_fh.flush()
-                try:
-                    os.fsync(out_fh.fileno())
-                except OSError:
-                    pass
+                _fsync_fd_strict(out_fh.fileno())
 
             # Validate the completed temporary safetensors file header strictly before publication!
             expected_tensor_count = len(header) - 1
@@ -929,6 +1138,10 @@ def merge_sharded_to_single_safetensors(
     overwrite: bool = False,
     verify_hashes: bool = False,
     write_sha256_sidecar: bool = False,
+    extra_forbidden_dirs: Sequence[str | Path] = (),
+    extra_forbidden_files: Sequence[str | Path] = (),
+    _src_lock_held: bool = False,
+    _dst_lock_held: bool = False,
 ) -> dict[str, Any]:
     """Merge a verified sharded MAGI-2 FITQ 2.0 directory into ONE unified `.safetensors` file using O(1) RAM.
 
@@ -955,21 +1168,34 @@ def merge_sharded_to_single_safetensors(
                 f"Unified safetensors output already exists: {out_path}; pass overwrite=True to replace."
             )
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_res = out_path.parent.resolve() / out_path.name
     src_lock_path = src_dir_res.parent / f".{src_dir_res.name}.publish.lock"
-    if out_res == src_dir_res or out_res == src_lock_path:
-        raise ValueError(f"Refusing to overwrite source checkpoint path or lock file: {out_path}")
-    try:
-        out_res.relative_to(src_dir_res)
-        raise ValueError(
-            f"Refusing to write unified safetensors inside source checkpoint directory {src_dir_res}: {out_path}"
-        )
-    except ValueError as exc:
-        if "Refusing to write" in str(exc):
-            raise
-
+    out_lock_path = out_res.parent / f".{out_res.name}.publish.lock"
     sidecar_path = Path(f"{out_path}.sha256")
+    sidecar_res = out_res.parent / f"{out_res.name}.sha256"
+
+    forbidden_dirs = [src_dir_res] + [Path(d).resolve() for d in extra_forbidden_dirs if d is not None]
+    forbidden_files = {src_lock_path, out_lock_path}
+    for fdir in forbidden_dirs:
+        forbidden_files.add(fdir.parent / f".{fdir.name}.publish.lock")
+        forbidden_files.add(fdir.parent / f".{fdir.name}.resume.lock")
+    for ff in extra_forbidden_files:
+        if ff is not None:
+            fp = Path(ff)
+            forbidden_files.add(fp.parent.resolve() / fp.name)
+
+    check_targets: list[tuple[str, Path]] = [("unified safetensors", out_res)]
+    if write_sha256_sidecar:
+        check_targets.append(("SHA-256 sidecar", sidecar_res))
+    for label, target_res in check_targets:
+        if target_res in forbidden_files:
+            raise ValueError(f"Refusing to overwrite reserved/protected file with {label}: {target_res}")
+        for fdir in forbidden_dirs:
+            if target_res == fdir or fdir in target_res.parents:
+                raise ValueError(
+                    f"Refusing to write {label} inside protected directory {fdir}: {target_res}"
+                )
+
     if write_sha256_sidecar:
         if sidecar_path.is_symlink() or (sidecar_path.exists() and sidecar_path.is_dir()):
             raise ValueError(f"Invalid SHA-256 sidecar path: {sidecar_path}")
@@ -978,6 +1204,7 @@ def merge_sharded_to_single_safetensors(
                 f"SHA-256 sidecar already exists: {sidecar_path}; pass overwrite=True to replace."
             )
 
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     src_lock_fd: Optional[int] = None
     dst_lock_fd: Optional[int] = None
     dir_fd: Optional[int] = None
@@ -1003,8 +1230,8 @@ def merge_sharded_to_single_safetensors(
             raise
 
     try:
-        src_lock_fd = acquire_checkpoint_lock(src_dir_res, exclusive=False)
-        dst_lock_fd = acquire_checkpoint_lock(out_res, exclusive=True)
+        src_lock_fd = None if _src_lock_held else acquire_checkpoint_lock(src_dir_res, exclusive=False)
+        dst_lock_fd = None if _dst_lock_held else acquire_checkpoint_lock(out_res, exclusive=True)
 
         core_stat: Optional[tuple[int, int, int, int, int]] = None
         moe_stats: dict[int, tuple[int, int, int, int, int]] = {}
@@ -1096,6 +1323,7 @@ def merge_sharded_to_single_safetensors(
                     s_fd = -1
                     sfh.write(f"{out_sha256}  {out_path.name}\n")
                     sfh.flush()
+                    _fsync_fd_strict(sfh.fileno())
                 _publish_temp_file_atomic(s_tmp_path, sidecar_path, overwrite=overwrite)
                 sidecar_written = str(sidecar_path)
             except BaseException:

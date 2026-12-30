@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 import threading
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 from torch import nn
@@ -15,25 +15,124 @@ import torch.nn.functional as F
 from ..config import Magi2MHCConfig, SwigluLayout
 from ..loader.lora import get_active_lora_stack
 
-_MHC_PIN_LOCK = threading.Lock()
-_MHC_PIN_POOL: dict[str, torch.Tensor] = {}
+
+def _alloc_pinned_uint8(nbytes: int) -> torch.Tensor:
+    return torch.empty((int(nbytes),), dtype=torch.uint8, pin_memory=True)
 
 
-def _get_mhc_pinned(slot_name: str, shape: tuple[int, ...], dtype: torch.dtype) -> Optional[torch.Tensor]:
-    nbytes = int(dtype.itemsize)
-    for d in shape:
-        nbytes *= int(d)
-    if nbytes <= 0:
-        return None
-    with _MHC_PIN_LOCK:
-        buf = _MHC_PIN_POOL.get(slot_name)
-        if buf is None or buf.numel() < nbytes:
+class PinnedBufferLease:
+    """Exclusive handle to a pinned uint8 staging buffer checked out from `LeasedPinnedBufferPool`.
+
+    Guarantees two overlapping executions never share the same pinned buffer. Calling
+    `release(safe_to_reuse=True)` returns the backing buffer to the pool ONLY after the
+    associated CUDA DMA events and CPU consumption have completed; `safe_to_reuse=False`
+    drops the buffer so potentially in-flight DMA can never alias a subsequent caller.
+    """
+
+    __slots__ = ("_pool", "_key", "_backing", "tensor", "_released")
+
+    def __init__(
+        self,
+        pool: "LeasedPinnedBufferPool",
+        key: tuple[object, ...],
+        backing: torch.Tensor,
+        tensor: torch.Tensor,
+    ) -> None:
+        self._pool = pool
+        self._key = key
+        self._backing: Optional[torch.Tensor] = backing
+        self.tensor: torch.Tensor = tensor
+        self._released: bool = False
+
+    @property
+    def released(self) -> bool:
+        return self._released
+
+    def release(self, *, safe_to_reuse: bool = True) -> None:
+        if self._released:
+            return
+        self._released = True
+        backing = self._backing
+        self._backing = None
+        if safe_to_reuse and backing is not None:
+            self._pool._checkin(self._key, backing)
+
+
+class LeasedPinnedBufferPool:
+    """Thread-safe exclusive checkout/return pool for pinned CPU staging buffers.
+
+    Keyed by `(device_tag, slot_name, dtype)` (or arbitrary hashable key). Checked-out buffers
+    are removed from the freelist until explicitly returned, eliminating cross-call aliasing
+    during concurrent overlapping inference while preserving zero-realloc reuse in serialized runs.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_idle_per_key: int = 8,
+        alloc_fn: Optional[Callable[[int], torch.Tensor]] = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._free: dict[tuple[object, ...], list[torch.Tensor]] = {}
+        self._max_idle_per_key = max(1, int(max_idle_per_key))
+        self._alloc_fn: Callable[[int], torch.Tensor] = alloc_fn or _alloc_pinned_uint8
+
+    def checkout(
+        self,
+        key: tuple[object, ...],
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+    ) -> Optional[PinnedBufferLease]:
+        nbytes = int(dtype.itemsize)
+        for d in shape:
+            nbytes *= int(d)
+        if nbytes <= 0:
+            return None
+
+        backing: Optional[torch.Tensor] = None
+        with self._lock:
+            freelist = self._free.get(key)
+            if freelist:
+                best_idx = -1
+                best_sz = -1
+                for i, buf in enumerate(freelist):
+                    sz = int(buf.numel())
+                    if sz >= nbytes and (best_idx < 0 or sz < best_sz):
+                        best_idx = i
+                        best_sz = sz
+                if best_idx >= 0:
+                    backing = freelist.pop(best_idx)
+                elif len(freelist) >= self._max_idle_per_key:
+                    # Drop one undersized idle buffer so capacity doesn't accumulate stale small blocks.
+                    freelist.pop(0)
+
+        if backing is None:
             try:
-                buf = torch.empty((nbytes,), dtype=torch.uint8, pin_memory=True)
+                backing = self._alloc_fn(nbytes)
             except RuntimeError:
                 return None
-            _MHC_PIN_POOL[slot_name] = buf
-        return buf[:nbytes].view(dtype).view(shape)
+
+        view = backing[:nbytes].view(dtype).view(shape)
+        return PinnedBufferLease(self, key, backing, view)
+
+    def _checkin(self, key: tuple[object, ...], backing: torch.Tensor) -> None:
+        with self._lock:
+            freelist = self._free.setdefault(key, [])
+            if len(freelist) < self._max_idle_per_key:
+                freelist.append(backing)
+
+    def idle_count(self, key: Optional[tuple[object, ...]] = None) -> int:
+        with self._lock:
+            if key is not None:
+                return len(self._free.get(key, ()))
+            return sum(len(v) for v in self._free.values())
+
+    def clear(self) -> None:
+        with self._lock:
+            self._free.clear()
+
+
+_MHC_PIN_POOL = LeasedPinnedBufferPool(max_idle_per_key=8)
 
 VIDEO, AUDIO, TEXT = 0, 1, 2
 NUM_MODALITY = 3
@@ -135,25 +234,38 @@ class GroupedLinear(nn.Module):
         self.weight = nn.Parameter(qweight, requires_grad=False)
 
     def forward(self, x: torch.Tensor, sizes: Optional[list[int]] = None) -> torch.Tensor:
+        return self.forward_with_weights(x, sizes, weight=self.weight, modality_weights=self.modality_weights)
+
+    def forward_with_weights(
+        self,
+        x: torch.Tensor,
+        sizes: Optional[list[int]] = None,
+        *,
+        weight: Optional[torch.Tensor] = None,
+        modality_weights: Optional[list[torch.Tensor] | nn.ParameterList] = None,
+    ) -> torch.Tensor:
+        """Thread-safe functional forward using caller-supplied local device weights (never mutates module params)."""
         stack = get_active_lora_stack()
+        w_use = self.weight if weight is None else weight
+        mw_use = self.modality_weights if modality_weights is None else modality_weights
         if self.num_modality == 1:
-            out = F.linear(x, self.weight)
+            out = F.linear(x, w_use)
             if stack is not None and self._lora_path:
                 stack.apply_linear_inplace(out, x, self._lora_path)
             return out
         if sizes is None:
             raise ValueError("GroupedLinear with num_modality > 1 requires modality slice sizes")
-        if self.modality_weights is not None:
+        if mw_use is not None:
             chunks = [
-                F.linear(rows, self.modality_weights[i])
+                F.linear(rows, mw_use[i])
                 for i, rows in enumerate(x.split(sizes))
                 if rows.shape[0]
             ]
             out = torch.cat(chunks, dim=0) if chunks else x.new_empty(0, self.out_features)
         else:
-            weight = self.weight.view(self.num_modality, self.out_features, self.in_features)
+            w_view = w_use.view(self.num_modality, self.out_features, self.in_features)
             chunks = [
-                F.linear(rows, weight[i])
+                F.linear(rows, w_view[i])
                 for i, rows in enumerate(x.split(sizes))
                 if rows.shape[0]
             ]
@@ -408,74 +520,151 @@ class FlagshipHyperConnection(nn.Module):
         move = run_dev != s.device
         step = _MHC_TOKEN_CHUNK if chunk_rows is None else max(1, int(chunk_rows))
 
-        orig_proj_dev: Optional[torch.device] = None
-        moved_proj = False
+        # Use thread-local read-only weight copies on `run_dev` instead of mutating `self.proj.to(run_dev)`
+        # in-place, making concurrent overlapping calls 100% race-free!
+        proj_w: Optional[torch.Tensor] = None
+        proj_mw: Optional[list[torch.Tensor]] = None
         bias_f: Optional[torch.Tensor] = None
         try:
             if move:
-                for p in list(self.proj.parameters()) + list(self.proj.buffers()):
-                    if p is not None:
-                        orig_proj_dev = p.device
-                        break
-                if orig_proj_dev is not None and orig_proj_dev != run_dev:
-                    with torch.inference_mode(False), torch.no_grad():
-                        self.proj.to(run_dev)
-                    moved_proj = True
+                if self.proj.modality_weights is not None:
+                    proj_mw = [p.detach().to(device=run_dev) for p in self.proj.modality_weights]
+                    proj_dt = proj_mw[0].dtype
+                else:
+                    proj_w = self.proj.weight.detach().to(device=run_dev)
+                    proj_dt = proj_w.dtype
                 bias_f = self.bias.detach().to(device=run_dev, dtype=torch.float32)
             else:
+                proj_w = self.proj.weight
+                proj_mw = list(self.proj.modality_weights) if self.proj.modality_weights is not None else None
+                proj_dt = proj_mw[0].dtype if proj_mw is not None else proj_w.dtype
                 bias_f = self.bias.float()
-            proj_dt = self.proj.weight.dtype
 
-            use_pin = move and run_dev.type == "cuda"
-            for t0 in range(0, t, step):
-                t1 = min(t0 + step, t)
-                cur_n = t1 - t0
-                if use_pin:
-                    s_pin = _get_mhc_pinned("mhc_s", (cur_n, n, c), s.dtype)
-                    if s_pin is not None:
+            use_pin = move and run_dev.type == "cuda" and t > 0
+            s_lease: Optional[PinnedBufferLease] = None
+            mix_lease: Optional[PinnedBufferLease] = None
+            s_ev: Optional[torch.cuda.Event] = None
+            mix_ev: Optional[torch.cuda.Event] = None
+            s_dirty = False
+            mix_dirty = False
+            body_failed = False
+            if use_pin:
+                max_rows = min(step, t)
+                dev_idx = run_dev.index if run_dev.index is not None else torch.cuda.current_device()
+                dev_tag = f"cuda:{dev_idx}"
+                s_lease = _MHC_PIN_POOL.checkout((dev_tag, "mhc_s", s.dtype), (max_rows, n, c), s.dtype)
+                mix_lease = _MHC_PIN_POOL.checkout((dev_tag, "mhc_mix", s.dtype), (max_rows, c), s.dtype)
+            try:
+                for t0 in range(0, t, step):
+                    t1 = min(t0 + step, t)
+                    cur_n = t1 - t0
+                    if s_lease is not None:
+                        if s_ev is not None:
+                            s_ev.synchronize()
+                            s_ev = None
+                            s_dirty = False
+                        s_pin = s_lease.tensor[:cur_n]
                         s_pin.copy_(s[t0:t1])
+                        s_dirty = True
                         s_blk = s_pin.to(device=run_dev, non_blocking=True)
-                    else:
+                        _ev_s = torch.cuda.Event()
+                        _ev_s.record(torch.cuda.current_stream(run_dev))
+                        s_ev = _ev_s
+                    elif move:
                         s_blk = s[t0:t1].to(device=run_dev)
-                elif move:
-                    s_blk = s[t0:t1].to(device=run_dev)
-                else:
-                    s_blk = s[t0:t1]
-                blk_sizes = _slice_modality_sizes(ctx.sizes, t0, t1) if self.proj.num_modality > 1 else [cur_n]
-                x = rms_norm(s_blk.flatten(1), None, [], 1e-6, torch.float32)
-                h = self.proj(x.to(proj_dt), blk_sizes).float() + bias_f
-                del x
-                pre, post, res = h.split([n, n, n * n], dim=-1)
-                m = sinkhorn_knopp_from_logits(
-                    res.view(cur_n, n, n),
-                    num_iters=self.sinkhorn_iters,
-                    eps=self.sinkhorn_eps,
-                    use_row_softmax_init=True,
-                )
-                h_post_b = (2.0 * torch.sigmoid(post)).to(s.dtype)
-                h_res_b = m.to(s.dtype)
-                mixed_b = torch.einsum("tn,tnc->tc", torch.sigmoid(pre).to(s.dtype).float(), s_blk.float()).to(s.dtype)
-                if move:
-                    mix_pin = _get_mhc_pinned("mhc_mix", (cur_n, c), s.dtype) if use_pin else None
-                    if mix_pin is not None:
-                        mix_pin.copy_(mixed_b, non_blocking=True)
-                        h_post[t0:t1].copy_(h_post_b.to(device=s.device))
-                        h_res[t0:t1].copy_(h_res_b.to(device=s.device))
-                        mixed[t0:t1].copy_(mix_pin)
                     else:
-                        h_post[t0:t1].copy_(h_post_b.to(device=s.device))
-                        h_res[t0:t1].copy_(h_res_b.to(device=s.device))
-                        mixed[t0:t1].copy_(mixed_b.to(device=s.device))
-                else:
-                    h_post[t0:t1] = h_post_b
-                    h_res[t0:t1] = h_res_b
-                    mixed[t0:t1] = mixed_b
-                del s_blk, h, pre, post, res, m, h_post_b, h_res_b, mixed_b
+                        s_blk = s[t0:t1]
+                    blk_sizes = _slice_modality_sizes(ctx.sizes, t0, t1) if self.proj.num_modality > 1 else [cur_n]
+                    x = rms_norm(s_blk.flatten(1), None, [], 1e-6, torch.float32)
+                    h = (
+                        self.proj.forward_with_weights(
+                            x.to(proj_dt), blk_sizes, weight=proj_w, modality_weights=proj_mw
+                        ).float()
+                        + bias_f
+                    )
+                    del x
+                    pre, post, res = h.split([n, n, n * n], dim=-1)
+                    m = sinkhorn_knopp_from_logits(
+                        res.view(cur_n, n, n),
+                        num_iters=self.sinkhorn_iters,
+                        eps=self.sinkhorn_eps,
+                        use_row_softmax_init=True,
+                    )
+                    h_post_b = (2.0 * torch.sigmoid(post)).to(s.dtype)
+                    h_res_b = m.to(s.dtype)
+                    mixed_b = torch.einsum("tn,tnc->tc", torch.sigmoid(pre).to(s.dtype).float(), s_blk.float()).to(s.dtype)
+                    if move:
+                        if mix_lease is not None:
+                            mix_pin = mix_lease.tensor[:cur_n]
+                            mix_dirty = True
+                            mix_pin.copy_(mixed_b, non_blocking=True)
+                            _ev_mix = torch.cuda.Event()
+                            _ev_mix.record(torch.cuda.current_stream(run_dev))
+                            mix_ev = _ev_mix
+                            h_post[t0:t1].copy_(h_post_b.to(device=s.device))
+                            h_res[t0:t1].copy_(h_res_b.to(device=s.device))
+                            mix_ev.synchronize()
+                            mix_ev = None
+                            mix_dirty = False
+                            mixed[t0:t1].copy_(mix_pin)
+                        else:
+                            h_post[t0:t1].copy_(h_post_b.to(device=s.device))
+                            h_res[t0:t1].copy_(h_res_b.to(device=s.device))
+                            mixed[t0:t1].copy_(mixed_b.to(device=s.device))
+                    else:
+                        h_post[t0:t1] = h_post_b
+                        h_res[t0:t1] = h_res_b
+                        mixed[t0:t1] = mixed_b
+                    del s_blk, h, pre, post, res, m, h_post_b, h_res_b, mixed_b
+            except BaseException:
+                body_failed = True
+                raise
+            finally:
+                cleanup_sync_exc: Optional[BaseException] = None
+                s_safe = not s_dirty
+                if s_ev is not None:
+                    try:
+                        s_ev.synchronize()
+                        s_safe = True
+                    except Exception as exc:
+                        s_safe = False
+                        if cleanup_sync_exc is None:
+                            cleanup_sync_exc = exc
+                elif s_dirty:
+                    try:
+                        torch.cuda.current_stream(run_dev).synchronize()
+                        s_safe = True
+                    except Exception as exc:
+                        s_safe = False
+                        if cleanup_sync_exc is None:
+                            cleanup_sync_exc = exc
+                mix_safe = not mix_dirty
+                if mix_ev is not None:
+                    try:
+                        mix_ev.synchronize()
+                        mix_safe = True
+                    except Exception as exc:
+                        mix_safe = False
+                        if cleanup_sync_exc is None:
+                            cleanup_sync_exc = exc
+                elif mix_dirty:
+                    try:
+                        torch.cuda.current_stream(run_dev).synchronize()
+                        mix_safe = True
+                    except Exception as exc:
+                        mix_safe = False
+                        if cleanup_sync_exc is None:
+                            cleanup_sync_exc = exc
+                if s_lease is not None:
+                    s_lease.release(safe_to_reuse=s_safe)
+                if mix_lease is not None:
+                    mix_lease.release(safe_to_reuse=mix_safe)
+                if cleanup_sync_exc is not None and not body_failed:
+                    raise cleanup_sync_exc
         finally:
             bias_f = None
-            if moved_proj and orig_proj_dev is not None:
-                with torch.inference_mode(False), torch.no_grad():
-                    self.proj.to(orig_proj_dev)
+            proj_w = None
+            proj_mw = None
         return h_post, h_res, mixed
 
     @staticmethod
@@ -505,42 +694,121 @@ class FlagshipHyperConnection(nn.Module):
         t, n, c = int(s.shape[0]), int(s.shape[1]), int(s.shape[2])
         run_dev = s.device if exec_device is None else torch.device(exec_device)
         move = run_dev != s.device
-        use_pin = move and run_dev.type == "cuda"
-        for t0 in range(0, t, chunk_rows):
-            t1 = min(t0 + chunk_rows, t)
-            cur_n = t1 - t0
-            if move:
-                s_pin = _get_mhc_pinned("mhc_s", (cur_n, n, c), s.dtype) if use_pin else None
-                out_pin = _get_mhc_pinned("mhc_out", (cur_n, c), out.dtype) if use_pin else None
-                if s_pin is not None:
-                    s_pin.copy_(s[t0:t1])
-                    s_b = s_pin.to(device=run_dev, non_blocking=True)
+        use_pin = move and run_dev.type == "cuda" and t > 0
+        s_lease: Optional[PinnedBufferLease] = None
+        out_lease: Optional[PinnedBufferLease] = None
+        s_ev: Optional[torch.cuda.Event] = None
+        out_ev: Optional[torch.cuda.Event] = None
+        s_dirty = False
+        out_dirty = False
+        body_failed = False
+        if use_pin:
+            max_rows = min(chunk_rows, t)
+            dev_idx = run_dev.index if run_dev.index is not None else torch.cuda.current_device()
+            dev_tag = f"cuda:{dev_idx}"
+            s_lease = _MHC_PIN_POOL.checkout((dev_tag, "mhc_s", s.dtype), (max_rows, n, c), s.dtype)
+            out_lease = _MHC_PIN_POOL.checkout((dev_tag, "mhc_out", out.dtype), (max_rows, c), out.dtype)
+        try:
+            for t0 in range(0, t, chunk_rows):
+                t1 = min(t0 + chunk_rows, t)
+                cur_n = t1 - t0
+                if move:
+                    if s_lease is not None:
+                        if s_ev is not None:
+                            s_ev.synchronize()
+                            s_ev = None
+                            s_dirty = False
+                        s_pin = s_lease.tensor[:cur_n]
+                        s_pin.copy_(s[t0:t1])
+                        s_dirty = True
+                        s_b = s_pin.to(device=run_dev, non_blocking=True)
+                        _ev_ps = torch.cuda.Event()
+                        _ev_ps.record(torch.cuda.current_stream(run_dev))
+                        s_ev = _ev_ps
+                    else:
+                        s_b = s[t0:t1].to(device=run_dev)
+                    hr_b = h_res[t0:t1].to(device=run_dev)
+                    res_f = torch.einsum("tij,tjc->tic", hr_b.float(), s_b.float())
+                    del s_b, hr_b
+                    hp_b = h_post[t0:t1].to(device=run_dev)
+                    if out_lease is not None:
+                        if out_ev is not None:
+                            out_ev.synchronize()
+                            out_ev = None
+                            out_dirty = False
+                        out_pin = out_lease.tensor[:cur_n]
+                        out_pin.copy_(out[t0:t1])
+                        out_dirty = True
+                        out_b = out_pin.to(device=run_dev, non_blocking=True)
+                        _ev_po = torch.cuda.Event()
+                        _ev_po.record(torch.cuda.current_stream(run_dev))
+                        out_ev = _ev_po
+                    else:
+                        out_b = out[t0:t1].to(device=run_dev)
+                    res_f.add_(torch.einsum("tn,tc->tnc", hp_b.float(), out_b.float()))
+                    del hp_b, out_b
+                    updated = res_f.to(s.dtype)
+                    del res_f
+                    if s_lease is not None:
+                        s_pin = s_lease.tensor[:cur_n]
+                        # Blocking D2H on the same stream completes after s_b H2D and finishes before CPU copy.
+                        s_pin.copy_(updated, non_blocking=False)
+                        s_ev = None
+                        s_dirty = False
+                        s[t0:t1].copy_(s_pin)
+                    else:
+                        s[t0:t1].copy_(updated.to(device=s.device))
+                    del updated
                 else:
-                    s_b = s[t0:t1].to(device=run_dev)
-                hr_b = h_res[t0:t1].to(device=run_dev)
-                res_f = torch.einsum("tij,tjc->tic", hr_b.float(), s_b.float())
-                del s_b, hr_b
-                hp_b = h_post[t0:t1].to(device=run_dev)
-                if out_pin is not None:
-                    out_pin.copy_(out[t0:t1])
-                    out_b = out_pin.to(device=run_dev, non_blocking=True)
-                else:
-                    out_b = out[t0:t1].to(device=run_dev)
-                res_f.add_(torch.einsum("tn,tc->tnc", hp_b.float(), out_b.float()))
-                del hp_b, out_b
-                updated = res_f.to(s.dtype)
-                del res_f
-                if s_pin is not None:
-                    s_pin.copy_(updated, non_blocking=False)
-                    s[t0:t1].copy_(s_pin)
-                else:
-                    s[t0:t1].copy_(updated.to(device=s.device))
-                del updated
-            else:
-                spread = torch.einsum("tn,tc->tnc", h_post[t0:t1].float(), out[t0:t1].float())
-                updated = (torch.einsum("tij,tjc->tic", h_res[t0:t1].float(), s[t0:t1].float()) + spread).to(s.dtype)
-                s[t0:t1].copy_(updated)
-                del spread, updated
+                    spread = torch.einsum("tn,tc->tnc", h_post[t0:t1].float(), out[t0:t1].float())
+                    updated = (torch.einsum("tij,tjc->tic", h_res[t0:t1].float(), s[t0:t1].float()) + spread).to(s.dtype)
+                    s[t0:t1].copy_(updated)
+                    del spread, updated
+        except BaseException:
+            body_failed = True
+            raise
+        finally:
+            cleanup_sync_exc: Optional[BaseException] = None
+            s_safe = not s_dirty
+            if s_ev is not None:
+                try:
+                    s_ev.synchronize()
+                    s_safe = True
+                except Exception as exc:
+                    s_safe = False
+                    if cleanup_sync_exc is None:
+                        cleanup_sync_exc = exc
+            elif s_dirty:
+                try:
+                    torch.cuda.current_stream(run_dev).synchronize()
+                    s_safe = True
+                except Exception as exc:
+                    s_safe = False
+                    if cleanup_sync_exc is None:
+                        cleanup_sync_exc = exc
+            out_safe = not out_dirty
+            if out_ev is not None:
+                try:
+                    out_ev.synchronize()
+                    out_safe = True
+                except Exception as exc:
+                    out_safe = False
+                    if cleanup_sync_exc is None:
+                        cleanup_sync_exc = exc
+            elif out_dirty:
+                try:
+                    torch.cuda.current_stream(run_dev).synchronize()
+                    out_safe = True
+                except Exception as exc:
+                    out_safe = False
+                    if cleanup_sync_exc is None:
+                        cleanup_sync_exc = exc
+            if s_lease is not None:
+                s_lease.release(safe_to_reuse=s_safe)
+            if out_lease is not None:
+                out_lease.release(safe_to_reuse=out_safe)
+            if cleanup_sync_exc is not None and not body_failed:
+                raise cleanup_sync_exc
         return s
 
 

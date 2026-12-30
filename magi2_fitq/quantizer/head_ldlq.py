@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import logging
 import math
@@ -294,14 +295,33 @@ def _single_rotated_reverse_cholesky_gpu(
                 ctx.__exit__(None, None, None)
 
     if try_fp32:
+        fp32_oom = False
         try:
             return _solve(torch.float32, verify=True)
-        except (torch.linalg.LinAlgError, RuntimeError):
+        except torch.cuda.OutOfMemoryError:
+            fp32_oom = True
+        except torch.linalg.LinAlgError:
             pass
+        if fp32_oom:
+            gc.collect()
+            if gpu.type == "cuda":
+                torch.cuda.empty_cache()
+            logging.warning(
+                "GPU FP32 Cholesky OOM on %s (k=%d); retrying in FP64/CPU fallback",
+                gpu,
+                int(h_mat.shape[0]),
+            )
+    fp64_oom = False
     try:
         return _solve(torch.float64, verify=False)
     except torch.cuda.OutOfMemoryError:
-        torch.cuda.empty_cache()
+        fp64_oom = True
+    if fp64_oom:
+        # Execute CPU FP64 fallback strictly OUTSIDE the OOM exception handler so failed GPU
+        # temporaries are never retained by the active exception traceback before CUDA upload!
+        gc.collect()
+        if gpu.type == "cuda":
+            torch.cuda.empty_cache()
         logging.warning(
             "GPU FP64 Cholesky OOM on %s (k=%d); falling back to CPU FP64 reverse_cholesky",
             gpu,
@@ -312,6 +332,7 @@ def _single_rotated_reverse_cholesky_gpu(
             h_mat.detach().cpu(), damp, device=torch.device("cpu"), rot_in=rot_in, sign_in=sign_cpu, cholesky_dtype="fp64"
         )
         return u_e.to(device=gpu, dtype=torch.float32), dead_e.to(device=gpu)
+    raise AssertionError("Unreachable Cholesky fallback state")
 
 
 @torch.no_grad()
@@ -351,117 +372,140 @@ def _batched_rotated_reverse_cholesky(
         and torch.backends.cuda.matmul.allow_tf32
     )
 
+    def _run_cholesky_chunk(c0_loc: int, c1_loc: int, sub_loc: list[torch.Tensor]) -> None:
+        nonlocal fp64_retry_cnt, bad_info_cnt, bad_diag_cnt, bad_rel_cnt, bad_inv_cnt
+        bsz = c1_loc - c0_loc
+        h_work = torch.empty((bsz, k, k), dtype=solve_dtype, device=gpu)
+        for i, h_mat in enumerate(sub_loc):
+            h_work[i].copy_(h_mat.to(device=gpu, dtype=solve_dtype, non_blocking=False))
+        if not bool(torch.isfinite(h_work).all()):
+            raise ValueError("Batch Hessian contains non-finite values")
+        h_work = (h_work + h_work.transpose(-1, -2)).mul_(0.5)
+        diag = h_work.diagonal(dim1=-2, dim2=-1)
+        dead = diag <= 0
+        live = ~dead
+        if bool(dead.all(dim=1).any()):
+            raise ValueError("Hessian has zero activation energy across all channels")
+        if bool(dead.any()):
+            h_work.masked_fill_(dead.unsqueeze(1) | dead.unsqueeze(2), 0.0)
+        mean_live = torch.where(live, diag, 0.0).sum(dim=1) / live.sum(dim=1).clamp_min(1)
+        diag.add_((float(damp) * mean_live).unsqueeze(1))
+        if bool(dead.any()):
+            diag.masked_fill_(dead, 1.0)
+
+        ctx = interop.ldlq._no_tf32_ctx() if need_tf32_lock else None
+        if ctx is not None:
+            ctx.__enter__()
+        try:
+            if rot_in > 1:
+                h_work = interop.hadamard.rotate_in(h_work.reshape(bsz * k, k), sign_in_gpu, rot_in, dtype=solve_dtype)
+                h_work = h_work.reshape(bsz, k, k).transpose(-1, -2).contiguous()
+                h_work = interop.hadamard.rotate_in(h_work.reshape(bsz * k, k), sign_in_gpu, rot_in, dtype=solve_dtype)
+                h_work = h_work.reshape(bsz, k, k).transpose(-1, -2).contiguous()
+            h_flip = h_work.flip(-2, -1)
+            del h_work
+            chol, info = torch.linalg.cholesky_ex(h_flip, check_errors=False)
+            bad_info = info != 0
+            bad_mask = bad_info
+            v_probe = None
+            if solve_dtype == torch.float32:
+                diag_min = chol.diagonal(dim1=-2, dim2=-1).abs().amin(dim=1)
+                bad_diag = (~torch.isfinite(diag_min)) | (diag_min < 1e-6)
+                gen = torch.Generator(device=gpu).manual_seed(0)
+                v_probe = torch.randn((bsz, k, 4), dtype=solve_dtype, device=gpu, generator=gen)
+                lhs = torch.bmm(chol, torch.bmm(chol.transpose(-1, -2), v_probe))
+                rhs = torch.bmm(h_flip, v_probe)
+                rel = (lhs - rhs).flatten(1).norm(dim=1) / rhs.flatten(1).norm(dim=1).clamp_min(1e-12)
+                del lhs, rhs
+                bad_rel = (~torch.isfinite(rel)) | (rel > 1e-3)
+                bad_info_cnt += int(bad_info.sum().item())
+                bad_diag_cnt += int(bad_diag.sum().item())
+                bad_rel_cnt += int(bad_rel.sum().item())
+                bad_mask = bad_mask | bad_diag | bad_rel
+            del h_flip
+
+            # Solve good experts in one batched triangular solve; only retry truly failing experts in FP64!
+            good_idx = torch.nonzero(~bad_mask, as_tuple=False).flatten()
+            bad_idx = torch.nonzero(bad_mask, as_tuple=False).flatten()
+            if good_idx.numel() > 0:
+                chol_g = chol if bad_idx.numel() == 0 else chol.index_select(0, good_idx)
+                eye = torch.eye(k, dtype=solve_dtype, device=gpu).expand_as(chol_g)
+                inv_g = torch.linalg.solve_triangular(chol_g, eye, upper=False)
+                del eye
+                if solve_dtype == torch.float32 and v_probe is not None:
+                    vp_g = v_probe if bad_idx.numel() == 0 else v_probe.index_select(0, good_idx)
+                    inv_res = (
+                        (torch.bmm(chol_g, torch.bmm(inv_g, vp_g)) - vp_g).flatten(1).norm(dim=1)
+                        / vp_g.flatten(1).norm(dim=1).clamp_min(1e-12)
+                    )
+                    bad_inv = (~torch.isfinite(inv_res)) | (inv_res > 1e-3)
+                    bad_inv_cnt += int(bad_inv.sum().item())
+                else:
+                    bad_inv = ~torch.isfinite(inv_g).flatten(1).all(dim=1)
+                u_g = inv_g.flip(-2, -1).to(torch.float32)
+                del inv_g
+                if bad_idx.numel() == 0 and not bool(bad_inv.any()):
+                    u_out[c0_loc:c1_loc].copy_(u_g)
+                    dead_out[c0_loc:c1_loc].copy_(dead)
+                else:
+                    good_list = good_idx.tolist()
+                    bad_inv_list = bad_inv.tolist()
+                    retry_locals = list(bad_idx.tolist())
+                    for pos, orig_i in enumerate(good_list):
+                        if bad_inv_list[pos]:
+                            retry_locals.append(orig_i)
+                        else:
+                            u_out[c0_loc + orig_i].copy_(u_g[pos])
+                            dead_out[c0_loc + orig_i].copy_(dead[orig_i])
+                    for orig_i in retry_locals:
+                        fp64_retry_cnt += 1
+                        u_e, d_e = _single_rotated_reverse_cholesky_gpu(
+                            sub_loc[orig_i],
+                            damp=damp,
+                            rot_in=rot_in,
+                            sign_in_gpu=sign_in_gpu,
+                            gpu=gpu,
+                            interop=interop,
+                            force_fp64=True,
+                        )
+                        u_out[c0_loc + orig_i].copy_(u_e)
+                        dead_out[c0_loc + orig_i].copy_(d_e)
+                del chol_g, u_g
+            else:
+                for orig_i in range(bsz):
+                    fp64_retry_cnt += 1
+                    u_e, d_e = _single_rotated_reverse_cholesky_gpu(
+                        sub_loc[orig_i],
+                        damp=damp,
+                        rot_in=rot_in,
+                        sign_in_gpu=sign_in_gpu,
+                        gpu=gpu,
+                        interop=interop,
+                        force_fp64=True,
+                    )
+                    u_out[c0_loc + orig_i].copy_(u_e)
+                    dead_out[c0_loc + orig_i].copy_(d_e)
+            del chol, v_probe, dead
+        finally:
+            if ctx is not None:
+                ctx.__exit__(None, None, None)
+
     for c0 in range(0, bsz_total, chol_chunk):
         c1 = min(c0 + chol_chunk, bsz_total)
         sub = h_list[c0:c1]
         bsz = c1 - c0
+        chunk_failed = False
         try:
-            h_work = torch.empty((bsz, k, k), dtype=solve_dtype, device=gpu)
-            for i, h_mat in enumerate(sub):
-                h_work[i].copy_(h_mat.to(device=gpu, dtype=solve_dtype, non_blocking=False))
-            if not bool(torch.isfinite(h_work).all()):
-                raise ValueError("Batch Hessian contains non-finite values")
-            h_work = (h_work + h_work.transpose(-1, -2)).mul_(0.5)
-            diag = h_work.diagonal(dim1=-2, dim2=-1)
-            dead = diag <= 0
-            live = ~dead
-            if bool(dead.all(dim=1).any()):
-                raise ValueError("Hessian has zero activation energy across all channels")
-            if bool(dead.any()):
-                h_work.masked_fill_(dead.unsqueeze(1) | dead.unsqueeze(2), 0.0)
-            mean_live = torch.where(live, diag, 0.0).sum(dim=1) / live.sum(dim=1).clamp_min(1)
-            diag.add_((float(damp) * mean_live).unsqueeze(1))
-            if bool(dead.any()):
-                diag.masked_fill_(dead, 1.0)
-
-            ctx = interop.ldlq._no_tf32_ctx() if need_tf32_lock else None
-            if ctx is not None:
-                ctx.__enter__()
-            try:
-                if rot_in > 1:
-                    h_work = interop.hadamard.rotate_in(h_work.reshape(bsz * k, k), sign_in_gpu, rot_in, dtype=solve_dtype)
-                    h_work = h_work.reshape(bsz, k, k).transpose(-1, -2).contiguous()
-                    h_work = interop.hadamard.rotate_in(h_work.reshape(bsz * k, k), sign_in_gpu, rot_in, dtype=solve_dtype)
-                    h_work = h_work.reshape(bsz, k, k).transpose(-1, -2).contiguous()
-                h_flip = h_work.flip(-2, -1)
-                del h_work
-                chol, info = torch.linalg.cholesky_ex(h_flip, check_errors=False)
-                bad_info = info != 0
-                bad_mask = bad_info
-                v_probe = None
-                if solve_dtype == torch.float32:
-                    diag_min = chol.diagonal(dim1=-2, dim2=-1).abs().amin(dim=1)
-                    bad_diag = (~torch.isfinite(diag_min)) | (diag_min < 1e-6)
-                    gen = torch.Generator(device=gpu).manual_seed(0)
-                    v_probe = torch.randn((bsz, k, 4), dtype=solve_dtype, device=gpu, generator=gen)
-                    lhs = torch.bmm(chol, torch.bmm(chol.transpose(-1, -2), v_probe))
-                    rhs = torch.bmm(h_flip, v_probe)
-                    rel = (lhs - rhs).flatten(1).norm(dim=1) / rhs.flatten(1).norm(dim=1).clamp_min(1e-12)
-                    del lhs, rhs
-                    bad_rel = (~torch.isfinite(rel)) | (rel > 1e-3)
-                    bad_info_cnt += int(bad_info.sum().item())
-                    bad_diag_cnt += int(bad_diag.sum().item())
-                    bad_rel_cnt += int(bad_rel.sum().item())
-                    bad_mask = bad_mask | bad_diag | bad_rel
-                del h_flip
-
-                # Solve good experts in one batched triangular solve; only retry truly failing experts in FP64!
-                good_idx = torch.nonzero(~bad_mask, as_tuple=False).flatten()
-                bad_idx = torch.nonzero(bad_mask, as_tuple=False).flatten()
-                if good_idx.numel() > 0:
-                    chol_g = chol if bad_idx.numel() == 0 else chol.index_select(0, good_idx)
-                    eye = torch.eye(k, dtype=solve_dtype, device=gpu).expand_as(chol_g)
-                    inv_g = torch.linalg.solve_triangular(chol_g, eye, upper=False)
-                    del eye
-                    if solve_dtype == torch.float32 and v_probe is not None:
-                        vp_g = v_probe if bad_idx.numel() == 0 else v_probe.index_select(0, good_idx)
-                        inv_res = (
-                            (torch.bmm(chol_g, torch.bmm(inv_g, vp_g)) - vp_g).flatten(1).norm(dim=1)
-                            / vp_g.flatten(1).norm(dim=1).clamp_min(1e-12)
-                        )
-                        bad_inv = (~torch.isfinite(inv_res)) | (inv_res > 1e-3)
-                        bad_inv_cnt += int(bad_inv.sum().item())
-                    else:
-                        bad_inv = ~torch.isfinite(inv_g).flatten(1).all(dim=1)
-                    u_g = inv_g.flip(-2, -1).to(torch.float32)
-                    del inv_g
-                    if bad_idx.numel() == 0 and not bool(bad_inv.any()):
-                        u_out[c0:c1].copy_(u_g)
-                        dead_out[c0:c1].copy_(dead)
-                    else:
-                        good_list = good_idx.tolist()
-                        bad_inv_list = bad_inv.tolist()
-                        retry_locals = list(bad_idx.tolist())
-                        for pos, orig_i in enumerate(good_list):
-                            if bad_inv_list[pos]:
-                                retry_locals.append(orig_i)
-                            else:
-                                u_out[c0 + orig_i].copy_(u_g[pos])
-                                dead_out[c0 + orig_i].copy_(dead[orig_i])
-                        for orig_i in retry_locals:
-                            fp64_retry_cnt += 1
-                            u_e, d_e = _single_rotated_reverse_cholesky_gpu(
-                                sub[orig_i], damp=damp, rot_in=rot_in, sign_in_gpu=sign_in_gpu, gpu=gpu, interop=interop, force_fp64=True
-                            )
-                            u_out[c0 + orig_i].copy_(u_e)
-                            dead_out[c0 + orig_i].copy_(d_e)
-                    del chol_g, u_g
-                else:
-                    for orig_i in range(bsz):
-                        fp64_retry_cnt += 1
-                        u_e, d_e = _single_rotated_reverse_cholesky_gpu(
-                            sub[orig_i], damp=damp, rot_in=rot_in, sign_in_gpu=sign_in_gpu, gpu=gpu, interop=interop, force_fp64=True
-                        )
-                        u_out[c0 + orig_i].copy_(u_e)
-                        dead_out[c0 + orig_i].copy_(d_e)
-                del chol, v_probe, dead
-            finally:
-                if ctx is not None:
-                    ctx.__exit__(None, None, None)
-        except (torch.cuda.OutOfMemoryError, torch.linalg.LinAlgError, RuntimeError) as exc:
+            _run_cholesky_chunk(c0, c1, sub)
+        except (torch.cuda.OutOfMemoryError, torch.linalg.LinAlgError) as exc:
             oom_exc_cnt += bsz
             last_exc_msg = f"{type(exc).__name__}: {exc}"
-            torch.cuda.empty_cache()
+            chunk_failed = True
+        if chunk_failed:
+            # Exited `_run_cholesky_chunk` + `except` scope so all failed GPU temporaries are released before fallback.
+            gc.collect()
+            if gpu.type == "cuda":
+                torch.cuda.empty_cache()
             for orig_i, h_mat in enumerate(sub):
                 u_e, d_e = _single_rotated_reverse_cholesky_gpu(
                     h_mat, damp=damp, rot_in=rot_in, sign_in_gpu=sign_in_gpu, gpu=gpu, interop=interop, force_fp64=False
@@ -557,13 +601,12 @@ def _quantize_head_bank_batched_cuda(
     panel_size = 128
     max_tiles_launch = 32768
 
-    e0 = 0
-    while e0 < e_cnt:
-        e1 = min(e0 + batch_e, e_cnt)
-        bsz = e1 - e0
+    def _encode_ldlq_batch_attempt(e0_loc: int, e1_loc: int) -> tuple[torch.Tensor, torch.Tensor, float]:
+        """Isolated scope for one batched LDLQ slice so OOM releases ALL provider/GPU temporaries before retry."""
+        bsz = e1_loc - e0_loc
         h_list: list[Optional[torch.Tensor]] = []
         c_list: list[Optional[torch.Tensor]] = []
-        for e in range(e0, e1):
+        for e in range(e0_loc, e1_loc):
             if hc_provider is not None:
                 h_e, c_e = hc_provider(e)
             else:
@@ -574,7 +617,10 @@ def _quantize_head_bank_batched_cuda(
 
         # If any expert in this slice has H=None (mixed provider), fall back cleanly to per-expert loop.
         if any(h_e is None for h_e in h_list):
-            for idx_local, e in enumerate(range(e0, e1)):
+            st_out = torch.empty((bsz, n_out // 16, (k_in // 16) * spec.W), dtype=torch.int32)
+            sr_out = torch.empty((bsz, n_out), dtype=torch.float32)
+            sq_part = 0.0
+            for idx_local, e in enumerate(range(e0_loc, e1_loc)):
                 q = interop.encoder.quantize_matrix(
                     weights_3d[e],
                     code,
@@ -592,120 +638,143 @@ def _quantize_head_bank_batched_cuda(
                     compute_device=gpu,
                     output_device="cpu",
                 )
-                streams[e] = q.streams
-                s_row[e] = q.s_row.float()
+                st_out[idx_local] = q.streams
+                sr_out[idx_local] = q.s_row.float()
                 if math.isfinite(q.sqnr_db):
-                    sqnr_sum += q.sqnr_db
-            del h_list, c_list
-            e0 = e1
-            continue
+                    sq_part += q.sqnr_db
+            return st_out, sr_out, sq_part
 
-        try:
-            # Optional GPTAQ asymmetric shift when alpha > 0 and C is provided (skipped for pure LDLQ alpha == 0).
-            w_src_batch = torch.empty((bsz, n_out, k_in), dtype=torch.float32, device=gpu)
-            for i in range(bsz):
-                c_i = c_list[i]
-                if c_i is not None and gptaq_alpha > 0.0:
-                    w_shifted = interop.ldlq.asymmetric_target_shift(
-                        weights_3d[e0 + i],
-                        h_list[i],
-                        c_i,
-                        damp=damp if gptaq_damp is None else gptaq_damp,
-                        alpha=gptaq_alpha,
-                        max_rel_shift=gptaq_max_rel_shift,
-                        device=gpu,
-                    )
-                    w_src_batch[i].copy_(w_shifted.to(device=gpu, dtype=torch.float32))
-                    del w_shifted
-                else:
-                    w_src_batch[i].copy_(weights_3d[e0 + i].to(device=gpu, dtype=torch.float32))
-
-            u_batch, dead_batch = _batched_rotated_reverse_cholesky(
-                [h_e for h_e in h_list if h_e is not None],
-                damp=damp,
-                rot_in=rot_in,
-                sign_in_gpu=sign_in_gpu,
-                gpu=gpu,
-                interop=interop,
-            )
-            del h_list, c_list
-
-            # Mask dead channels & apply head-shared input Hadamard rotation in one batched call.
-            if bool(dead_batch.any()):
-                work_in = w_src_batch.masked_fill(dead_batch[:, None, :], 0.0)
+        # Optional GPTAQ asymmetric shift when alpha > 0 and C is provided (skipped for pure LDLQ alpha == 0).
+        w_src_batch = torch.empty((bsz, n_out, k_in), dtype=torch.float32, device=gpu)
+        for i in range(bsz):
+            c_i = c_list[i]
+            if c_i is not None and gptaq_alpha > 0.0:
+                w_shifted = interop.ldlq.asymmetric_target_shift(
+                    weights_3d[e0_loc + i],
+                    h_list[i],
+                    c_i,
+                    damp=damp if gptaq_damp is None else gptaq_damp,
+                    alpha=gptaq_alpha,
+                    max_rel_shift=gptaq_max_rel_shift,
+                    device=gpu,
+                )
+                w_src_batch[i].copy_(w_shifted.to(device=gpu, dtype=torch.float32))
+                del w_shifted
             else:
-                work_in = w_src_batch
-            work = interop.hadamard.rotate_weight(
-                work_in.reshape(bsz * n_out, k_in), sign_in_gpu, rot_in, None, 1
+                w_src_batch[i].copy_(weights_3d[e0_loc + i].to(device=gpu, dtype=torch.float32))
+
+        u_batch, dead_batch = _batched_rotated_reverse_cholesky(
+            [h_e for h_e in h_list if h_e is not None],
+            damp=damp,
+            rot_in=rot_in,
+            sign_in_gpu=sign_in_gpu,
+            gpu=gpu,
+            interop=interop,
+        )
+        del h_list, c_list
+
+        # Mask dead channels & apply head-shared input Hadamard rotation in one batched call.
+        if bool(dead_batch.any()):
+            work_in = w_src_batch.masked_fill(dead_batch[:, None, :], 0.0)
+        else:
+            work_in = w_src_batch
+        work = interop.hadamard.rotate_weight(
+            work_in.reshape(bsz * n_out, k_in), sign_in_gpu, rot_in, None, 1
+        ).reshape(bsz, n_out, k_in)
+        if not bool(torch.isfinite(work).all()):
+            raise ValueError("W must produce finite rotated weights")
+        # Save unmasked rotated reference energy for SQNR reporting (matches encoder.py).
+        if bool(dead_batch.any()):
+            ref_rot = interop.hadamard.rotate_weight(
+                w_src_batch.reshape(bsz * n_out, k_in), sign_in_gpu, rot_in, None, 1
             ).reshape(bsz, n_out, k_in)
-            if not bool(torch.isfinite(work).all()):
-                raise ValueError("W must produce finite rotated weights")
-            # Save unmasked rotated reference energy for SQNR reporting (matches encoder.py).
-            if bool(dead_batch.any()):
-                ref_rot = interop.hadamard.rotate_weight(
-                    w_src_batch.reshape(bsz * n_out, k_in), sign_in_gpu, rot_in, None, 1
-                ).reshape(bsz, n_out, k_in)
-            else:
-                ref_rot = work.clone()
-            del w_src_batch, work_in, dead_batch
+        else:
+            ref_rot = work.clone()
+        del w_src_batch, work_in, dead_batch
 
-            rms = torch.linalg.vector_norm(work, dim=2) / math.sqrt(k_in)
-            s_row_gpu = rms.clamp(s_row_min, s_row_max)  # [B, N] fp32
-            s_row_col = s_row_gpu.unsqueeze(2)           # [B, N, 1]
-            packed_gpu = torch.empty((bsz, n_out // 16, k_in // 16, spec.W), device=gpu, dtype=torch.int32)
-            sig_e = ref_rot.double().square().sum(dim=(1, 2))
-            err_e = torch.zeros((bsz,), device=gpu, dtype=torch.float64)
+        rms = torch.linalg.vector_norm(work, dim=2) / math.sqrt(k_in)
+        s_row_gpu = rms.clamp(s_row_min, s_row_max)  # [B, N] fp32
+        s_row_col = s_row_gpu.unsqueeze(2)           # [B, N, 1]
+        packed_gpu = torch.empty((bsz, n_out // 16, k_in // 16, spec.W), device=gpu, dtype=torch.int32)
+        sig_e = ref_rot.double().square().sum(dim=(1, 2))
+        err_e = torch.zeros((bsz,), device=gpu, dtype=torch.float64)
 
-            for first in range(0, k_in, panel_size):
-                end = min(first + panel_size, k_in)
-                p_len = end - first
-                coeffs = u_batch[:, first:end, first:end].contiguous()
-                diag_inv = _batched_diag_block_inv(coeffs, 16)
-                errors = torch.empty((bsz, n_out, p_len), device=gpu, dtype=torch.float32)
+        for first in range(0, k_in, panel_size):
+            end = min(first + panel_size, k_in)
+            p_len = end - first
+            coeffs = u_batch[:, first:end, first:end].contiguous()
+            diag_inv = _batched_diag_block_inv(coeffs, 16)
+            errors = torch.empty((bsz, n_out, p_len), device=gpu, dtype=torch.float32)
 
-                for b_idx, col in enumerate(range(first, end, 16)):
-                    j = col - first
-                    block = work[:, :, col : col + 16]
-                    norm_tiles = (block / s_row_col).reshape(bsz * (n_out // 16), 256).contiguous()
-                    n_tiles = norm_tiles.shape[0]
-                    if n_tiles <= max_tiles_launch:
-                        st_b, q_b = interop.encoder.encode_tiles(spec, norm_tiles, unit, beam_v, starts=starts_v)
-                    else:
-                        st_b = torch.empty((n_tiles, spec.W), device=gpu, dtype=torch.int32)
-                        q_b = torch.empty((n_tiles, 256), device=gpu, dtype=torch.uint8)
-                        for t0 in range(0, n_tiles, max_tiles_launch):
-                            t1 = min(t0 + max_tiles_launch, n_tiles)
-                            st_b[t0:t1], q_b[t0:t1] = interop.encoder.encode_tiles(
-                                spec, norm_tiles[t0:t1], unit, beam_v, starts=starts_v
-                            )
-                    packed_gpu[:, :, col // 16, :] = st_b.reshape(bsz, n_out // 16, spec.W)
-                    q_block = (q_b.reshape(bsz, n_out, 16).float() - spec.centre) * unit * s_row_col
-                    err_e.add_((ref_rot[:, :, col : col + 16] - q_block).double().square().sum(dim=(1, 2)))
-                    residual = block - q_block
-                    error = torch.bmm(residual, diag_inv[:, b_idx])
-                    errors[:, :, j : j + 16] = error
-                    if col + 16 < end:
-                        work[:, :, col + 16 : end].baddbmm_(error, coeffs[:, j : j + 16, j + 16 :], alpha=-1.0)
-                    del norm_tiles, st_b, q_b, q_block, residual, error
+            for b_idx, col in enumerate(range(first, end, 16)):
+                j = col - first
+                block = work[:, :, col : col + 16]
+                norm_tiles = (block / s_row_col).reshape(bsz * (n_out // 16), 256).contiguous()
+                n_tiles = norm_tiles.shape[0]
+                if n_tiles <= max_tiles_launch:
+                    st_b, q_b = interop.encoder.encode_tiles(spec, norm_tiles, unit, beam_v, starts=starts_v)
+                else:
+                    st_b = torch.empty((n_tiles, spec.W), device=gpu, dtype=torch.int32)
+                    q_b = torch.empty((n_tiles, 256), device=gpu, dtype=torch.uint8)
+                    for t0 in range(0, n_tiles, max_tiles_launch):
+                        t1 = min(t0 + max_tiles_launch, n_tiles)
+                        st_b[t0:t1], q_b[t0:t1] = interop.encoder.encode_tiles(
+                            spec, norm_tiles[t0:t1], unit, beam_v, starts=starts_v
+                        )
+                packed_gpu[:, :, col // 16, :] = st_b.reshape(bsz, n_out // 16, spec.W)
+                q_block = (q_b.reshape(bsz, n_out, 16).float() - spec.centre) * unit * s_row_col
+                err_e.add_((ref_rot[:, :, col : col + 16] - q_block).double().square().sum(dim=(1, 2)))
+                residual = block - q_block
+                error = torch.bmm(residual, diag_inv[:, b_idx])
+                errors[:, :, j : j + 16] = error
+                if col + 16 < end:
+                    work[:, :, col + 16 : end].baddbmm_(error, coeffs[:, j : j + 16, j + 16 :], alpha=-1.0)
+                del norm_tiles, st_b, q_b, q_block, residual, error
 
-                if end < k_in:
-                    work[:, :, end:].baddbmm_(errors, u_batch[:, first:end, end:], alpha=-1.0)
-                del coeffs, diag_inv, errors
+            if end < k_in:
+                work[:, :, end:].baddbmm_(errors, u_batch[:, first:end, end:], alpha=-1.0)
+            del coeffs, diag_inv, errors
 
-            streams[e0:e1] = packed_gpu.flatten(2).to("cpu")
-            s_row[e0:e1] = s_row_gpu.to("cpu")
-            sig_cpu = sig_e.cpu().tolist()
-            err_cpu = err_e.cpu().tolist()
-            for sv, ev in zip(sig_cpu, err_cpu):
-                if sv > 0.0 and ev > 0.0:
-                    sqnr_sum += -10.0 * math.log10(ev / sv)
-            del work, ref_rot, u_batch, s_row_gpu, s_row_col, packed_gpu, sig_e, err_e
-            e0 = e1
+        st_cpu = packed_gpu.flatten(2).to("cpu")
+        sr_cpu = s_row_gpu.to("cpu")
+        sq_part = 0.0
+        sig_cpu = sig_e.cpu().tolist()
+        err_cpu = err_e.cpu().tolist()
+        for sv, ev in zip(sig_cpu, err_cpu):
+            if sv > 0.0 and ev > 0.0:
+                sq_part += -10.0 * math.log10(ev / sv)
+        return st_cpu, sr_cpu, sq_part
+
+    e0 = 0
+    while e0 < e_cnt:
+        e1 = min(e0 + batch_e, e_cnt)
+        oom_hit = False
+        try:
+            st_slice, sr_slice, sqnr_part = _encode_ldlq_batch_attempt(e0, e1)
         except torch.cuda.OutOfMemoryError:
-            torch.cuda.empty_cache()
             if batch_e <= 1:
                 raise
-            batch_e = max(1, batch_e // 2)
+            oom_hit = True
+        if oom_hit:
+            # Exited both `_encode_ldlq_batch_attempt` and the `except` scope so all failed tensors
+            # and exception tracebacks are released before reclaiming CUDA cache and halving `batch_e`.
+            gc.collect()
+            if gpu.type == "cuda":
+                torch.cuda.empty_cache()
+            next_batch = max(1, batch_e // 2)
+            logging.warning(
+                "Batched LDLQ OOM on %s at batch_e=%d (e0=%d); freed temporaries and retrying with batch_e=%d",
+                gpu,
+                batch_e,
+                e0,
+                next_batch,
+            )
+            batch_e = next_batch
+            continue
+        streams[e0:e1] = st_slice
+        s_row[e0:e1] = sr_slice
+        sqnr_sum += sqnr_part
+        e0 = e1
 
     return streams, s_row, float(unit), sqnr_sum / max(1, e_cnt)
 

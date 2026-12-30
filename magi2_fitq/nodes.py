@@ -7,7 +7,8 @@ from __future__ import annotations
 import json
 import logging
 import math
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable, Optional
 
 import torch
 import torch.nn.functional as F
@@ -19,6 +20,7 @@ from .config import (
     require_strict_int,
 )
 from .fitq_interop import get_fitq_interop
+from .loader.format import CORE_SHARD_NAME, MANIFEST_NAME
 from .loader.lora import apply_lora_to_handle
 from .loader.model_loader import Magi2ModelHandle, load_magi2_fitq2_checkpoint
 from .model.attention import set_attention_backend
@@ -32,11 +34,25 @@ from .model.sampling import (
     ensure_preview_figure_tokens,
     extract_preview_figure_special_tokens,
     latent_lengths,
+    normalize_preview_prompt,
     refine_preview_latent,
     sample_stream_noise,
 )
 from .model.turbo_vaed import Magi2VideoVAE
 from .quantizer.quantize_magi2 import QUANT_PRESETS, estimate_quantized_plan
+
+
+_CUSTOM_PATH_OPTION = "<custom path>"
+_NONE_TURBO_VAED_OPTION = "<none / use wan_vae>"
+
+# Official SandAI MAGI-2 Flagship Qwen3.5 user-turn rules & marker (matches scripts/build_calib_bundle.py).
+_FLAGSHIP_QWEN_RULES = (
+    "以下是本次请求的参考素材。ref_N 是全局槽位编号；figure_N、video_N、\n"
+    "audio_N 是各模态内的槽位编号。同一行两个编号指同一个参考槽位。\n"
+    "请结合参考素材理解后面的 User Prompt。\n\n"
+)
+_FLAGSHIP_USER_PROMPT_LABEL = "User Prompt:"
+_FLAGSHIP_USER_PROMPT_MARKER = "User Prompt:\n"
 
 
 def _resolve_device(device_choice: str) -> torch.device:
@@ -45,6 +61,313 @@ def _resolve_device(device_choice: str) -> torch.device:
     if device_choice == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return torch.device(device_choice)
+
+
+def _get_comfy_folder_roots(folder_key: str) -> list[Path]:
+    roots: list[Path] = []
+    try:
+        import folder_paths  # type: ignore
+
+        for raw in folder_paths.get_folder_paths(folder_key):
+            p = Path(raw)
+            if p.is_dir():
+                roots.append(p)
+    except Exception:
+        pass
+    return roots
+
+
+def _list_magi2_checkpoints() -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for root in _get_comfy_folder_roots("diffusion_models"):
+        # 1) Direct subdirectories or subdirectories under MAGI-2* containing magi2_fitq_manifest.json / core.safetensors
+        try:
+            magi_subdirs = [d for d in sorted(root.iterdir()) if d.is_dir() and "magi" in d.name.lower()]
+        except OSError:
+            continue
+        for base in (root, *magi_subdirs):
+            if not base.is_dir():
+                continue
+            try:
+                entries = sorted(base.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                if entry.is_dir() and ((entry / MANIFEST_NAME).is_file() or (entry / CORE_SHARD_NAME).is_file()):
+                    rel = entry.relative_to(root).as_posix()
+                    if rel not in seen:
+                        seen.add(rel)
+                        found.append(rel)
+                elif (
+                    entry.is_file()
+                    and entry.suffix == ".safetensors"
+                    and ("magi" in entry.name.lower() or base != root)
+                ):
+                    rel = entry.relative_to(root).as_posix()
+                    if rel not in seen:
+                        seen.add(rel)
+                        found.append(rel)
+    found.append(_CUSTOM_PATH_OPTION)
+    return found
+
+
+def _resolve_magi2_checkpoint_path(checkpoint_dir: str, custom_checkpoint_path: str = "") -> str:
+    explicit = custom_checkpoint_path.strip()
+    if explicit:
+        return explicit
+    selected = checkpoint_dir.strip()
+    if not selected or selected == _CUSTOM_PATH_OPTION:
+        raise ValueError(
+            "MAGI2ModelLoader requires either a discovered checkpoint in `checkpoint_dir` "
+            "or an explicit path in `custom_checkpoint_path`."
+        )
+    if Path(selected).exists():
+        return selected
+    for root in _get_comfy_folder_roots("diffusion_models"):
+        cand = root / selected
+        if cand.exists():
+            return str(cand)
+    return selected
+
+
+def _list_turbo_vaed_dirs() -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for root in _get_comfy_folder_roots("vae"):
+        try:
+            entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith(".") or not entry.is_dir():
+                continue
+            cfg_p = entry / "config.json"
+            w_p = entry / "model.safetensors"
+            if cfg_p.is_file() and w_p.is_file():
+                is_turbo = "turbo" in entry.name.lower() or "magi" in entry.name.lower()
+                if not is_turbo:
+                    try:
+                        cfg_data = json.loads(cfg_p.read_text(encoding="utf-8"))
+                        is_turbo = "decoder_block_out_channels" in cfg_data
+                    except Exception:
+                        is_turbo = False
+                if is_turbo:
+                    rel = entry.relative_to(root).as_posix()
+                    if rel not in seen:
+                        seen.add(rel)
+                        found.append(rel)
+    found.extend([_NONE_TURBO_VAED_OPTION, _CUSTOM_PATH_OPTION])
+    return found
+
+
+def _resolve_turbo_vaed_path(turbo_vaed: str = "", turbo_vaed_dir: str = "") -> Optional[str]:
+    explicit = turbo_vaed_dir.strip()
+    if explicit:
+        return explicit
+    selected = turbo_vaed.strip()
+    if selected == _CUSTOM_PATH_OPTION:
+        raise ValueError(
+            "MAGI2VideoVAELoader: turbo_vaed='<custom path>' requires a non-empty `turbo_vaed_dir` path."
+        )
+    if not selected or selected == _NONE_TURBO_VAED_OPTION:
+        return None
+    if Path(selected).exists():
+        return selected
+    for root in _get_comfy_folder_roots("vae"):
+        cand = root / selected
+        if cand.exists():
+            return str(cand)
+    return selected
+
+
+def _list_audio_vae_paths() -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for root in _get_comfy_folder_roots("vae"):
+        try:
+            entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            is_audio_dir = entry.is_dir() and (
+                (entry / "pretrained_weight" / "ear_vae_44k.pyt").is_file()
+                or (entry / "model_config.json").is_file()
+                or "ear_vae" in entry.name.lower()
+                or "stable_audio" in entry.name.lower()
+                or "stable-audio" in entry.name.lower()
+            )
+            is_audio_file = entry.is_file() and (
+                entry.suffix == ".pyt"
+                or (
+                    entry.suffix in (".safetensors", ".ckpt")
+                    and ("ear_vae" in entry.name.lower() or "stable_audio" in entry.name.lower())
+                )
+            )
+            if is_audio_dir or is_audio_file:
+                rel = entry.relative_to(root).as_posix()
+                if rel not in seen:
+                    seen.add(rel)
+                    found.append(rel)
+    found.append(_CUSTOM_PATH_OPTION)
+    return found
+
+
+def _resolve_audio_vae_path(audio_vae_path: str, custom_audio_vae_path: str = "") -> str:
+    explicit = custom_audio_vae_path.strip()
+    if explicit:
+        return explicit
+    selected = audio_vae_path.strip()
+    if not selected or selected == _CUSTOM_PATH_OPTION:
+        raise ValueError(
+            "MAGI2AudioVAELoader requires either a discovered Audio VAE in `audio_vae_path` "
+            "or an explicit path in `custom_audio_vae_path`."
+        )
+    if Path(selected).exists():
+        return selected
+    for root in _get_comfy_folder_roots("vae"):
+        cand = root / selected
+        if cand.exists():
+            return str(cand)
+    return selected
+
+
+def _autodiscover_ear_vae_stats(resolved_audio_path: str, explicit_stats_path: str) -> Optional[str]:
+    explicit = explicit_stats_path.strip()
+    if explicit:
+        return explicit
+    p = Path(resolved_audio_path)
+    candidates = (
+        p / "audio_latent_stats.safetensors",
+        p.parent / "audio_latent_stats.safetensors",
+        p.parent.parent / "audio_latent_stats.safetensors",
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _check_comfy_interrupted() -> None:
+    try:
+        import comfy.model_management as _cmm  # type: ignore
+
+        _cmm.throw_exception_if_processing_interrupted()
+    except ImportError:
+        pass
+
+
+def _make_comfy_step_callback(total_steps: int) -> Callable[[int, int], None]:
+    pbar = None
+    try:
+        from comfy.utils import ProgressBar  # type: ignore
+
+        pbar = ProgressBar(max(1, int(total_steps)))
+    except Exception:
+        pbar = None
+
+    def _on_step(step_done: int, total: int) -> None:
+        if pbar is not None:
+            pbar.update_absolute(int(step_done), max(1, int(total)))
+        _check_comfy_interrupted()
+
+    return _on_step
+
+
+def _find_subseq(seq: list[int], needle: list[int], after: int = 0) -> int:
+    if not needle:
+        return after
+    limit = len(seq) - len(needle) + 1
+    for i in range(max(0, after), limit):
+        if seq[i : i + len(needle)] == needle:
+            return i
+    return -1
+
+
+def _extract_qwen35_hf_tokenizer(clip: Any) -> Optional[Any]:
+    """Return the underlying HF tokenizer when `clip` wraps ComfyUI's Qwen3.5 tokenizer, else None."""
+    tok_wrapper = getattr(clip, "tokenizer", None)
+    if tok_wrapper is None:
+        return None
+    clip_attr = getattr(tok_wrapper, "clip", None)
+    inner = getattr(tok_wrapper, clip_attr, None) if isinstance(clip_attr, str) else None
+    hf_tok = getattr(inner, "tokenizer", None) if inner is not None else None
+    if hf_tok is None or not hasattr(hf_tok, "encode") or not hasattr(hf_tok, "get_vocab"):
+        return None
+    # Only engage chat-template slicing on Qwen-style chat tokenizers (with `<|im_start|>` / `llama_template`).
+    if not hasattr(tok_wrapper, "llama_template"):
+        return None
+    try:
+        vocab = hf_tok.get_vocab()
+        if "<|im_start|>" not in vocab or "<|im_end|>" not in vocab:
+            return None
+    except Exception:
+        return None
+    return hf_tok
+
+
+def _encode_clip_with_magi2_format(
+    clip: Any,
+    prompt: str,
+    *,
+    prompt_format: str = "flagship",
+    clip_layer: int = -3,
+) -> tuple[torch.Tensor, Any]:
+    """Encode prompt via ComfyUI `CLIP` matching official SandAI Flagship/Preview conventions."""
+    active_clip = clip
+    if int(clip_layer) != 0 and hasattr(clip, "clone") and hasattr(clip, "clip_layer"):
+        active_clip = clip.clone()
+        active_clip.clip_layer(int(clip_layer))
+
+    fmt = str(prompt_format).strip().lower()
+    if fmt not in ("flagship", "preview", "raw"):
+        raise ValueError(f"Unsupported MAGI2Conditioning prompt_format={prompt_format!r}; expected 'flagship', 'preview', or 'raw'")
+
+    hf_tok = _extract_qwen35_hf_tokenizer(active_clip)
+    prompt_start = 0
+
+    if fmt == "flagship" and hf_tok is not None and not prompt.startswith("<|im_start|>"):
+        chat_prompt = f"<|im_start|>user\n{_FLAGSHIP_QWEN_RULES}{_FLAGSHIP_USER_PROMPT_MARKER}{prompt}<|im_end|>\n"
+        try:
+            tokens = active_clip.tokenize(chat_prompt, skip_template=True)
+        except TypeError:
+            tokens = active_clip.tokenize(chat_prompt)
+        if isinstance(tokens, dict) and tokens:
+            first_key = next(iter(tokens))
+            batch0 = tokens[first_key][0] if tokens[first_key] else []
+            token_ids = [int(t[0]) for t in batch0 if isinstance(t, (tuple, list)) and isinstance(t[0], int)]
+            label_ids = hf_tok.encode(_FLAGSHIP_USER_PROMPT_LABEL, add_special_tokens=False)
+            delim_ids = hf_tok.encode("\n", add_special_tokens=False)
+            label_pos = _find_subseq(token_ids, label_ids)
+            if label_pos >= 0:
+                sep = label_pos + len(label_ids)
+                if delim_ids and token_ids[sep : sep + len(delim_ids)] == delim_ids:
+                    prompt_start = sep + len(delim_ids)
+                else:
+                    prompt_start = sep
+    elif fmt == "preview":
+        norm_prompt = normalize_preview_prompt(prompt)
+        if hf_tok is not None:
+            try:
+                tokens = active_clip.tokenize(norm_prompt, skip_template=True)
+            except TypeError:
+                tokens = active_clip.tokenize(norm_prompt)
+        else:
+            tokens = active_clip.tokenize(norm_prompt)
+    else:
+        tokens = active_clip.tokenize(prompt)
+
+    cond_out = active_clip.encode_from_tokens_scheduled(tokens)
+    text_tensor = cond_out[0][0]
+    if text_tensor.ndim == 3:
+        text_tensor = text_tensor[0]
+    if prompt_start > 0 and prompt_start < int(text_tensor.shape[0]):
+        text_tensor = text_tensor[prompt_start:]
+    return text_tensor, tokens
 
 
 class MAGI2PlanInfo:
@@ -86,17 +409,23 @@ class MAGI2ModelLoader:
 
     @classmethod
     def INPUT_TYPES(cls) -> dict[str, Any]:
+        ckpt_choices = _list_magi2_checkpoints()
         return {
             "required": {
                 "checkpoint_dir": (
-                    "STRING",
+                    ckpt_choices,
                     {
-                        "default": "",
-                        "multiline": False,
-                        "tooltip": "Path to a layer-sharded MAGI-2 FITQ 2.0 checkpoint directory OR a single unified .safetensors file.",
+                        "default": ckpt_choices[0],
+                        "tooltip": "Select a discovered MAGI-2 FITQ 2.0 checkpoint directory or single unified .safetensors file (or '<custom path>' + custom_checkpoint_path).",
                     },
                 ),
-                "load_mode": (["auto", "hybrid", "nvme_streaming", "resident"], {"default": "auto"}),
+                "load_mode": (
+                    ["auto", "hybrid", "nvme_streaming", "resident"],
+                    {
+                        "default": "auto",
+                        "tooltip": "'auto' selects resident/hybrid/nvme_streaming strictly within ram_cache_gb & ram_reserve_gb; explicit 'resident' forces full host-RAM loading.",
+                    },
+                ),
                 "head_buffer_slots": ([2, 1], {"default": 2}),
                 "device": (["auto", "cuda", "cpu"], {"default": "auto"}),
                 "dtype": (["bfloat16", "float16", "float32"], {"default": "bfloat16"}),
@@ -163,7 +492,7 @@ class MAGI2ModelLoader:
                         "min": -1.0,
                         "max": 1024.0,
                         "step": 1.0,
-                        "tooltip": "Hybrid RAM MoE layer cache budget in GiB (-1 = auto independent of GPU VRAM, 0 = disabled).",
+                        "tooltip": "Host-RAM MoE layer cache budget in GiB (-1 = auto, 0 = disable RAM caching under load_mode='auto', >0 = explicit cap respected by auto & hybrid).",
                     },
                 ),
                 "ram_reserve_gb": (
@@ -173,7 +502,7 @@ class MAGI2ModelLoader:
                         "min": -1.0,
                         "max": 256.0,
                         "step": 1.0,
-                        "tooltip": "Host RAM safety reserve floor in GiB (-1 = auto).",
+                        "tooltip": "Host RAM safety reserve floor in GiB (-1 = auto; enforced by load_mode='auto' and 'hybrid').",
                     },
                 ),
                 "moe_workspace_gb": (
@@ -215,7 +544,15 @@ class MAGI2ModelLoader:
                     {
                         "default": "",
                         "multiline": False,
-                        "tooltip": "Optional single-process Head-Parallel Multi-GPU MoE devices ('' = single GPU, 'auto' = all CUDA GPUs on non-legacy, or comma-separated e.g. '0,1' / 'cuda:0,cuda:1,cuda:2,cuda:3').",
+                        "tooltip": "Optional single-process Head-Parallel Multi-GPU MoE devices ('' = single GPU, 'auto' = all CUDA GPUs on non-legacy, 'all' = all visible CUDA GPUs, or comma-separated e.g. '0,1' / 'cuda:0,cuda:1,cuda:2,cuda:3').",
+                    },
+                ),
+                "custom_checkpoint_path": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": "Optional explicit path to a layer-sharded checkpoint directory or unified .safetensors file (overrides checkpoint_dir when non-empty).",
                     },
                 ),
             },
@@ -248,13 +585,24 @@ class MAGI2ModelLoader:
         io_threads: int = 0,
         cache_placement: str = "spaced",
         moe_devices: str = "",
+        custom_checkpoint_path: str = "",
     ) -> tuple[Magi2ModelHandle]:
         set_attention_backend(attention_backend)  # type: ignore[arg-type]
         get_fitq_interop().ensure_comfy_bridge_installed()
+        for fname, fval in (
+            ("gpu_cache_gb", gpu_cache_gb),
+            ("ram_cache_gb", ram_cache_gb),
+            ("ram_reserve_gb", ram_reserve_gb),
+            ("moe_workspace_gb", moe_workspace_gb),
+        ):
+            fv = float(fval)
+            if not math.isfinite(fv):
+                raise ValueError(f"MAGI2ModelLoader.{fname} must be a finite float, got {fval!r}")
+        resolved_ckpt = _resolve_magi2_checkpoint_path(checkpoint_dir, custom_checkpoint_path)
         dt = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[dtype]
         exp_sha = expected_sha256.strip() or None
         handle = load_magi2_fitq2_checkpoint(
-            checkpoint_dir,
+            resolved_ckpt,
             load_mode=load_mode,
             core_offload=core_offload,
             activation_offload=activation_offload,
@@ -411,10 +759,11 @@ class MAGI2FITQLoRALoader:
 
 
 class MAGI2VideoVAELoader:
-    """Attach ComfyUI's native Wan2.2 VAE (encode/decode) and optional MAGI-2-TurboVAED (fast decode)."""
+    """Attach ComfyUI's native Wan2.2 VAE (encode/decode) and/or built-in MAGI-2-TurboVAED (fast decode)."""
 
     @classmethod
     def INPUT_TYPES(cls) -> dict[str, Any]:
+        turbo_choices = _list_turbo_vaed_dirs()
         return {
             "required": {
                 "device": (["auto", "cuda", "cpu"], {"default": "auto"}),
@@ -422,7 +771,21 @@ class MAGI2VideoVAELoader:
             },
             "optional": {
                 "wan_vae": ("VAE",),
-                "turbo_vaed_dir": ("STRING", {"default": "", "multiline": False}),
+                "turbo_vaed": (
+                    turbo_choices,
+                    {
+                        "default": turbo_choices[0],
+                        "tooltip": "Select a discovered MAGI-2-TurboVAED folder under models/vae/ (or '<none / use wan_vae>' / '<custom path>' + turbo_vaed_dir).",
+                    },
+                ),
+                "turbo_vaed_dir": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": "Optional explicit path to a MAGI-2-TurboVAED directory or model.safetensors (overrides turbo_vaed when non-empty).",
+                    },
+                ),
             },
         }
 
@@ -436,10 +799,15 @@ class MAGI2VideoVAELoader:
         device: str,
         dtype: str,
         wan_vae: Any = None,
+        turbo_vaed: str = _NONE_TURBO_VAED_OPTION,
         turbo_vaed_dir: str = "",
     ) -> tuple[Magi2VideoVAE]:
         dt = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[dtype]
-        vdir = turbo_vaed_dir.strip() or None
+        vdir = _resolve_turbo_vaed_path(turbo_vaed, turbo_vaed_dir)
+        if wan_vae is None and vdir is None:
+            raise ValueError(
+                "MAGI2VideoVAELoader requires either a connected `wan_vae` or a selected `turbo_vaed` / `turbo_vaed_dir`."
+            )
         vae = Magi2VideoVAE.from_paths(
             wan_vae=wan_vae,
             turbo_vaed_dir=vdir,
@@ -454,14 +822,36 @@ class MAGI2AudioVAELoader:
 
     @classmethod
     def INPUT_TYPES(cls) -> dict[str, Any]:
+        audio_choices = _list_audio_vae_paths()
         return {
             "required": {
-                "audio_vae_path": ("STRING", {"default": "", "multiline": False}),
+                "audio_vae_path": (
+                    audio_choices,
+                    {
+                        "default": audio_choices[0],
+                        "tooltip": "Select a discovered EAR_VAE or Stable Audio Open VAE under models/vae/ (or '<custom path>' + custom_audio_vae_path).",
+                    },
+                ),
                 "vae_type": (["auto", "stable_audio_open", "ear_vae"], {"default": "auto"}),
                 "device": (["auto", "cuda", "cpu"], {"default": "auto"}),
             },
             "optional": {
-                "audio_latent_stats_path": ("STRING", {"default": "", "multiline": False}),
+                "audio_latent_stats_path": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": "Optional path to EAR-VAE audio_latent_stats.safetensors (auto-detected when placed alongside EAR_VAE).",
+                    },
+                ),
+                "custom_audio_vae_path": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": "Optional explicit path to an Audio VAE directory or checkpoint file (overrides audio_vae_path when non-empty).",
+                    },
+                ),
             },
         }
 
@@ -476,10 +866,12 @@ class MAGI2AudioVAELoader:
         vae_type: str,
         device: str,
         audio_latent_stats_path: str = "",
+        custom_audio_vae_path: str = "",
     ) -> tuple[Magi2AudioVAE]:
-        stats_p = audio_latent_stats_path.strip() or None
+        resolved_path = _resolve_audio_vae_path(audio_vae_path, custom_audio_vae_path)
+        stats_p = _autodiscover_ear_vae_stats(resolved_path, audio_latent_stats_path)
         vae = Magi2AudioVAE.from_checkpoint(
-            audio_vae_path,
+            resolved_path,
             vae_type=vae_type,
             stats_path=stats_p,
             device=_resolve_device(device),
@@ -597,6 +989,23 @@ class MAGI2Conditioning:
                 "ref_image_special_token_embedding": ("TENSOR",),
                 "extract_preview_figure_tokens": ("BOOLEAN", {"default": False}),
                 "ref_audio": ("AUDIO",),
+                "prompt_format": (
+                    ["flagship", "preview", "raw"],
+                    {
+                        "default": "flagship",
+                        "tooltip": "'flagship' applies SandAI MAGI-2 Flagship Qwen3.5 rules wrapper and slices tokens from 'User Prompt:\\n' onward; 'preview' normalizes prompt with skip_template; 'raw' passes prompt unmodified.",
+                    },
+                ),
+                "clip_layer": (
+                    "INT",
+                    {
+                        "default": -3,
+                        "min": -64,
+                        "max": 0,
+                        "step": 1,
+                        "tooltip": "Qwen3.5 hidden layer index (-3 = official MAGI-2 Layer 61 / hidden_states[-3]; 0 = leave CLIP unchanged).",
+                    },
+                ),
             },
         }
 
@@ -616,6 +1025,8 @@ class MAGI2Conditioning:
         ref_image_special_token_embedding: torch.Tensor | None = None,
         extract_preview_figure_tokens: bool = False,
         ref_audio: dict[str, Any] | None = None,
+        prompt_format: str = "flagship",
+        clip_layer: int = -3,
     ) -> tuple[dict[str, Any]]:
         num_ref_imgs = int(ref_image.shape[0]) if ref_image is not None else 0
         used_prompt = (
@@ -623,11 +1034,17 @@ class MAGI2Conditioning:
             if (extract_preview_figure_tokens and num_ref_imgs > 0 and ref_image_special_token_embedding is None)
             else prompt
         )
-        tokens = clip.tokenize(used_prompt)
-        cond_out = clip.encode_from_tokens_scheduled(tokens)
-        text_tensor = cond_out[0][0]
-        if text_tensor.ndim == 3:
-            text_tensor = text_tensor[0]
+        effective_format = (
+            "preview"
+            if (extract_preview_figure_tokens and num_ref_imgs > 0 and prompt_format == "flagship")
+            else prompt_format
+        )
+        text_tensor, tokens = _encode_clip_with_magi2_format(
+            clip,
+            used_prompt,
+            prompt_format=effective_format,
+            clip_layer=int(clip_layer),
+        )
 
         ff_lat = None
         if first_frame is not None:
@@ -840,6 +1257,7 @@ class MAGI2Sampler:
                 device=dev,
             )
 
+        _check_comfy_interrupted()
         denoise_fn = denoise_unipc if scheduler == "unipc" else denoise_euler
         out_v, out_a = denoise_fn(
             model,
@@ -855,6 +1273,7 @@ class MAGI2Sampler:
             audio_cfg_scale=float(audio_cfg),
             video_cfg_trick_frames=int(cfg_trick_frames),
             video_cfg_trick_value=float(cfg_trick_value),
+            step_callback=_make_comfy_step_callback(int(steps)),
         )
         return (
             {
@@ -916,6 +1335,7 @@ class MAGI2Refiner:
         dev = model.sampling_device
         stage1_v = av_latent["video"].to(dev)
         neg_text = None if negative is None else negative["text"]
+        _check_comfy_interrupted()
         refined_v = refine_preview_latent(
             model,
             stage1_v,
@@ -930,6 +1350,7 @@ class MAGI2Refiner:
             video_cfg_trick_frames=int(cfg_trick_frames),
             video_cfg_trick_value=float(cfg_trick_value),
             seed=int(seed),
+            step_callback=_make_comfy_step_callback(int(steps)),
         )
         t_ref, h_ref, w_ref = int(refined_v.shape[1]), int(refined_v.shape[2]), int(refined_v.shape[3])
         return (

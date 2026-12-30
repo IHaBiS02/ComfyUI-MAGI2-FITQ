@@ -13,6 +13,7 @@ import logging
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import stat
 import struct
@@ -34,7 +35,11 @@ from ..loader.format import (
     CORE_SHARD_NAME,
     FORMAT_VERSION,
     MANIFEST_NAME,
+    _atomic_save_safetensors_exclusive,
+    _create_exclusive_temp_file,
     _encode_json_u8,
+    _fsync_dir,
+    _fsync_fd_strict,
     _merge_safetensors_streaming,
     acquire_checkpoint_lock,
     merge_sharded_to_single_safetensors,
@@ -877,26 +882,118 @@ def _validate_output_destination(src: Path, dst: Path, *, overwrite: bool) -> No
             _verify_exclusively_owned_checkpoint_dir(dst)
 
 
-def _validate_auxiliary_output_path(src: Path, aux_path: Path, *, overwrite: bool, label: str = "auxiliary output") -> None:
-    """Prevent auxiliary output files (e.g. sensitivity JSON) from overwriting source files, symlinks, or unauthorized files."""
+def _canonical_target_path(p: Path) -> Path:
+    """Resolve parent directory canonically while preserving final filename (does not follow target leaf symlink)."""
+    return p.parent.resolve() / p.name
+
+
+def _validate_auxiliary_output_path(
+    src: Path,
+    aux_path: Path,
+    *,
+    overwrite: bool,
+    label: str = "auxiliary output",
+    forbidden_dirs: Sequence[Optional[Path]] = (),
+    forbidden_files: Sequence[Optional[Path]] = (),
+) -> None:
+    """Prevent auxiliary output files from overwriting source, destination, resume dirs, lockfiles, symlinks, or colliding outputs."""
     if aux_path.is_symlink():
         raise ValueError(f"Refusing to write {label} to symlink path: {aux_path}")
     if aux_path.exists() and aux_path.is_dir():
         raise ValueError(f"{label} path is a directory, expected file path: {aux_path}")
+    aux_res = _canonical_target_path(aux_path)
     src_res = src.resolve()
-    aux_res = aux_path.resolve()
-    if aux_res == src_res:
-        raise ValueError(f"{label} path must differ from source directory: {aux_res}")
-    try:
-        aux_res.relative_to(src_res)
-        raise ValueError(f"Refusing to write {label} inside source checkpoint directory {src_res}: {aux_res}")
-    except ValueError as exc:
-        if "Refusing to write" in str(exc):
-            raise
+    check_dirs: list[tuple[str, Path]] = [("source checkpoint directory", src_res)]
+    for fdir in forbidden_dirs:
+        if fdir is not None:
+            check_dirs.append(("protected directory", fdir.resolve()))
+    for dlabel, d_res in check_dirs:
+        if aux_res == d_res or d_res in aux_res.parents or aux_res in d_res.parents:
+            raise ValueError(f"Refusing to write {label} overlapping {dlabel} {d_res}: {aux_res}")
+    reserved_files: set[Path] = {
+        src_res.parent / f".{src_res.name}.publish.lock",
+        src_res.parent / f".{src_res.name}.resume.lock",
+    }
+    for _, d_res in check_dirs:
+        reserved_files.add(d_res.parent / f".{d_res.name}.publish.lock")
+        reserved_files.add(d_res.parent / f".{d_res.name}.resume.lock")
+    for ff in forbidden_files:
+        if ff is not None:
+            reserved_files.add(_canonical_target_path(ff))
+    if aux_res in reserved_files:
+        raise ValueError(f"Refusing to write {label} over reserved lock/output path: {aux_res}")
     if aux_path.exists() and not overwrite:
         raise FileExistsError(
             f"{label} file {aux_path} already exists; pass overwrite=True / --overwrite to replace it."
         )
+
+
+def _validate_all_publication_paths(
+    *,
+    src: Path,
+    dst: Optional[Path],
+    resume_dir: Optional[Path],
+    save_sensitivity_path: Optional[Path],
+    extra_output_files: Sequence[Optional[Path]] = (),
+    probe_only: bool = False,
+) -> None:
+    """Comprehensive pre-flight collision validation across source, destination, resume, locks, sensitivity, and extra outputs."""
+    src_res = src.resolve()
+    dst_res = dst.resolve() if (dst is not None and not probe_only) else None
+    rdir_res = resume_dir.resolve() if resume_dir is not None else None
+
+    if dst is not None and not probe_only:
+        if dst.is_symlink():
+            raise ValueError(f"Refusing to use symlink output directory: {dst}")
+        if _paths_overlap(src_res, dst_res):  # type: ignore[arg-type]
+            raise ValueError(f"output_dir {dst_res} must not overlap source_dir {src_res}")
+    if resume_dir is not None:
+        if resume_dir.is_symlink():
+            raise ValueError(f"Refusing to use symlink resume_dir: {resume_dir}")
+        if resume_dir.exists() and not resume_dir.is_dir():
+            raise ValueError(f"resume_dir exists and is not a directory: {resume_dir}")
+        if _paths_overlap(rdir_res, src_res):  # type: ignore[arg-type]
+            raise ValueError(f"resume_dir {rdir_res} must not overlap source_dir {src_res}")
+        if dst_res is not None and _paths_overlap(rdir_res, dst_res):  # type: ignore[arg-type]
+            raise ValueError(f"resume_dir {rdir_res} must not overlap output_dir {dst_res}")
+
+    protected_dirs: list[Path] = [src_res]
+    if dst_res is not None:
+        protected_dirs.append(dst_res)
+    if rdir_res is not None:
+        protected_dirs.append(rdir_res)
+
+    reserved_locks: set[Path] = set()
+    for d in protected_dirs:
+        reserved_locks.add(d.parent / f".{d.name}.publish.lock")
+        reserved_locks.add(d.parent / f".{d.name}.resume.lock")
+
+    aux_specs: list[tuple[str, Path]] = []
+    if save_sensitivity_path is not None:
+        aux_specs.append(("save_sensitivity_path", save_sensitivity_path))
+    for idx, ef in enumerate(extra_output_files):
+        if ef is None:
+            continue
+        ef_p = Path(ef)
+        aux_specs.append((f"extra_output[{idx}]", ef_p))
+        ef_res = _canonical_target_path(ef_p)
+        reserved_locks.add(ef_res.parent / f".{ef_res.name}.publish.lock")
+
+    seen_aux: dict[Path, str] = {}
+    for label, aux_p in aux_specs:
+        if aux_p.is_symlink():
+            raise ValueError(f"Refusing to write {label} to symlink path: {aux_p}")
+        if aux_p.exists() and aux_p.is_dir():
+            raise ValueError(f"{label} path is a directory, expected file path: {aux_p}")
+        aux_res = _canonical_target_path(aux_p)
+        for pdir in protected_dirs:
+            if aux_res == pdir or pdir in aux_res.parents or aux_res in pdir.parents:
+                raise ValueError(f"Refusing to write {label} overlapping protected directory {pdir}: {aux_res}")
+        if aux_res in reserved_locks:
+            raise ValueError(f"Refusing to write {label} over reserved lockfile path: {aux_res}")
+        if aux_res in seen_aux:
+            raise ValueError(f"Output path collision between {seen_aux[aux_res]} and {label}: {aux_res}")
+        seen_aux[aux_res] = label
 
 
 def _acquire_destination_lock(dst: Path) -> tuple[int, Path]:
@@ -909,6 +1006,57 @@ def _acquire_destination_lock(dst: Path) -> tuple[int, Path]:
 
 def _release_destination_lock(fd: int, lock_path: Path) -> None:
     """Release exclusive OS lock without unlinking the stable lockfile inode."""
+    release_checkpoint_lock(fd)
+
+
+def _acquire_resume_dir_lock(rdir: Path) -> int:
+    """Acquire non-blocking exclusive OS lock on sibling `.{rdir.name}.resume.lock` to serialize resume writers."""
+    if rdir.is_symlink():
+        raise ValueError(f"Refusing to lock symlink resume_dir: {rdir}")
+    rdir.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = rdir.parent / f".{rdir.name}.resume.lock"
+    if lock_path.is_symlink():
+        raise ValueError(f"Refusing to use symlink resume lock path: {lock_path}")
+    if sys.platform == "win32":
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Resume lock path is not a regular file: {lock_path}")
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except BaseException as exc:
+            os.close(fd)
+            if isinstance(exc, OSError):
+                raise BlockingIOError(
+                    f"Another MAGI2-FITQ process holds the exclusive resume lock for {rdir} ({lock_path})"
+                ) from exc
+            raise
+        return fd
+
+    import fcntl
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | nofollow, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Resume lock path is not a regular file: {lock_path}")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException as exc:
+        os.close(fd)
+        if isinstance(exc, OSError):
+            raise BlockingIOError(
+                f"Another MAGI2-FITQ process holds the exclusive resume lock for {rdir} ({lock_path})"
+            ) from exc
+        raise
+    return fd
+
+
+def _release_resume_dir_lock(fd: Optional[int]) -> None:
+    """Release exclusive resume OS lock without unlinking the stable lockfile inode."""
     release_checkpoint_lock(fd)
 
 
@@ -1378,56 +1526,338 @@ def _quantize_and_record_core_linears_parallel(
             )
 
 
-@torch.no_grad()
-def _atomic_save_safetensors(tensors: dict[str, torch.Tensor], dst_path: Path) -> None:
-    tmp = dst_path.parent / f".{dst_path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+def _read_json_nofollow(path: Path) -> Any:
+    """Read a JSON regular file via `O_RDONLY|O_NOFOLLOW` + `S_ISREG` so symlinks are never followed."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if path.is_symlink():
+        raise ValueError(f"Refusing to read symlink JSON path: {path}")
+    fd = os.open(str(path), os.O_RDONLY | nofollow)
     try:
-        save_file(tensors, str(tmp))
-        os.replace(tmp, dst_path)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Expected regular JSON file, got non-regular path: {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            return json.loads(fh.read().decode("utf-8"))
     finally:
-        tmp.unlink(missing_ok=True)
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _stat_file_identity(path: Path) -> Optional[list[int]]:
+    """Return `[st_dev, st_ino]` for an owned regular non-symlink file, else None."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return [int(st.st_dev), int(st.st_ino)]
+
+
+@torch.no_grad()
+def _atomic_save_safetensors(tensors: dict[str, torch.Tensor], dst_path: Path) -> tuple[str, int]:
+    return _atomic_save_safetensors_exclusive(dst_path, tensors, overwrite=True)
 
 
 def _atomic_write_json(payload: dict[str, Any], dst_path: Path) -> None:
-    tmp = dst_path.parent / f".{dst_path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+    raw = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
+    fd, tmp = _create_exclusive_temp_file(dst_path)
+    fd_owned = True
     try:
-        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        with os.fdopen(fd, "wb") as fh:
+            fd_owned = False
+            fh.write(raw)
+            fh.flush()
+            _fsync_fd_strict(fh.fileno())
+        if dst_path.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink destination: {dst_path}")
         os.replace(tmp, dst_path)
-    finally:
+        _fsync_dir(dst_path.parent)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         tmp.unlink(missing_ok=True)
+        raise
 
 
 def _atomic_torch_save(payload: Any, dst_path: Path) -> None:
-    tmp = dst_path.parent / f".{dst_path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+    fd, tmp = _create_exclusive_temp_file(dst_path)
+    fd_owned = True
     try:
-        torch.save(payload, str(tmp))
+        with os.fdopen(fd, "wb") as fh:
+            fd_owned = False
+            torch.save(payload, fh)
+            fh.flush()
+            _fsync_fd_strict(fh.fileno())
+        if dst_path.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink destination: {dst_path}")
         os.replace(tmp, dst_path)
-    finally:
+        _fsync_dir(dst_path.parent)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         tmp.unlink(missing_ok=True)
+        raise
+
+
+_RESUME_OWNER_MARKER = ".magi2_fitq_resume_owner.json"
+_RESUME_STATE_NAME = "resume_state.json"
+_HF_STREAM_GEN_NAME = ".hf_stream_gen.json"
+_POST_PUBLISH_JOURNAL_NAME = ".post_publish_journal.json"
+_MAGI2_OWNED_ARTIFACT_RE = re.compile(
+    r"^(?:"
+    r"resume_state\.json|"
+    r"probe_resume_state\.json|"
+    r"\.hf_stream_gen\.json|"
+    r"\.post_publish_journal\.json|"
+    r"\.core_part_non_layer\.safetensors|"
+    r"\.core_part_layer_\d+\.safetensors|"
+    r"\.calib_hidden_after_layer_\d+\.(?:safetensors|pt)|"
+    r"moe_layer_\d+\.safetensors|"
+    r"core\.safetensors|"
+    r"config\.json|"
+    r"magi2_fitq_manifest\.json"
+    r")$"
+)
+_MAGI2_OWNED_TEMP_RE = re.compile(
+    r"^\.(?:"
+    r"\.?magi2_fitq_resume_owner\.json|"
+    r"resume_state\.json|"
+    r"probe_resume_state\.json|"
+    r"\.hf_stream_gen\.json|"
+    r"\.post_publish_journal\.json|"
+    r"\.core_part_non_layer\.safetensors|"
+    r"\.core_part_layer_\d+\.safetensors|"
+    r"\.calib_hidden_after_layer_\d+\.(?:safetensors|pt)|"
+    r"moe_layer_\d+\.safetensors|"
+    r"core\.safetensors|"
+    r"config\.json|"
+    r"magi2_fitq_manifest\.json"
+    r")\.tmp-(?:\d+-[0-9a-f]{32}|[A-Za-z0-9_-]+\.safetensors)$"
+)
+
+
+def _is_allowed_magi2_owned_artifact(name: str) -> bool:
+    return bool(name) and "/" not in name and "\\" not in name and _MAGI2_OWNED_ARTIFACT_RE.fullmatch(name) is not None
+
+
+def _is_allowed_magi2_owned_temp(name: str) -> bool:
+    return bool(name) and "/" not in name and "\\" not in name and _MAGI2_OWNED_TEMP_RE.fullmatch(name) is not None
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    a_res = a.resolve()
+    b_res = b.resolve()
+    return a_res == b_res or b_res in a_res.parents or a_res in b_res.parents
 
 
 def _cleanup_stray_resume_temps(rdir: Path) -> None:
-    if not rdir.is_dir():
+    """Unlink strictly owned MAGI-2 temporary files; never touch foreign files even if named `*.tmp-*`."""
+    if not rdir.is_dir() or rdir.is_symlink():
         return
     for child in rdir.iterdir():
-        if ".tmp-" in child.name and child.is_file() and not child.is_symlink():
+        if _is_allowed_magi2_owned_temp(child.name) and child.is_file() and not child.is_symlink():
             child.unlink(missing_ok=True)
 
 
-def _validate_resume_dir(src: Path, dst: Optional[Path], rdir: Path) -> Path:
+def _validate_resume_dir(
+    src: Path,
+    dst: Optional[Path],
+    rdir: Path,
+    *,
+    aux_outputs: Sequence[Optional[Path]] = (),
+) -> Path:
     if rdir.is_symlink():
         raise ValueError(f"Refusing to use symlink as resume_dir: {rdir}")
     if rdir.exists() and not rdir.is_dir():
         raise ValueError(f"resume_dir exists and is not a directory: {rdir}")
-    r_res = rdir.resolve()
-    src_res = src.resolve()
-    if r_res == src_res or src_res in r_res.parents or r_res in src_res.parents:
-        raise ValueError(f"resume_dir {r_res} must not overlap source_dir {src_res}")
-    if dst is not None:
-        dst_res = dst.resolve()
-        if r_res == dst_res or dst_res in r_res.parents or r_res in dst_res.parents:
-            raise ValueError(f"resume_dir {r_res} must not overlap output_dir {dst_res}")
+    if _paths_overlap(rdir, src):
+        raise ValueError(f"resume_dir {rdir.resolve()} must not overlap source_dir {src.resolve()}")
+    if dst is not None and _paths_overlap(rdir, dst):
+        raise ValueError(f"resume_dir {rdir.resolve()} must not overlap output_dir {dst.resolve()}")
+    for aux in aux_outputs:
+        if aux is not None and _paths_overlap(rdir, aux):
+            raise ValueError(f"resume_dir {rdir.resolve()} must not overlap auxiliary output {aux.resolve()}")
     return rdir
+
+
+def _verify_resume_owner_marker(rdir: Path, *, kind: str) -> bool:
+    if rdir.is_symlink() or not rdir.is_dir():
+        return False
+    marker = rdir / _RESUME_OWNER_MARKER
+    if not marker.is_file() or marker.is_symlink():
+        return False
+    try:
+        doc = _read_json_nofollow(marker)
+    except Exception:
+        return False
+    return (
+        isinstance(doc, dict)
+        and doc.get("owner") == "magi2_fitq_resume"
+        and doc.get("version") == 1
+        and doc.get("kind") == kind
+    )
+
+
+def _claim_owned_resume_dir(
+    src: Path,
+    dst: Optional[Path],
+    rdir: Path,
+    *,
+    kind: Literal["quantize", "probe"],
+    aux_outputs: Sequence[Optional[Path]] = (),
+) -> Path:
+    """Validate and establish exclusive ownership over `rdir` without EVER touching unowned directories."""
+    _validate_resume_dir(src, dst, rdir, aux_outputs=aux_outputs)
+    if rdir.exists():
+        entries = list(rdir.iterdir())
+        if entries:
+            if not _verify_resume_owner_marker(rdir, kind=kind):
+                raise ValueError(
+                    f"Refusing to use existing non-empty resume_dir {rdir} without valid ownership marker "
+                    f"{_RESUME_OWNER_MARKER!r} (kind={kind!r}). Pass a fresh/empty --resume-dir."
+                )
+        else:
+            _atomic_write_json(
+                {"owner": "magi2_fitq_resume", "version": 1, "kind": kind},
+                rdir / _RESUME_OWNER_MARKER,
+            )
+    else:
+        rdir.mkdir(parents=True, exist_ok=True)
+        _atomic_write_json(
+            {"owner": "magi2_fitq_resume", "version": 1, "kind": kind},
+            rdir / _RESUME_OWNER_MARKER,
+        )
+    return rdir
+
+
+def _cleanup_owned_resume_files(
+    rdir: Path,
+    owned_filenames: Sequence[str],
+    *,
+    remove_dir_if_empty: bool,
+    kind: str,
+    owned_identities: Optional[Mapping[str, Sequence[int]]] = None,
+) -> bool:
+    """Delete ONLY explicitly recorded owned regular files matching recorded inode identity and `rmdir()` if empty."""
+    if not _verify_resume_owner_marker(rdir, kind=kind):
+        logging.warning(
+            "Refusing to clean up resume_dir %s because valid ownership marker %s (kind=%s) is missing",
+            rdir,
+            _RESUME_OWNER_MARKER,
+            kind,
+        )
+        return False
+    for name in dict.fromkeys(owned_filenames):
+        sname = str(name)
+        if not _is_allowed_magi2_owned_artifact(sname):
+            continue
+        p = rdir / sname
+        cur_id = _stat_file_identity(p)
+        if cur_id is None:
+            continue
+        if owned_identities is not None and sname in owned_identities:
+            exp_id = list(owned_identities[sname])
+            if len(exp_id) == 2 and cur_id != [int(exp_id[0]), int(exp_id[1])]:
+                logging.warning(
+                    "Refusing to unlink %s during resume cleanup because its (dev, ino)=%s differs from owned identity %s",
+                    p,
+                    cur_id,
+                    exp_id,
+                )
+                continue
+        p.unlink(missing_ok=True)
+    _cleanup_stray_resume_temps(rdir)
+    marker = rdir / _RESUME_OWNER_MARKER
+    if marker.is_file() and not marker.is_symlink():
+        marker.unlink(missing_ok=True)
+    if remove_dir_if_empty:
+        try:
+            rdir.rmdir()
+            return True
+        except OSError as exc:
+            logging.warning(
+                "Leaving resume_dir %s on disk after owned-file cleanup because it is not empty (%s); refusing recursive delete",
+                rdir,
+                exc,
+            )
+            return False
+    return True
+
+
+def _rel_source_shard_key(shard_path: Path, source_dir: Optional[Path]) -> str:
+    """Return deterministic relative POSIX path under `source_dir` (distinguishes same-named shards in subdirs)."""
+    if source_dir is not None:
+        try:
+            return shard_path.resolve().relative_to(source_dir.resolve()).as_posix()
+        except ValueError:
+            pass
+    return str(shard_path.resolve())
+
+
+def _fingerprint_source_shard(shard_path: Path, *, source_dir: Optional[Path] = None) -> dict[str, Any]:
+    """Deterministically fingerprint a source safetensors shard via complete streaming SHA-256."""
+    st = shard_path.stat()
+    size = int(st.st_size)
+    return {
+        "rel_path": _rel_source_shard_key(shard_path, source_dir),
+        "name": shard_path.name,
+        "size": size,
+        "mode": "full_sha256",
+        "sha256": sha256_file(shard_path),
+    }
+
+
+def _tensor_content_digest(t: torch.Tensor) -> str:
+    tc = t.detach().cpu().contiguous()
+    h = hashlib.sha256()
+    h.update(str(tc.dtype).encode("utf-8"))
+    h.update(json.dumps(list(tc.shape)).encode("utf-8"))
+    if tc.numel() > 0:
+        h.update(tc.reshape(-1).view(torch.uint8).numpy().tobytes())
+    return h.hexdigest()
+
+
+def _fingerprint_calib_samples_in_memory(calib_samples: Sequence[Block0CalibrationSample]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for s in calib_samples:
+        spec_meta: Any = None
+        if s.local_attn_spec is not None:
+            sp = s.local_attn_spec
+            grid_thw_raw = getattr(sp, "grid_thw", None)
+            spec_meta = {
+                "mode": getattr(sp, "mode", None),
+                "num_video_tokens": getattr(sp, "num_video_tokens", None),
+                "num_frames": getattr(sp, "num_frames", None),
+                "grid_thw": list(grid_thw_raw) if grid_thw_raw is not None else None,
+                "frame_receptive_field": getattr(sp, "frame_receptive_field", None),
+                "block_sizes": list(getattr(sp, "block_sizes", ()) or ()),
+                "block_radii": list(getattr(sp, "block_radii", ()) or ()),
+                "win_size": getattr(sp, "win_size", None),
+            }
+        out.append(
+            {
+                "hidden_shape": list(s.hidden.shape),
+                "hidden_sha256": _tensor_content_digest(s.hidden),
+                "rope_sha256": _tensor_content_digest(s.rope),
+                "modality_sha256": _tensor_content_digest(s.modality),
+                "valid": int(s.valid),
+                "sigma_video": float(s.sigma_video),
+                "sigma_audio": float(s.sigma_audio),
+                "local_attn_spec": spec_meta,
+            }
+        )
+    return out
 
 
 def _compute_resume_fingerprint(
@@ -1444,11 +1874,26 @@ def _compute_resume_fingerprint(
     wmap: Mapping[str, Path],
     calib_samples_path: str | Path | None,
     calib_samples: Optional[list[Block0CalibrationSample]],
+    source_dir: Optional[Path] = None,
+    collect_sensitivity: bool = False,
 ) -> str:
     h = hashlib.sha256()
+    unique_shards = sorted(set(wmap.values()), key=lambda p: _rel_source_shard_key(p, source_dir))
+    source_meta_files: dict[str, str] = {}
+    if source_dir is not None:
+        for mf in ("config.json", "model.safetensors.index.json"):
+            mp = source_dir / mf
+            if mp.is_file():
+                source_meta_files[mf] = sha256_file(mp)
+    if len(unique_shards) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(8, len(unique_shards))) as pool:
+            shard_fps = list(pool.map(lambda sp: _fingerprint_source_shard(sp, source_dir=source_dir), unique_shards))
+    else:
+        shard_fps = [_fingerprint_source_shard(sp, source_dir=source_dir) for sp in unique_shards]
     meta = {
-        "variant": config.variant,
-        "num_layers": int(config.num_layers),
+        "config": config.to_dict(),
         "preset": preset.name,
         "core_code": preset.core_code,
         "attn_code": preset.attn_code,
@@ -1461,24 +1906,23 @@ def _compute_resume_fingerprint(
         "gptaq_w2": str(gptaq_w2),
         "min_tokens_shrink": float(min_tokens_shrink),
         "probe_only": bool(probe_only),
+        "collect_sensitivity": bool(collect_sensitivity),
         "code_map": resolved_code_map or {},
-        "source_keys": [[k, p.name] for k, p in sorted(wmap.items())],
+        "source_meta_files": source_meta_files,
+        "source_keys": [[k, _rel_source_shard_key(p, source_dir)] for k, p in sorted(wmap.items())],
+        "source_shards": shard_fps,
     }
-    if calib_samples_path is not None:
+    # Match execution precedence strictly: in-memory `calib_samples` overrides `calib_samples_path`.
+    if calib_samples is not None:
+        meta["calib_mem"] = _fingerprint_calib_samples_in_memory(calib_samples)
+    elif calib_samples_path is not None:
         cp = Path(calib_samples_path)
         st = cp.stat()
         meta["calib_file"] = {"name": cp.name, "size": int(st.st_size), "sha256": sha256_file(cp)}
-    elif calib_samples is not None:
-        meta["calib_mem"] = [
-            [list(s.hidden.shape), float(s.sigma_video), float(s.sigma_audio)] for s in calib_samples
-        ]
     else:
         meta["calib"] = None
     h.update(json.dumps(meta, sort_keys=True, separators=(",", ":")).encode("utf-8"))
     return h.hexdigest()
-
-
-_RESUME_STATE_NAME = "resume_state.json"
 
 
 def _calib_hidden_filename(layer_idx: int) -> str:
@@ -1501,8 +1945,8 @@ def _save_calib_hidden_state(
     samples_fp: Optional[list[Block0CalibrationSample]],
     *,
     pure_ldlq: bool,
-) -> Path:
-    """Persist per-layer calibration hidden states via zero-copy `safetensors` (5-8x faster than `torch.save` zip)."""
+) -> tuple[Path, str]:
+    """Persist per-layer calibration hidden states via exclusive temp safetensors with fsync & SHA-256."""
     path = rdir / _calib_hidden_filename(layer_idx)
     tensors: dict[str, torch.Tensor] = {}
     for idx, s in enumerate(samples_q):
@@ -1516,13 +1960,8 @@ def _save_calib_hidden_state(
         "n_q": str(len(samples_q)),
         "has_fp": "1" if has_fp else "0",
     }
-    tmp = path.parent / f".{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
-    try:
-        save_file(tensors, str(tmp), metadata=meta)
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
-    return path
+    digest, _ = _atomic_save_safetensors_exclusive(path, tensors, metadata=meta, overwrite=True)
+    return path, digest
 
 
 def _restore_calib_hidden_state(
@@ -1532,10 +1971,22 @@ def _restore_calib_hidden_state(
     base_samples_fp: Optional[list[Block0CalibrationSample]],
     *,
     pure_ldlq: bool,
+    expected_sha256: Optional[str] = None,
+    require_sha256: bool = False,
 ) -> tuple[list[Block0CalibrationSample], Optional[list[Block0CalibrationSample]]]:
     st_path = rdir / _calib_hidden_filename(layer_idx)
     pt_path = rdir / _calib_hidden_legacy_filename(layer_idx)
+    if st_path.is_symlink() or pt_path.is_symlink():
+        raise ValueError(f"Refusing symlink calibration activation snapshot in {rdir}")
     if st_path.is_file():
+        if require_sha256 and not expected_sha256:
+            raise ValueError(
+                f"Resume state missing required calib_hidden_sha256 for {st_path}; refusing unverified snapshot"
+            )
+        if expected_sha256 is not None and sha256_file(st_path) != str(expected_sha256):
+            raise ValueError(
+                f"Resume calibration snapshot {st_path} failed SHA-256 verification against resume_state.json"
+            )
         with safe_open(str(st_path), framework="pt", device="cpu") as f:
             meta = f.metadata() or {}
             if int(meta.get("layer_idx", -1)) != int(layer_idx):
@@ -1552,6 +2003,14 @@ def _restore_calib_hidden_state(
                 else None
             )
     elif pt_path.is_file():
+        if require_sha256 and not expected_sha256:
+            raise ValueError(
+                f"Resume state missing required calib_hidden_sha256 for {pt_path}; refusing unverified snapshot"
+            )
+        if expected_sha256 is not None and sha256_file(pt_path) != str(expected_sha256):
+            raise ValueError(
+                f"Resume calibration snapshot {pt_path} failed SHA-256 verification against resume_state.json"
+            )
         data = torch.load(str(pt_path), map_location="cpu", weights_only=True)
         if int(data.get("layer_idx", -1)) != int(layer_idx):
             raise ValueError(
@@ -1625,21 +2084,108 @@ def quantize_magi2_checkpoint(
     resume_dir: str | Path | None = None,
     on_moe_shard_written: Optional[Callable[[int, Path, dict[str, Any]], None]] = None,
     on_before_publish: Optional[Callable[[Path], None]] = None,
+    on_after_publish: Optional[Callable[[Path], None]] = None,
     on_abort: Optional[Callable[[], None]] = None,
+    extra_output_files: Sequence[str | Path] = (),
+    _resume_lock_held: bool = False,
     _allow_cpu_encoder: bool = False,
     interop: Optional[FitqInterop] = None,
 ) -> dict[str, Any]:
     """Stream a Hugging Face MAGI-2 / Preview / Refiner directory into a layer-sharded FITQ 2.0 checkpoint.
 
-    - Acquires an exclusive non-blocking destination lock (`fcntl.flock`), rejects overlapping
-      source/output directories, refuses to overwrite unmanaged files or destinations populated
-      during quantization, and requires `overwrite=True` on exclusively-owned MAGI2-FITQ checkpoints.
-    - Explicitly rejects `compute_device='cpu'` before creating output directories (only `--dry-run`
-      planning runs on CPU; trellis encoding requires SM80+ CUDA).
-    - When `probe_only=True`, requires `save_sensitivity_path`, does NOT create/touch `output_dir`,
-      skips full multi-expert encoding, and runs fast 2-point sensitivity probing (expert 0 per head +
-      selected core linears) before atomically saving the solver-compatible sensitivity JSON.
+    - Runs comprehensive pre-flight path-collision validation BEFORE acquiring locks or writing files,
+      acquires exclusive non-blocking OS locks on both `resume_dir` (when set) and `output_dir`,
+      refuses symlinks or unowned directories, verifies canonical artifacts after callbacks, and retains
+      resumable state until `on_after_publish` completes cleanly.
     """
+    src_pre = Path(source_dir)
+    dst_pre = Path(output_dir) if output_dir is not None else None
+    rdir_pre = Path(resume_dir) if resume_dir is not None else None
+    sens_pre = Path(save_sensitivity_path) if save_sensitivity_path is not None else None
+    extra_pre = [Path(p) for p in extra_output_files]
+    if not dry_run:
+        _validate_all_publication_paths(
+            src=src_pre,
+            dst=dst_pre,
+            resume_dir=rdir_pre,
+            save_sensitivity_path=sens_pre,
+            extra_output_files=extra_pre,
+            probe_only=probe_only,
+        )
+    resume_lock_fd: Optional[int] = None
+    if resume_dir is not None and not dry_run and not _resume_lock_held:
+        resume_lock_fd = _acquire_resume_dir_lock(Path(resume_dir))
+    try:
+        return _quantize_magi2_checkpoint_body(
+            source_dir,
+            output_dir,
+            preset_name=preset_name,
+            expert_code=expert_code,
+            code_map=code_map,
+            save_sensitivity_path=save_sensitivity_path,
+            core_beam=core_beam,
+            expert_beam=expert_beam,
+            rot_in_max=rot_in_max,
+            starts=starts,
+            compute_device=compute_device,
+            compute_devices=compute_devices,
+            calib_samples_path=calib_samples_path,
+            calib_samples=calib_samples,
+            gptaq_w2=gptaq_w2,
+            gptaq_alpha=gptaq_alpha,
+            min_tokens_shrink=min_tokens_shrink,
+            calib_tokens=calib_tokens,
+            overwrite=overwrite,
+            keep_backup=keep_backup,
+            dry_run=dry_run,
+            probe_only=probe_only,
+            resume_dir=resume_dir,
+            on_moe_shard_written=on_moe_shard_written,
+            on_before_publish=on_before_publish,
+            on_after_publish=on_after_publish,
+            on_abort=on_abort,
+            extra_output_files=extra_output_files,
+            _allow_cpu_encoder=_allow_cpu_encoder,
+            interop=interop,
+        )
+    finally:
+        _release_resume_dir_lock(resume_lock_fd)
+
+
+@torch.no_grad()
+def _quantize_magi2_checkpoint_body(
+    source_dir: str | Path,
+    output_dir: str | Path | None = None,
+    *,
+    preset_name: PresetName = "balanced",
+    expert_code: Optional[str] = None,
+    code_map: Optional[Mapping[str, str]] = None,
+    save_sensitivity_path: str | Path | None = None,
+    core_beam: Optional[int] = None,
+    expert_beam: Optional[int] = None,
+    rot_in_max: int = 1024,
+    starts: int = 1,
+    compute_device: Optional[torch.device | str] = None,
+    compute_devices: Optional[Sequence[torch.device | str] | str] = None,
+    calib_samples_path: str | Path | None = None,
+    calib_samples: Optional[list[Block0CalibrationSample]] = None,
+    gptaq_w2: Literal["full", "rtn"] = "rtn",
+    gptaq_alpha: float = 1.0,
+    min_tokens_shrink: float = 64.0,
+    calib_tokens: Optional[int] = None,
+    overwrite: bool = False,
+    keep_backup: bool = False,
+    dry_run: bool = False,
+    probe_only: bool = False,
+    resume_dir: str | Path | None = None,
+    on_moe_shard_written: Optional[Callable[[int, Path, dict[str, Any]], None]] = None,
+    on_before_publish: Optional[Callable[[Path], None]] = None,
+    on_after_publish: Optional[Callable[[Path], None]] = None,
+    on_abort: Optional[Callable[[], None]] = None,
+    extra_output_files: Sequence[str | Path] = (),
+    _allow_cpu_encoder: bool = False,
+    interop: Optional[FitqInterop] = None,
+) -> dict[str, Any]:
     src = Path(source_dir)
     if probe_only and save_sensitivity_path is None:
         raise ValueError("probe_only=True requires save_sensitivity_path to be specified")
@@ -1679,11 +2225,73 @@ def quantize_magi2_checkpoint(
     if dry_run:
         return {"dry_run": True, "plan": plan}
 
+    def _peek_resume_state_phase() -> Optional[dict[str, Any]]:
+        if resume_dir is None:
+            return None
+        rd = Path(resume_dir)
+        sp = rd / _RESUME_STATE_NAME
+        if not rd.is_dir() or rd.is_symlink() or not sp.is_file() or sp.is_symlink():
+            return None
+        try:
+            doc = _read_json_nofollow(sp)
+            return doc if isinstance(doc, dict) else None
+        except Exception:
+            return None
+
+    def _dst_matches_resume_manifest(rstate_doc: Optional[dict[str, Any]]) -> bool:
+        if rstate_doc is None or not dst.is_dir() or dst.is_symlink():
+            return False
+        exp_sha = str(
+            rstate_doc.get("published_manifest_sha256")
+            or rstate_doc.get("staged_manifest_sha256")
+            or ""
+        )
+        if not exp_sha:
+            return False
+        pub_dir_rec = rstate_doc.get("published_dir")
+        if isinstance(pub_dir_rec, str) and pub_dir_rec and pub_dir_rec != str(dst.resolve()):
+            return False
+        man_dst = dst / MANIFEST_NAME
+        if not man_dst.is_file() or man_dst.is_symlink():
+            return False
+        try:
+            return sha256_file(man_dst) == exp_sha
+        except OSError:
+            return False
+
+    peeked_rstate = _peek_resume_state_phase() if not probe_only else None
+    peek_phase = str(peeked_rstate.get("phase", "")) if peeked_rstate is not None else ""
+    resuming_published_local = (
+        peek_phase == "published_local"
+        or (
+            peek_phase in ("publishing_local", "merged_and_verified")
+            and _dst_matches_resume_manifest(peeked_rstate)
+        )
+    )
+
+    aux_forbidden_dirs: list[Optional[Path]] = [dst if not probe_only else None, Path(resume_dir) if resume_dir is not None else None]
+    aux_forbidden_files: list[Optional[Path]] = [Path(p) for p in extra_output_files]
     # Validate destination safety (skipped in probe_only mode!), auxiliary output, calibration & CPU guard.
     if not probe_only:
-        _validate_output_destination(src, dst, overwrite=overwrite)
+        _validate_output_destination(src, dst, overwrite=(overwrite or resuming_published_local))
     if save_sensitivity_path is not None:
-        _validate_auxiliary_output_path(src, Path(save_sensitivity_path), overwrite=overwrite, label="save_sensitivity_path")
+        sens_p_chk = Path(save_sensitivity_path)
+        sens_idempotent = (
+            peeked_rstate is not None
+            and peek_phase in ("merged_and_verified", "publishing_local", "published_local")
+            and isinstance(peeked_rstate.get("sensitivity_out_sha256"), str)
+            and sens_p_chk.is_file()
+            and not sens_p_chk.is_symlink()
+            and sha256_file(sens_p_chk) == str(peeked_rstate["sensitivity_out_sha256"])
+        )
+        _validate_auxiliary_output_path(
+            src,
+            sens_p_chk,
+            overwrite=(overwrite or sens_idempotent),
+            label="save_sensitivity_path",
+            forbidden_dirs=aux_forbidden_dirs,
+            forbidden_files=aux_forbidden_files,
+        )
     if calib_samples is not None:
         _validate_calib_samples_for_config(calib_samples, config)
     enc_devices = resolve_encoder_devices(
@@ -1742,9 +2350,15 @@ def quantize_magi2_checkpoint(
         probe_rdir: Optional[Path] = None
         probe_fp_sig: Optional[str] = None
         probe_start_layer = 0
+        probe_owned_files: set[str] = {_RESUME_STATE_NAME}
         if resume_dir is not None:
-            probe_rdir = _validate_resume_dir(src, None, Path(resume_dir))
-            probe_rdir.mkdir(parents=True, exist_ok=True)
+            probe_rdir = _claim_owned_resume_dir(
+                src,
+                None,
+                Path(resume_dir),
+                kind="probe",
+                aux_outputs=(Path(save_sensitivity_path),),
+            )
             _cleanup_stray_resume_temps(probe_rdir)
             probe_fp_sig = _compute_resume_fingerprint(
                 config=config,
@@ -1759,6 +2373,8 @@ def quantize_magi2_checkpoint(
                 wmap=wmap,
                 calib_samples_path=calib_samples_path,
                 calib_samples=calib_samples,
+                source_dir=src,
+                collect_sensitivity=True,
             )
         by_layer_p: dict[int, list[str]] = defaultdict(list)
         non_layer_keys_p: list[str] = []
@@ -1793,8 +2409,8 @@ def quantize_magi2_checkpoint(
             )
 
         use_calib_p = samples_fp_p is not None and len(samples_fp_p) > 0
-        if probe_rdir is not None and (probe_rdir / _RESUME_STATE_NAME).is_file():
-            rstate_p = json.loads((probe_rdir / _RESUME_STATE_NAME).read_text(encoding="utf-8"))
+        if probe_rdir is not None and (probe_rdir / _RESUME_STATE_NAME).exists():
+            rstate_p = _read_json_nofollow(probe_rdir / _RESUME_STATE_NAME)
             if rstate_p.get("fingerprint") != probe_fp_sig:
                 raise ValueError(
                     f"Probe resume_dir {probe_rdir} fingerprint mismatch; remove it or pass a new --resume-dir."
@@ -1805,7 +2421,13 @@ def quantize_magi2_checkpoint(
                 if use_calib_p and last_p + 1 < config.num_layers:
                     assert samples_fp_p is not None
                     samples_fp_p, _ = _restore_calib_hidden_state(
-                        probe_rdir, last_p, samples_fp_p, None, pure_ldlq=True
+                        probe_rdir,
+                        last_p,
+                        samples_fp_p,
+                        None,
+                        pure_ldlq=True,
+                        expected_sha256=rstate_p.get("calib_hidden_sha256"),
+                        require_sha256=True,
                     )
                 probe_start_layer = last_p + 1
                 logging.info(
@@ -2198,13 +2820,17 @@ def quantize_magi2_checkpoint(
 
             del canon_core, selected_p
             if probe_rdir is not None and probe_fp_sig is not None:
+                saved_h_sha: Optional[str] = None
                 if use_calib_p and samples_fp_p is not None and l_idx + 1 < config.num_layers:
-                    _save_calib_hidden_state(probe_rdir, l_idx, samples_fp_p, None, pure_ldlq=True)
+                    saved_h, saved_h_sha = _save_calib_hidden_state(probe_rdir, l_idx, samples_fp_p, None, pure_ldlq=True)
+                    probe_owned_files.add(saved_h.name)
                 _atomic_write_json(
                     {
                         "fingerprint": probe_fp_sig,
                         "last_completed_layer": int(l_idx),
+                        "calib_hidden_sha256": saved_h_sha,
                         "sensitivity_stats": sensitivity_stats,
+                        "owned_files": sorted(probe_owned_files),
                     },
                     probe_rdir / _RESUME_STATE_NAME,
                 )
@@ -2221,27 +2847,26 @@ def quantize_magi2_checkpoint(
         sens_out = Path(save_sensitivity_path)
         _validate_auxiliary_output_path(src, sens_out, overwrite=overwrite, label="save_sensitivity_path")
         sens_out.parent.mkdir(parents=True, exist_ok=True)
-        sens_tmp = sens_out.parent / f".{sens_out.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
-        try:
-            sens_tmp.write_text(
-                json.dumps(
-                    {
-                        "variant": config.variant,
-                        "mode": probe_mode,
-                        "probe_approximation": probe_approx,
-                        "gptaq_alpha": float(gptaq_alpha),
-                        "layer_stats": sensitivity_stats,
-                    },
-                    indent=2,
-                    sort_keys=True,
-                ),
-                encoding="utf-8",
-            )
-            os.replace(sens_tmp, sens_out)
-        finally:
-            sens_tmp.unlink(missing_ok=True)
+        _atomic_write_json(
+            {
+                "variant": config.variant,
+                "mode": probe_mode,
+                "probe_approximation": probe_approx,
+                "gptaq_alpha": float(gptaq_alpha),
+                "layer_stats": sensitivity_stats,
+            },
+            sens_out,
+        )
         if probe_rdir is not None and probe_rdir.is_dir():
-            shutil.rmtree(probe_rdir, ignore_errors=True)
+            for li_clean in range(config.num_layers):
+                probe_owned_files.add(_calib_hidden_filename(li_clean))
+                probe_owned_files.add(_calib_hidden_legacy_filename(li_clean))
+            _cleanup_owned_resume_files(
+                probe_rdir,
+                sorted(probe_owned_files),
+                remove_dir_if_empty=True,
+                kind="probe",
+            )
         logging.info(
             "Probe-only sensitivity finished in %.1fs (%d entries, mode=%s) -> %s",
             time.perf_counter() - started_probe,
@@ -2267,12 +2892,22 @@ def quantize_magi2_checkpoint(
 
     try:
         # Re-validate destination under the exclusive lock before creating staging dir.
-        _validate_output_destination(src, dst, overwrite=overwrite)
+        _validate_output_destination(src, dst, overwrite=(overwrite or resuming_published_local))
+        owned_resume_files: set[str] = {_RESUME_STATE_NAME}
+        owned_resume_identities: dict[str, list[int]] = {}
         if resume_dir is not None:
-            staging_dir = _validate_resume_dir(src, dst, Path(resume_dir))
-            staging_dir.mkdir(parents=True, exist_ok=True)
-            _cleanup_stray_resume_temps(staging_dir)
             preserve_staging_on_abort = True
+            staging_dir = _claim_owned_resume_dir(
+                src,
+                dst,
+                Path(resume_dir),
+                kind="quantize",
+                aux_outputs=(
+                    ([Path(save_sensitivity_path)] if save_sensitivity_path is not None else [])
+                    + [Path(p) for p in extra_output_files]
+                ),
+            )
+            _cleanup_stray_resume_temps(staging_dir)
             resume_fp_sig = _compute_resume_fingerprint(
                 config=config,
                 preset=preset,
@@ -2286,6 +2921,8 @@ def quantize_magi2_checkpoint(
                 wmap=wmap,
                 calib_samples_path=calib_samples_path,
                 calib_samples=calib_samples,
+                source_dir=src,
+                collect_sensitivity=(save_sensitivity_path is not None),
             )
         else:
             staging_dir = Path(tempfile.mkdtemp(prefix=f".{dst.name}.staging-", dir=str(dst.parent)))
@@ -2338,96 +2975,374 @@ def quantize_magi2_checkpoint(
             "mode": ("ldlq" if pure_ldlq else "gptaq") if use_gptaq else "rtn",
         }
         start_layer = 0
+        already_merged_and_verified = False
+        already_published_local = False
+        saved_sens_out_sha256: Optional[str] = None
+        staged_manifest_sha256: Optional[str] = None
         core_part_sizes: dict[str, int] = {}
+        core_part_sha256: dict[str, str] = {}
 
-        if resume_dir is not None and (staging_dir / _RESUME_STATE_NAME).is_file():
-            rstate = json.loads((staging_dir / _RESUME_STATE_NAME).read_text(encoding="utf-8"))
+        def _record_owned_artifact(name: str, path_obj: Optional[Path] = None) -> None:
+            sname = str(name)
+            if not _is_allowed_magi2_owned_artifact(sname):
+                return
+            owned_resume_files.add(sname)
+            if staging_dir is not None:
+                ident = _stat_file_identity(path_obj if path_obj is not None else (staging_dir / sname))
+                if ident is not None:
+                    owned_resume_identities[sname] = ident
+
+        def _refresh_owned_identities() -> dict[str, list[int]]:
+            if staging_dir is not None:
+                for fn in list(owned_resume_files):
+                    if fn not in owned_resume_identities:
+                        ident = _stat_file_identity(staging_dir / fn)
+                        if ident is not None:
+                            owned_resume_identities[fn] = ident
+            return dict(owned_resume_identities)
+
+        if resume_dir is not None and (staging_dir / _RESUME_STATE_NAME).exists():
+            state_file_p = staging_dir / _RESUME_STATE_NAME
+            rstate = _read_json_nofollow(state_file_p)
+            if not isinstance(rstate, dict):
+                raise ValueError(f"Corrupted resume state file: {state_file_p}")
             if rstate.get("fingerprint") != resume_fp_sig:
                 raise ValueError(
                     f"Resume directory {staging_dir} belongs to a different quantization config "
                     f"(fingerprint mismatch). Delete it or pass a fresh --resume-dir."
                 )
-            last_done = int(rstate.get("last_completed_layer", -1))
-            if not (-1 <= last_done < config.num_layers):
-                raise ValueError(f"Corrupt resume state in {staging_dir}: invalid last_completed_layer={last_done}")
-            saved_sizes = rstate.get("core_part_sizes", {})
-            if not non_layer_part.is_file() or (
-                non_layer_part.name in saved_sizes and int(non_layer_part.stat().st_size) != int(saved_sizes[non_layer_part.name])
-            ):
-                raise FileNotFoundError(f"Resume state corrupt: missing or size-mismatched {non_layer_part}")
-            core_part_paths.append(non_layer_part)
-            core_part_sizes[non_layer_part.name] = int(non_layer_part.stat().st_size)
-
-            saved_moe_by_layer = {int(m["layer_idx"]): dict(m) for m in rstate.get("moe_shards_meta", [])}
-            for prev_l in range(last_done + 1):
-                lp = staging_dir / f".core_part_layer_{prev_l:02d}.safetensors"
-                if not lp.is_file() or (lp.name in saved_sizes and int(lp.stat().st_size) != int(saved_sizes[lp.name])):
-                    raise FileNotFoundError(f"Resume state corrupt: missing or size-mismatched {lp}")
-                core_part_paths.append(lp)
-                core_part_sizes[lp.name] = int(lp.stat().st_size)
-                if config.moe.enabled and prev_l in config.moe.moe_layers:
-                    if prev_l not in saved_moe_by_layer:
-                        raise ValueError(f"Resume state corrupt: missing MoE metadata for completed layer {prev_l}")
-                    sm = saved_moe_by_layer[prev_l]
-                    sp = staging_dir / str(sm["file"])
-                    if not sp.is_file() or int(sp.stat().st_size) != int(sm["bytes"]) or sha256_file(sp) != str(sm["sha256"]):
-                        raise ValueError(f"Resume state corrupt: MoE shard {sp} failed size/SHA-256 verification")
-                    moe_shards_meta.append(sm)
-                    if on_moe_shard_written is not None:
-                        on_moe_shard_written(prev_l, sp, dict(sm))
-
-            if isinstance(rstate.get("quant_layers_stats"), dict):
-                quant_layers_stats.update(rstate["quant_layers_stats"])
-            if sensitivity_stats is not None and isinstance(rstate.get("sensitivity_stats"), dict):
-                sensitivity_stats.update(rstate["sensitivity_stats"])
-            if use_gptaq and last_done >= 0 and last_done + 1 < config.num_layers:
-                assert samples_q is not None
-                samples_q, samples_fp = _restore_calib_hidden_state(
-                    staging_dir, last_done, samples_q, samples_fp, pure_ldlq=pure_ldlq
+            if isinstance(rstate.get("owned_files"), list):
+                owned_resume_files.update(
+                    str(fn) for fn in rstate["owned_files"] if _is_allowed_magi2_owned_artifact(str(fn))
                 )
-            start_layer = last_done + 1
-            logging.info(
-                "Resuming quantization from layer %02d/%02d (%d completed layers verified in %s)",
-                start_layer + 1 if start_layer < config.num_layers else config.num_layers,
-                config.num_layers,
-                start_layer,
-                staging_dir,
+            if isinstance(rstate.get("owned_identities"), dict):
+                for k_id, v_id in rstate["owned_identities"].items():
+                    if (
+                        _is_allowed_magi2_owned_artifact(str(k_id))
+                        and isinstance(v_id, list)
+                        and len(v_id) == 2
+                        and all(isinstance(x, int) and not isinstance(x, bool) for x in v_id)
+                    ):
+                        owned_resume_identities[str(k_id)] = [int(v_id[0]), int(v_id[1])]
+            # Record the verified current inode of `resume_state.json` itself (its previous write replaced it).
+            _record_owned_artifact(_RESUME_STATE_NAME, state_file_p)
+            if isinstance(rstate.get("sensitivity_out_sha256"), str):
+                saved_sens_out_sha256 = str(rstate["sensitivity_out_sha256"])
+            if isinstance(rstate.get("staged_manifest_sha256"), str):
+                staged_manifest_sha256 = str(rstate["staged_manifest_sha256"])
+            phase = str(rstate.get("phase", "layers"))
+            recovered_published_from_rename_window = (
+                phase in ("publishing_local", "merged_and_verified")
+                and _dst_matches_resume_manifest(rstate)
             )
-            del canon_non_layer
+            if phase == "published_local" or recovered_published_from_rename_window:
+                # Recover directly from the already-published local checkpoint under exclusive locks
+                # (including crashes between `os.rename(..., dst)` and writing `phase="published_local"`!).
+                if not dst.is_dir() or dst.is_symlink():
+                    raise ValueError(
+                        f"Resume state is in {phase} phase, but destination {dst} is missing or a symlink"
+                    )
+                pub_dir_rec = rstate.get("published_dir")
+                if isinstance(pub_dir_rec, str) and pub_dir_rec and pub_dir_rec != str(dst.resolve()):
+                    raise ValueError(
+                        f"Resume {phase} dir mismatch ({pub_dir_rec!r} != {str(dst.resolve())!r})"
+                    )
+                man_dst = dst / MANIFEST_NAME
+                if not man_dst.is_file() or man_dst.is_symlink():
+                    raise ValueError(f"Published destination {dst} missing regular {MANIFEST_NAME}")
+                exp_man_sha = str(
+                    rstate.get("published_manifest_sha256")
+                    or rstate.get("staged_manifest_sha256")
+                    or ""
+                )
+                if not exp_man_sha or sha256_file(man_dst) != exp_man_sha:
+                    raise ValueError(
+                        f"Published destination {dst} manifest SHA-256 mismatch against {phase} resume state"
+                    )
+                rep_pub = verify_manifest(dst, verify_hashes=True)
+                if not rep_pub["ok"]:
+                    raise ValueError(
+                        f"Published destination {dst} failed full manifest verification: {rep_pub['errors']}"
+                    )
+                validate_checkpoint_structure(dst, interop=interop)
+                pub_man = _read_json_nofollow(man_dst)
+                dst_resolved = dst.resolve()
+                for vm in sorted(pub_man.get("moe_shards", []), key=lambda m: int(m["layer_idx"])):
+                    li_v = int(vm["layer_idx"])
+                    expected_fn = moe_shard_name(li_v)
+                    if str(vm.get("file", "")) != expected_fn:
+                        raise ValueError(f"Published manifest non-canonical shard {vm.get('file')!r} != {expected_fn!r}")
+                    sp = dst / expected_fn
+                    if sp.is_symlink() or not sp.is_file() or sp.parent.resolve() != dst_resolved:
+                        raise ValueError(f"Published destination invalid/symlinked shard {sp}")
+                    moe_shards_meta.append(dict(vm))
+                    if on_moe_shard_written is not None:
+                        on_moe_shard_written(li_v, sp, dict(vm))
+                if isinstance(rstate.get("quant_layers_stats"), dict):
+                    quant_layers_stats.update(rstate["quant_layers_stats"])
+                if sensitivity_stats is not None and isinstance(rstate.get("sensitivity_stats"), dict):
+                    sensitivity_stats.update(rstate["sensitivity_stats"])
+                already_merged_and_verified = True
+                already_published_local = True
+                start_layer = config.num_layers
+                if phase != "published_local":
+                    # Promote crash-window state to durable `published_local` and drop hardlink aliases safely.
+                    _atomic_write_json(
+                        {
+                            "phase": "published_local",
+                            "fingerprint": resume_fp_sig,
+                            "last_completed_layer": int(config.num_layers - 1),
+                            "published_dir": str(dst.resolve()),
+                            "published_manifest_sha256": exp_man_sha,
+                            "quant_layers_stats": quant_layers_stats,
+                            "sensitivity_stats": sensitivity_stats if sensitivity_stats is not None else {},
+                            "sensitivity_out_sha256": saved_sens_out_sha256,
+                            "owned_files": sorted(owned_resume_files),
+                            "owned_identities": _refresh_owned_identities(),
+                        },
+                        staging_dir / _RESUME_STATE_NAME,
+                    )
+                    _record_owned_artifact(_RESUME_STATE_NAME)
+                logging.info(
+                    "Resuming from published_local checkpoint %s directly to post-publish verification/upload (0 layers re-encoded)",
+                    dst,
+                )
+                del canon_non_layer
+            elif phase in ("merged_and_verified", "publishing_local"):
+                rep_prev = verify_manifest(staging_dir, verify_hashes=True)
+                if not rep_prev["ok"]:
+                    raise ValueError(
+                        f"Resume directory {staging_dir} in {phase} phase failed manifest verification: {rep_prev['errors']}"
+                    )
+                validate_checkpoint_structure(staging_dir, interop=interop)
+                # Derive canonical MoE shard metadata EXCLUSIVELY from the verified manifest and cross-check
+                # `resume_state.json` so stale/malformed resume metadata can never omit or redirect shards!
+                verified_manifest = _read_json_nofollow(staging_dir / MANIFEST_NAME)
+                staged_manifest_sha256 = sha256_file(staging_dir / MANIFEST_NAME)
+                verified_moe_entries = sorted(
+                    verified_manifest.get("moe_shards", []), key=lambda m: int(m["layer_idx"])
+                )
+                canonical_moe_list: list[dict[str, Any]] = []
+                manifest_by_layer: dict[int, tuple[str, int, str]] = {}
+                for vm in verified_moe_entries:
+                    li_v = int(vm["layer_idx"])
+                    expected_fname = moe_shard_name(li_v)
+                    actual_fname = str(vm.get("file", ""))
+                    if actual_fname != expected_fname:
+                        raise ValueError(
+                            f"Verified manifest has non-canonical MoE shard filename {actual_fname!r} != {expected_fname!r}"
+                        )
+                    canonical_moe_list.append(dict(vm))
+                    manifest_by_layer[li_v] = (expected_fname, int(vm["bytes"]), str(vm["sha256"]))
+                saved_moe_raw = rstate.get("moe_shards_meta")
+                if not isinstance(saved_moe_raw, list):
+                    raise ValueError(
+                        f"Resume state {staging_dir / _RESUME_STATE_NAME} missing valid moe_shards_meta list for merged_and_verified phase"
+                    )
+                saved_by_layer: dict[int, tuple[str, int, str]] = {}
+                for sm in saved_moe_raw:
+                    if not isinstance(sm, dict) or "layer_idx" not in sm or "file" not in sm:
+                        raise ValueError(f"Malformed moe_shards_meta entry in resume state: {sm!r}")
+                    li_s = int(sm["layer_idx"])
+                    if li_s in saved_by_layer:
+                        raise ValueError(f"Duplicate moe_shards_meta entry for layer_idx={li_s} in resume state")
+                    fn_s = str(sm["file"])
+                    if fn_s != moe_shard_name(li_s):
+                        raise ValueError(
+                            f"Resume state has non-canonical MoE shard filename {fn_s!r} != {moe_shard_name(li_s)!r}"
+                        )
+                    saved_by_layer[li_s] = (fn_s, int(sm.get("bytes", -1)), str(sm.get("sha256", "")))
+                if saved_by_layer != manifest_by_layer:
+                    raise ValueError(
+                        f"Resume state moe_shards_meta disagrees with verified manifest in {staging_dir} "
+                        f"(resume_layers={sorted(saved_by_layer.keys())}, manifest_layers={sorted(manifest_by_layer.keys())})"
+                    )
+                staging_resolved = staging_dir.resolve()
+                for vm in canonical_moe_list:
+                    moe_shards_meta.append(vm)
+                    sp = staging_dir / str(vm["file"])
+                    if sp.is_symlink() or not sp.is_file() or sp.parent.resolve() != staging_resolved:
+                        raise ValueError(f"Verified manifest shard {sp} is missing or a symlink")
+                    owned_resume_files.add(str(vm["file"]))
+                    if on_moe_shard_written is not None:
+                        on_moe_shard_written(int(vm["layer_idx"]), sp, dict(vm))
+                if isinstance(rstate.get("quant_layers_stats"), dict):
+                    quant_layers_stats.update(rstate["quant_layers_stats"])
+                if sensitivity_stats is not None and isinstance(rstate.get("sensitivity_stats"), dict):
+                    sensitivity_stats.update(rstate["sensitivity_stats"])
+                if isinstance(rstate.get("core_part_sizes"), dict):
+                    for cp_name in rstate["core_part_sizes"]:
+                        if _is_allowed_magi2_owned_artifact(str(cp_name)):
+                            owned_resume_files.add(str(cp_name))
+                owned_resume_files.update({CORE_SHARD_NAME, "config.json", MANIFEST_NAME})
+                already_merged_and_verified = True
+                start_layer = config.num_layers
+                logging.info(
+                    "Resuming verified merged checkpoint directly to publication from %s (0 layers re-encoded)",
+                    staging_dir,
+                )
+                del canon_non_layer
+            else:
+                last_done = int(rstate.get("last_completed_layer", -1))
+                if not (-1 <= last_done < config.num_layers):
+                    raise ValueError(f"Corrupt resume state in {staging_dir}: invalid last_completed_layer={last_done}")
+                saved_sizes = rstate.get("core_part_sizes", {})
+                saved_sha256 = rstate.get("core_part_sha256", {})
+                if (
+                    non_layer_part.is_symlink()
+                    or not non_layer_part.is_file()
+                    or non_layer_part.name not in saved_sizes
+                    or int(non_layer_part.stat().st_size) != int(saved_sizes[non_layer_part.name])
+                    or non_layer_part.name not in saved_sha256
+                    or sha256_file(non_layer_part) != str(saved_sha256[non_layer_part.name])
+                ):
+                    raise ValueError(f"Resume state corrupt: missing, symlinked, or hash/size-mismatched {non_layer_part}")
+                core_part_paths.append(non_layer_part)
+                core_part_sizes[non_layer_part.name] = int(non_layer_part.stat().st_size)
+                core_part_sha256[non_layer_part.name] = str(saved_sha256[non_layer_part.name])
+                owned_resume_files.add(non_layer_part.name)
+
+                raw_moe_list = rstate.get("moe_shards_meta", [])
+                if not isinstance(raw_moe_list, list):
+                    raise ValueError(f"Resume state corrupt: moe_shards_meta must be a list in {staging_dir}")
+                saved_moe_by_layer: dict[int, dict[str, Any]] = {}
+                for m_entry in raw_moe_list:
+                    if not isinstance(m_entry, dict) or "layer_idx" not in m_entry or "file" not in m_entry:
+                        raise ValueError(f"Resume state corrupt: malformed moe_shards_meta entry {m_entry!r}")
+                    li_m = int(m_entry["layer_idx"])
+                    if li_m in saved_moe_by_layer:
+                        raise ValueError(f"Resume state corrupt: duplicate moe_shards_meta for layer {li_m}")
+                    expected_fn_m = moe_shard_name(li_m)
+                    actual_fn_m = str(m_entry["file"])
+                    if actual_fn_m != expected_fn_m:
+                        raise ValueError(
+                            f"Resume state corrupt: non-canonical MoE shard filename {actual_fn_m!r} != {expected_fn_m!r}"
+                        )
+                    saved_moe_by_layer[li_m] = dict(m_entry)
+
+                staging_resolved = staging_dir.resolve()
+                verified_resumed_moe: list[tuple[int, Path, dict[str, Any]]] = []
+                for prev_l in range(last_done + 1):
+                    lp = staging_dir / f".core_part_layer_{prev_l:02d}.safetensors"
+                    if (
+                        lp.is_symlink()
+                        or not lp.is_file()
+                        or lp.name not in saved_sizes
+                        or int(lp.stat().st_size) != int(saved_sizes[lp.name])
+                        or lp.name not in saved_sha256
+                        or sha256_file(lp) != str(saved_sha256[lp.name])
+                    ):
+                        raise ValueError(f"Resume state corrupt: missing, symlinked, or hash/size-mismatched {lp}")
+                    core_part_paths.append(lp)
+                    core_part_sizes[lp.name] = int(lp.stat().st_size)
+                    core_part_sha256[lp.name] = str(saved_sha256[lp.name])
+                    owned_resume_files.add(lp.name)
+                    if config.moe.enabled and prev_l in config.moe.moe_layers:
+                        if prev_l not in saved_moe_by_layer:
+                            raise ValueError(f"Resume state corrupt: missing MoE metadata for completed layer {prev_l}")
+                        sm = saved_moe_by_layer[prev_l]
+                        expected_fn_l = moe_shard_name(prev_l)
+                        if str(sm["file"]) != expected_fn_l:
+                            raise ValueError(
+                                f"Resume state corrupt: non-canonical MoE shard {sm['file']!r} != {expected_fn_l!r}"
+                            )
+                        sp = staging_dir / expected_fn_l
+                        if sp.is_symlink():
+                            raise ValueError(f"Resume state corrupt: refusing symlinked MoE shard {sp}")
+                        if not sp.is_file() or sp.parent.resolve() != staging_resolved:
+                            raise ValueError(f"Resume state corrupt: MoE shard {sp} missing or escapes staging_dir")
+                        st_sp = os.stat(sp, follow_symlinks=False)
+                        if not stat.S_ISREG(st_sp.st_mode):
+                            raise ValueError(f"Resume state corrupt: MoE shard {sp} is not a regular file")
+                        if int(st_sp.st_size) != int(sm["bytes"]) or sha256_file(sp) != str(sm["sha256"]):
+                            raise ValueError(f"Resume state corrupt: MoE shard {sp} failed size/SHA-256 verification")
+                        moe_shards_meta.append(sm)
+                        owned_resume_files.add(expected_fn_l)
+                        verified_resumed_moe.append((prev_l, sp, dict(sm)))
+
+                if isinstance(rstate.get("quant_layers_stats"), dict):
+                    quant_layers_stats.update(rstate["quant_layers_stats"])
+                if sensitivity_stats is not None and isinstance(rstate.get("sensitivity_stats"), dict):
+                    sensitivity_stats.update(rstate["sensitivity_stats"])
+                if use_gptaq and last_done >= 0 and last_done + 1 < config.num_layers:
+                    assert samples_q is not None
+                    samples_q, samples_fp = _restore_calib_hidden_state(
+                        staging_dir,
+                        last_done,
+                        samples_q,
+                        samples_fp,
+                        pure_ldlq=pure_ldlq,
+                        expected_sha256=rstate.get("calib_hidden_sha256"),
+                        require_sha256=True,
+                    )
+                # Invoke upload callbacks ONLY AFTER ALL resumed parts, shards, and activation snapshots validate!
+                if on_moe_shard_written is not None:
+                    for prev_l, sp, sm_dict in verified_resumed_moe:
+                        on_moe_shard_written(prev_l, sp, sm_dict)
+                start_layer = last_done + 1
+                logging.info(
+                    "Resuming quantization from layer %02d/%02d (%d completed layers verified in %s)",
+                    start_layer + 1 if start_layer < config.num_layers else config.num_layers,
+                    config.num_layers,
+                    start_layer,
+                    staging_dir,
+                )
+                del canon_non_layer
         else:
-            _atomic_save_safetensors(canon_non_layer, non_layer_part)
+            nl_sha, nl_sz = _atomic_save_safetensors(canon_non_layer, non_layer_part)
             core_part_paths.append(non_layer_part)
-            core_part_sizes[non_layer_part.name] = int(non_layer_part.stat().st_size)
+            core_part_sizes[non_layer_part.name] = int(nl_sz)
+            core_part_sha256[non_layer_part.name] = nl_sha
+            _record_owned_artifact(non_layer_part.name, non_layer_part)
             del canon_non_layer
             if resume_dir is not None and resume_fp_sig is not None:
                 _atomic_write_json(
                     {
+                        "phase": "layers",
                         "fingerprint": resume_fp_sig,
                         "last_completed_layer": -1,
                         "core_part_sizes": core_part_sizes,
+                        "core_part_sha256": core_part_sha256,
                         "moe_shards_meta": [],
                         "quant_layers_stats": quant_layers_stats,
                         "sensitivity_stats": sensitivity_stats if sensitivity_stats is not None else {},
+                        "owned_files": sorted(owned_resume_files),
+                        "owned_identities": _refresh_owned_identities(),
                     },
                     staging_dir / _RESUME_STATE_NAME,
                 )
+                _record_owned_artifact(_RESUME_STATE_NAME)
 
         def _checkpoint_layer_progress(done_layer_idx: int) -> None:
             if resume_dir is None or resume_fp_sig is None:
                 return
+            saved_h_sha: Optional[str] = None
             if use_gptaq and samples_q is not None and done_layer_idx + 1 < config.num_layers:
-                _save_calib_hidden_state(staging_dir, done_layer_idx, samples_q, samples_fp, pure_ldlq=pure_ldlq)
+                saved_h, saved_h_sha = _save_calib_hidden_state(
+                    staging_dir, done_layer_idx, samples_q, samples_fp, pure_ldlq=pure_ldlq
+                )
+                _record_owned_artifact(saved_h.name, saved_h)
+            for cp_p in core_part_paths:
+                _record_owned_artifact(cp_p.name, cp_p)
+            for sm_item in moe_shards_meta:
+                _record_owned_artifact(str(sm_item["file"]))
             _atomic_write_json(
                 {
+                    "phase": "layers",
                     "fingerprint": resume_fp_sig,
                     "last_completed_layer": int(done_layer_idx),
+                    "calib_hidden_sha256": saved_h_sha,
                     "core_part_sizes": core_part_sizes,
+                    "core_part_sha256": core_part_sha256,
                     "moe_shards_meta": moe_shards_meta,
                     "quant_layers_stats": quant_layers_stats,
                     "sensitivity_stats": sensitivity_stats if sensitivity_stats is not None else {},
+                    "owned_files": sorted(owned_resume_files),
+                    "owned_identities": _refresh_owned_identities(),
                 },
                 staging_dir / _RESUME_STATE_NAME,
             )
+            _record_owned_artifact(_RESUME_STATE_NAME)
             if done_layer_idx > 0:
                 _unlink_calib_hidden_files(staging_dir, done_layer_idx - 1)
 
@@ -2785,6 +3700,8 @@ def quantize_magi2_checkpoint(
                 _atomic_save_safetensors(layer_core_out, layer_part)
                 core_part_paths.append(layer_part)
                 core_part_sizes[layer_part.name] = int(layer_part.stat().st_size)
+                core_part_sha256[layer_part.name] = sha256_file(layer_part)
+                owned_resume_files.add(layer_part.name)
                 del layer_core_out
 
                 # 5. Propagate quantized `y_q` (and TRUE BF16 `y_fp_true` when gptaq_alpha > 0) to layer `l_idx + 1`!
@@ -2897,6 +3814,8 @@ def quantize_magi2_checkpoint(
             _atomic_save_safetensors(layer_core_out, layer_part)
             core_part_paths.append(layer_part)
             core_part_sizes[layer_part.name] = int(layer_part.stat().st_size)
+            core_part_sha256[layer_part.name] = sha256_file(layer_part)
+            owned_resume_files.add(layer_part.name)
             del canon_core, layer_core_out
 
             if is_moe_layer:
@@ -3058,140 +3977,325 @@ def quantize_magi2_checkpoint(
                 )
 
         # Assemble single `core.safetensors` from per-layer part files using O(1) RAM streaming I/O.
-        core_path = staging_dir / CORE_SHARD_NAME
-        _merge_safetensors_streaming(
-            core_part_paths,
-            core_path,
-            metadata={"format": FORMAT_VERSION, "role": "core"},
-        )
-        for part in core_part_paths:
-            part.unlink(missing_ok=True)
-        # Clean up resume metadata & activation snapshots right before final manifest verification/rename
-        # so the published checkpoint directory contains ONLY canonical checkpoint artifacts.
-        if resume_dir is not None:
-            (staging_dir / _RESUME_STATE_NAME).unlink(missing_ok=True)
-            for cf in staging_dir.glob(".calib_hidden_after_layer_*"):
-                cf.unlink(missing_ok=True)
-            _cleanup_stray_resume_temps(staging_dir)
+        # CRITICAL (P1-05): Keep core_part_* files and resume_state.json completely intact until
+        # manifest verification, structural validation, callbacks, and atomic publication ALL succeed!
+        if not already_merged_and_verified:
+            core_path = staging_dir / CORE_SHARD_NAME
+            _merge_safetensors_streaming(
+                core_part_paths,
+                core_path,
+                metadata={"format": FORMAT_VERSION, "role": "core"},
+            )
+            _record_owned_artifact(CORE_SHARD_NAME, core_path)
+            core_meta = {
+                "file": CORE_SHARD_NAME,
+                "bytes": int(core_path.stat().st_size),
+                "sha256": sha256_file(core_path),
+            }
+            elapsed = time.perf_counter() - started
+            quant_layers_stats["elapsed_seconds"] = round(elapsed, 2)
+            quant_layers_stats["preset"] = preset.name
+            quant_layers_stats["gptaq_alpha"] = float(gptaq_alpha)
+            quant_layers_stats["gptaq_w2"] = str(gptaq_w2)
+            quant_layers_stats["code_map_entries"] = len(resolved_code_map) if resolved_code_map else 0
+            write_manifest(staging_dir, config, core_meta, moe_shards_meta, quant_summary=quant_layers_stats)
+            _record_owned_artifact("config.json")
+            _record_owned_artifact(MANIFEST_NAME)
 
-        core_meta = {
-            "file": CORE_SHARD_NAME,
-            "bytes": int(core_path.stat().st_size),
-            "sha256": sha256_file(core_path),
-        }
-        elapsed = time.perf_counter() - started
-        quant_layers_stats["elapsed_seconds"] = round(elapsed, 2)
-        quant_layers_stats["preset"] = preset.name
-        quant_layers_stats["gptaq_alpha"] = float(gptaq_alpha)
-        quant_layers_stats["gptaq_w2"] = str(gptaq_w2)
-        quant_layers_stats["code_map_entries"] = len(resolved_code_map) if resolved_code_map else 0
-        write_manifest(staging_dir, config, core_meta, moe_shards_meta, quant_summary=quant_layers_stats)
+            # Verify complete staged checkpoint (canonical names, sizes, SHA-256 + full meta-model schema) before publishing!
+            rep = verify_manifest(staging_dir, verify_hashes=True)
+            if not rep["ok"]:
+                raise RuntimeError(f"Staged checkpoint failed verification: {rep['errors']}")
+            validate_checkpoint_structure(staging_dir, interop=interop)
+            staged_manifest_sha256 = sha256_file(staging_dir / MANIFEST_NAME)
 
-        # Verify complete staged checkpoint (canonical names, sizes, SHA-256 + full meta-model schema) before publishing!
-        rep = verify_manifest(staging_dir, verify_hashes=True)
-        if not rep["ok"]:
-            raise RuntimeError(f"Staged checkpoint failed verification: {rep['errors']}")
-        validate_checkpoint_structure(staging_dir, interop=interop)
+            if resume_dir is not None and resume_fp_sig is not None:
+                for sm_item in moe_shards_meta:
+                    _record_owned_artifact(str(sm_item["file"]))
+                _atomic_write_json(
+                    {
+                        "phase": "merged_and_verified",
+                        "fingerprint": resume_fp_sig,
+                        "last_completed_layer": int(config.num_layers - 1),
+                        "published_dir": str(dst.resolve()),
+                        "staged_manifest_sha256": staged_manifest_sha256,
+                        "core_part_sizes": core_part_sizes,
+                        "core_part_sha256": core_part_sha256,
+                        "moe_shards_meta": moe_shards_meta,
+                        "quant_layers_stats": quant_layers_stats,
+                        "sensitivity_stats": sensitivity_stats if sensitivity_stats is not None else {},
+                        "owned_files": sorted(owned_resume_files),
+                        "owned_identities": _refresh_owned_identities(),
+                    },
+                    staging_dir / _RESUME_STATE_NAME,
+                )
+                _record_owned_artifact(_RESUME_STATE_NAME)
 
         if sensitivity_stats is not None and save_sensitivity_path is not None:
             sens_out = Path(save_sensitivity_path)
-            _validate_auxiliary_output_path(src, sens_out, overwrite=overwrite, label="save_sensitivity_path")
-            sens_out.parent.mkdir(parents=True, exist_ok=True)
-            sens_tmp = sens_out.parent / f".{sens_out.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
-            try:
-                sens_tmp.write_text(
-                    json.dumps(
-                        {
-                            "variant": config.variant,
-                            "mode": quant_layers_stats["mode"],
-                            "gptaq_alpha": float(gptaq_alpha),
-                            "layer_stats": sensitivity_stats,
-                        },
-                        indent=2,
-                        sort_keys=True,
-                    ),
-                    encoding="utf-8",
+            sens_already_matches = (
+                (already_merged_and_verified or already_published_local)
+                and saved_sens_out_sha256 is not None
+                and sens_out.is_file()
+                and not sens_out.is_symlink()
+                and sha256_file(sens_out) == saved_sens_out_sha256
+            )
+            if not sens_already_matches:
+                _validate_auxiliary_output_path(
+                    src,
+                    sens_out,
+                    overwrite=overwrite,
+                    label="save_sensitivity_path",
+                    forbidden_dirs=aux_forbidden_dirs,
+                    forbidden_files=aux_forbidden_files,
                 )
-                os.replace(sens_tmp, sens_out)
-            finally:
-                sens_tmp.unlink(missing_ok=True)
-            logging.info("Saved FITQ 2.0 2-point sensitivity map (%d entries) to %s", len(sensitivity_stats), sens_out)
+                sens_out.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write_json(
+                    {
+                        "variant": config.variant,
+                        "mode": quant_layers_stats["mode"],
+                        "gptaq_alpha": float(gptaq_alpha),
+                        "layer_stats": sensitivity_stats,
+                    },
+                    sens_out,
+                )
+                saved_sens_out_sha256 = sha256_file(sens_out)
+                if resume_dir is not None and resume_fp_sig is not None and not already_published_local:
+                    _atomic_write_json(
+                        {
+                            "phase": "merged_and_verified",
+                            "fingerprint": resume_fp_sig,
+                            "last_completed_layer": int(config.num_layers - 1),
+                            "published_dir": str(dst.resolve()),
+                            "staged_manifest_sha256": staged_manifest_sha256,
+                            "core_part_sizes": core_part_sizes,
+                            "core_part_sha256": core_part_sha256,
+                            "moe_shards_meta": moe_shards_meta,
+                            "quant_layers_stats": quant_layers_stats,
+                            "sensitivity_stats": sensitivity_stats,
+                            "sensitivity_out_sha256": saved_sens_out_sha256,
+                            "owned_files": sorted(owned_resume_files),
+                            "owned_identities": _refresh_owned_identities(),
+                        },
+                        staging_dir / _RESUME_STATE_NAME,
+                    )
+                    _record_owned_artifact(_RESUME_STATE_NAME)
+                logging.info("Saved FITQ 2.0 2-point sensitivity map (%d entries) to %s", len(sensitivity_stats), sens_out)
 
-        # Re-validate destination immediately before publishing under exclusive lock (eliminates TOCTOU race).
-        _validate_output_destination(src, dst, overwrite=overwrite)
-        if on_before_publish is not None:
-            on_before_publish(staging_dir)
+        if not already_published_local:
+            # Re-validate destination immediately before publishing under exclusive lock (eliminates TOCTOU race).
+            _validate_output_destination(src, dst, overwrite=overwrite)
+            if on_before_publish is not None:
+                on_before_publish(staging_dir)
 
-        if not overwrite:
-            if dst.exists():
-                # Only an empty directory could have passed `_validate_output_destination(overwrite=False)`.
-                # `os.rmdir` fails atomically (ENOTEMPTY) if another process populated `dst` concurrently.
+            publish_source_dir = staging_dir
+            ephemeral_publish_dir: Optional[Path] = None
+            pub_canonical_names: list[str] = []
+            if resume_dir is not None:
+                # Stage ONLY canonical checkpoint files derived exclusively from the verified manifest
+                # into a fresh sibling publish dir, then run FULL hash + structural verification AFTER
+                # `on_before_publish` AND assembly so callback mutations are impossible to slip through!
+                man_stage = staging_dir / MANIFEST_NAME
+                if man_stage.is_symlink() or not man_stage.is_file():
+                    raise RuntimeError(f"Missing or symlinked manifest in staging_dir: {man_stage}")
+                pub_manifest_doc = _read_json_nofollow(man_stage)
+                pub_moe_names: list[str] = []
+                for pm in sorted(pub_manifest_doc.get("moe_shards", []), key=lambda s: int(s["layer_idx"])):
+                    expected_fn = moe_shard_name(int(pm["layer_idx"]))
+                    actual_fn = str(pm.get("file", ""))
+                    if actual_fn != expected_fn:
+                        raise RuntimeError(
+                            f"Manifest contains non-canonical MoE shard filename {actual_fn!r} != {expected_fn!r}"
+                        )
+                    pub_moe_names.append(expected_fn)
+                pub_canonical_names = [CORE_SHARD_NAME, "config.json", MANIFEST_NAME] + pub_moe_names
+                ephemeral_publish_dir = Path(tempfile.mkdtemp(prefix=f".{dst.name}.publish-", dir=str(dst.parent)))
+                pub_dir_resolved = ephemeral_publish_dir.resolve()
                 try:
-                    os.rmdir(dst)
-                except OSError as exc:
-                    raise FileExistsError(
-                        f"Destination {dst} was populated during quantization; refusing to overwrite without overwrite=True."
-                    ) from exc
-            # `os.rename(staging_dir, dst)` atomically refuses to overwrite any non-empty directory or file.
-            try:
-                os.rename(staging_dir, dst)
-            except OSError as exc:
-                raise FileExistsError(
-                    f"Destination {dst} appeared or became non-empty during publication; refusing to overwrite."
-                ) from exc
-        else:
-            if dst.exists():
-                has_entries = any(dst.iterdir())
-                if not has_entries:
-                    os.rmdir(dst)
-                    os.rename(staging_dir, dst)
-                else:
-                    backup = dst.parent / f".{dst.name}.backup-{os.getpid()}-{uuid.uuid4().hex}"
-                    if backup.exists():
-                        raise FileExistsError(f"Unexpected backup collision at {backup}")
-                    # Pin directory + canonical file identities BEFORE displacement so inode recycling is impossible.
-                    backup_snapshot = _snapshot_verified_owned_checkpoint(dst)
-                    try:
+                    for cname in pub_canonical_names:
+                        if not _is_allowed_magi2_owned_artifact(cname):
+                            raise RuntimeError(f"Refusing to publish non-canonical artifact: {cname!r}")
+                        src_c = staging_dir / cname
+                        if not src_c.is_file() or src_c.is_symlink():
+                            raise RuntimeError(f"Missing or symlinked canonical source artifact: {src_c}")
+                        dst_c = ephemeral_publish_dir / cname
+                        if dst_c.parent.resolve() != pub_dir_resolved or dst_c.exists() or dst_c.is_symlink():
+                            raise RuntimeError(f"Invalid canonical publish destination: {dst_c}")
                         try:
-                            os.rename(dst, backup)
-                            os.rename(staging_dir, dst)
-                        except BaseException as pub_exc:
-                            # Recover strictly from observed filesystem state (no flag-assignment interruption window).
-                            if backup.exists():
-                                if not dst.exists():
-                                    try:
-                                        os.rename(backup, dst)
-                                    except BaseException as rb_exc:
-                                        raise RuntimeError(
-                                            f"Publication failed ({pub_exc!r}) and rollback of {backup} -> {dst} did not complete ({rb_exc!r}); "
-                                            f"previous checkpoint remains preserved intact at {backup}"
-                                        ) from pub_exc
-                                else:
-                                    raise RuntimeError(
-                                        f"Publication failed ({pub_exc!r}) while {dst} is occupied; "
-                                        f"previous checkpoint remains preserved intact at {backup}"
-                                    ) from pub_exc
-                            raise
-                        # Descriptor-pinned, quarantine-verified cleanup (never rmtree, never deletes replaced files).
-                        if keep_backup:
-                            logging.info("Preserving displaced previous checkpoint at %s (keep_backup=True)", backup)
-                        else:
-                            _remove_verified_owned_backup(backup, backup_snapshot)
-                    finally:
-                        if backup_snapshot is not None:
-                            backup_snapshot.close()
+                            os.link(src_c, dst_c)
+                        except OSError:
+                            shutil.copy2(src_c, dst_c)
+                    pub_rep = verify_manifest(ephemeral_publish_dir, verify_hashes=True)
+                    if not pub_rep["ok"]:
+                        raise RuntimeError(
+                            f"Assembled publication directory failed full manifest verification: {pub_rep['errors']}"
+                        )
+                    validate_checkpoint_structure(ephemeral_publish_dir, interop=interop)
+                except BaseException:
+                    shutil.rmtree(ephemeral_publish_dir, ignore_errors=True)
+                    raise
+                publish_source_dir = ephemeral_publish_dir
             else:
-                os.rename(staging_dir, dst)
+                # Non-resume ephemeral staging dir: drop temporary core parts and re-verify AFTER callback!
+                for part in core_part_paths:
+                    part.unlink(missing_ok=True)
+                pub_rep = verify_manifest(publish_source_dir, verify_hashes=True)
+                if not pub_rep["ok"]:
+                    raise RuntimeError(
+                        f"Staged checkpoint failed post-callback full manifest verification: {pub_rep['errors']}"
+                    )
+                validate_checkpoint_structure(publish_source_dir, interop=interop)
+
+            # Persist `publishing_local` + expected manifest SHA-256 BEFORE `os.rename(publish_source_dir, dst)`
+            # so a crash right after rename is 100% recoverable without `overwrite=True`!
+            published_man_sha = sha256_file(publish_source_dir / MANIFEST_NAME)
+            if resume_dir is not None and resume_fp_sig is not None:
+                _atomic_write_json(
+                    {
+                        "phase": "publishing_local",
+                        "fingerprint": resume_fp_sig,
+                        "last_completed_layer": int(config.num_layers - 1),
+                        "published_dir": str(dst.resolve()),
+                        "published_manifest_sha256": published_man_sha,
+                        "staged_manifest_sha256": published_man_sha,
+                        "core_part_sizes": core_part_sizes,
+                        "core_part_sha256": core_part_sha256,
+                        "moe_shards_meta": moe_shards_meta,
+                        "quant_layers_stats": quant_layers_stats,
+                        "sensitivity_stats": sensitivity_stats if sensitivity_stats is not None else {},
+                        "sensitivity_out_sha256": saved_sens_out_sha256,
+                        "owned_files": sorted(owned_resume_files),
+                        "owned_identities": _refresh_owned_identities(),
+                    },
+                    staging_dir / _RESUME_STATE_NAME,
+                )
+                _record_owned_artifact(_RESUME_STATE_NAME)
+
+            try:
+                if not overwrite:
+                    if dst.exists():
+                        # Only an empty directory could have passed `_validate_output_destination(overwrite=False)`.
+                        # `os.rmdir` fails atomically (ENOTEMPTY) if another process populated `dst` concurrently.
+                        try:
+                            os.rmdir(dst)
+                        except OSError as exc:
+                            raise FileExistsError(
+                                f"Destination {dst} was populated during quantization; refusing to overwrite without overwrite=True."
+                            ) from exc
+                    # `os.rename(publish_source_dir, dst)` atomically refuses to overwrite any non-empty directory or file.
+                    try:
+                        os.rename(publish_source_dir, dst)
+                    except OSError as exc:
+                        raise FileExistsError(
+                            f"Destination {dst} appeared or became non-empty during publication; refusing to overwrite."
+                        ) from exc
+                else:
+                    if dst.exists():
+                        has_entries = any(dst.iterdir())
+                        if not has_entries:
+                            os.rmdir(dst)
+                            os.rename(publish_source_dir, dst)
+                        else:
+                            backup = dst.parent / f".{dst.name}.backup-{os.getpid()}-{uuid.uuid4().hex}"
+                            if backup.exists():
+                                raise FileExistsError(f"Unexpected backup collision at {backup}")
+                            # Pin directory + canonical file identities BEFORE displacement so inode recycling is impossible.
+                            backup_snapshot = _snapshot_verified_owned_checkpoint(dst)
+                            try:
+                                try:
+                                    os.rename(dst, backup)
+                                    os.rename(publish_source_dir, dst)
+                                except BaseException as pub_exc:
+                                    # Recover strictly from observed filesystem state (no flag-assignment interruption window).
+                                    if backup.exists():
+                                        if not dst.exists():
+                                            try:
+                                                os.rename(backup, dst)
+                                            except BaseException as rb_exc:
+                                                raise RuntimeError(
+                                                    f"Publication failed ({pub_exc!r}) and rollback of {backup} -> {dst} did not complete ({rb_exc!r}); "
+                                                    f"previous checkpoint remains preserved intact at {backup}"
+                                                ) from pub_exc
+                                        else:
+                                            raise RuntimeError(
+                                                f"Publication failed ({pub_exc!r}) while {dst} is occupied; "
+                                                f"previous checkpoint remains preserved intact at {backup}"
+                                            ) from pub_exc
+                                    raise
+                                # Descriptor-pinned, quarantine-verified cleanup (never rmtree, never deletes replaced files).
+                                if keep_backup:
+                                    logging.info("Preserving displaced previous checkpoint at %s (keep_backup=True)", backup)
+                                else:
+                                    _remove_verified_owned_backup(backup, backup_snapshot)
+                            finally:
+                                if backup_snapshot is not None:
+                                    backup_snapshot.close()
+                    else:
+                        os.rename(publish_source_dir, dst)
+                _fsync_dir(dst.parent)
+            except BaseException:
+                if ephemeral_publish_dir is not None and ephemeral_publish_dir.exists():
+                    shutil.rmtree(ephemeral_publish_dir, ignore_errors=True)
+                raise
+
+            # Immediately drop writable hardlink aliases in `staging_dir` once `dst` is published AND
+            # persist durable `published_local` state BEFORE invoking `on_after_publish(dst)` so if
+            # remote HF publication or single-file merge fails, retrying with `--resume` recovers cleanly!
+            if on_after_publish is not None and resume_dir is not None and resume_fp_sig is not None:
+                _atomic_write_json(
+                    {
+                        "phase": "published_local",
+                        "fingerprint": resume_fp_sig,
+                        "last_completed_layer": int(config.num_layers - 1),
+                        "published_dir": str(dst.resolve()),
+                        "published_manifest_sha256": published_man_sha,
+                        "quant_layers_stats": quant_layers_stats,
+                        "sensitivity_stats": sensitivity_stats if sensitivity_stats is not None else {},
+                        "sensitivity_out_sha256": saved_sens_out_sha256,
+                        "owned_files": sorted(owned_resume_files),
+                        "owned_identities": _refresh_owned_identities(),
+                    },
+                    staging_dir / _RESUME_STATE_NAME,
+                )
+                _record_owned_artifact(_RESUME_STATE_NAME)
+                for cname in pub_canonical_names:
+                    alias_p = staging_dir / cname
+                    if alias_p.is_file() and not alias_p.is_symlink():
+                        alias_p.unlink(missing_ok=True)
+                for part in core_part_paths:
+                    if part.is_file() and not part.is_symlink():
+                        part.unlink(missing_ok=True)
+
+        # Invoke optional post-publish hook (e.g. unified single-file merge + HF remote publication)
+        # STILL HOLDING BOTH EXCLUSIVE LOCKS (`destination_lock` + `resume_lock`) and BEFORE cleaning up `resume_dir`!
+        if on_after_publish is not None:
+            on_after_publish(dst)
+
+        # ALL local and requested post-publish operations succeeded! Safely unlink ONLY owned resume artifacts
+        # matching recorded inode identities in `staging_dir` and `rmdir()` if empty.
+        if resume_dir is not None and staging_dir.exists():
+            owned_resume_files.update({_HF_STREAM_GEN_NAME, _POST_PUBLISH_JOURNAL_NAME})
+            for li_clean in range(config.num_layers):
+                owned_resume_files.add(_calib_hidden_filename(li_clean))
+                owned_resume_files.add(_calib_hidden_legacy_filename(li_clean))
+            _cleanup_owned_resume_files(
+                staging_dir,
+                sorted(owned_resume_files),
+                remove_dir_if_empty=True,
+                kind="quantize",
+                owned_identities=owned_resume_identities,
+            )
     except BaseException:
         if on_abort is not None:
             try:
                 on_abort()
             except Exception:
                 logging.warning("on_abort cleanup callback raised during quantization abort", exc_info=True)
-        if staging_dir is not None and staging_dir.exists() and not preserve_staging_on_abort:
+        if resume_dir is None and staging_dir is not None and staging_dir.exists() and not preserve_staging_on_abort:
             shutil.rmtree(staging_dir, ignore_errors=True)
-        elif staging_dir is not None and preserve_staging_on_abort:
-            _cleanup_stray_resume_temps(staging_dir)
+        elif staging_dir is not None and (preserve_staging_on_abort or resume_dir is not None):
+            if _verify_resume_owner_marker(staging_dir, kind="quantize"):
+                _cleanup_stray_resume_temps(staging_dir)
             logging.info("Preserved intermediate resume checkpoint at %s; re-run with --resume to continue.", staging_dir)
         raise
     finally:
@@ -3591,7 +4695,7 @@ def _propagate_layer_samples(
             )
             spec_out = moe_layer.modality_down_proj(spec_act, ctx_q.sizes)
             del spec_act, x_norm_dev
-            mlp_out = routed_out + shared_out + spec_out
+            mlp_out = routed_out + (shared_out + spec_out)
             del routed_out, shared_out, spec_out
             if not mod.mhc_enabled:
                 if mod.mlp_post_norm is not None:

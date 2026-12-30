@@ -243,7 +243,18 @@ class TestCudaParityOptional(unittest.TestCase):
             moe_ref.W_down.copy_(w2.to(dev))
             y_dense = moe_ref(x.float())
 
-        for code in ("fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq5", "fq6"):
+        all_v2_codes = (
+            "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6"
+        )
+        min_cos_by_code = {
+            "fq1": 0.50,
+            "fq1p25": 0.60,
+            "fq1p5": 0.70,
+            "fq1p75": 0.78,
+            "fq2": 0.85,
+            "fq2p5": 0.92,
+        }
+        for code in all_v2_codes:
             hw_cpu, _ = quantize_head_expert_bank(
                 w13, w2, layer_idx=2, head_idx=0, code_w13=code, code_w2=code,
                 rot_in_max=64, beam=32, starts=1, compute_device=dev, interop=interop,
@@ -253,9 +264,141 @@ class TestCudaParityOptional(unittest.TestCase):
             y_chunk = bank_mod.execute_fitq2_head(
                 x, hw_cpu, rw, eb, top_k=2, route_scale=2.5, max_activation_bytes=16384, interop=interop
             )
+            self.assertTrue(torch.isfinite(y_full).all(), f"Non-finite output for code={code}")
             self.assertTrue(torch.allclose(y_full.float(), y_chunk.float(), atol=5e-2, rtol=5e-2))
             cos = torch.nn.functional.cosine_similarity(y_full.float().flatten(), y_dense.flatten(), dim=0).item()
-            self.assertGreater(cos, 0.85 if code == "fq2" else 0.92 if code == "fq2p5" else 0.95)
+            self.assertGreater(cos, min_cos_by_code.get(code, 0.95), f"code={code} cosine={cos:.4f}")
+
+    def test_fq1_and_fq1p25_scalar_vs_batched_cuda_parity(self):
+        """Verify scalar vs batched CUDA encoding parity for `fq1` and `fq1p25` across W13 and W2 (RTN & Block LDLQ)."""
+        from unittest import mock
+
+        from magi2_fitq.quantizer import head_ldlq
+        from magi2_fitq.quantizer.head_ldlq import quantize_head_projection_bank
+
+        torch.manual_seed(2026)
+        dev = torch.device("cuda", torch.cuda.current_device())
+        interop = get_fitq_interop()
+        if not (
+            interop.cuda_rt.is_v2_inference_runtime_available(dev)
+            and interop.cuda_rt.is_v2_encoder_runtime_available(dev)
+        ):
+            self.skipTest("FITQ2 CUDA inference/encoder runtime unavailable on this GPU")
+
+        e_cnt, d_head, d_exp = 4, 64, 64
+        w13 = torch.randn(e_cnt, 2 * d_exp, d_head, dtype=torch.float32) * 0.1
+        w2 = torch.randn(e_cnt, d_head, d_exp, dtype=torch.float32) * 0.1
+        # Well-conditioned synthetic SPD Hessians per expert for Block LDLQ parity
+        a13 = torch.randn(e_cnt, d_head, d_head, dtype=torch.float32) * 0.1
+        h13 = torch.bmm(a13.transpose(1, 2), a13) + 0.5 * torch.eye(d_head).unsqueeze(0)
+        a2 = torch.randn(e_cnt, d_exp, d_exp, dtype=torch.float32) * 0.1
+        h2 = torch.bmm(a2.transpose(1, 2), a2) + 0.5 * torch.eye(d_exp).unsqueeze(0)
+
+        x = torch.randn(16, d_head, device=dev, dtype=torch.bfloat16)
+        rw = torch.randn(e_cnt, d_head, device=dev, dtype=torch.float32) * 0.25
+        eb = torch.randn(e_cnt, device=dev, dtype=torch.float32) * 0.05
+
+        batched_dispatch_count = {"n": 0}
+        batched_chol_count = {"n": 0}
+        orig_batched_fn = head_ldlq._quantize_head_bank_batched_cuda
+        orig_chol_fn = head_ldlq._batched_rotated_reverse_cholesky
+
+        def _spy_batched(*args, **kwargs):
+            batched_dispatch_count["n"] += 1
+            return orig_batched_fn(*args, **kwargs)
+
+        def _spy_chol(*args, **kwargs):
+            batched_chol_count["n"] += 1
+            return orig_chol_fn(*args, **kwargs)
+
+        with (
+            mock.patch.object(head_ldlq, "_quantize_head_bank_batched_cuda", side_effect=_spy_batched),
+            mock.patch.object(head_ldlq, "_batched_rotated_reverse_cholesky", side_effect=_spy_chol),
+        ):
+            for code in ("fq1", "fq1p25"):
+                spec = interop.spec._spec(code)
+                for use_hessian in (False, True):
+                    h_w13 = h13 if use_hessian else None
+                    h_w2 = h2 if use_hessian else None
+                    before_n = batched_dispatch_count["n"]
+
+                    s13_sc, sr13_sc, sin13_sc, u13_sc, rot13_sc, _ = quantize_head_projection_bank(
+                        w13, layer_idx=2, head_idx=0, role="w13", code=code, rot_in_max=64, beam=16, starts=1,
+                        h_3d=h_w13, gptaq_alpha=0.0, compute_device=dev, use_batched_cuda=False, interop=interop,
+                    )
+                    self.assertEqual(batched_dispatch_count["n"], before_n, "Scalar path unexpectedly hit batched kernel")
+                    s13_ba, sr13_ba, sin13_ba, u13_ba, rot13_ba, _ = quantize_head_projection_bank(
+                        w13, layer_idx=2, head_idx=0, role="w13", code=code, rot_in_max=64, beam=16, starts=1,
+                        h_3d=h_w13, gptaq_alpha=0.0, compute_device=dev, use_batched_cuda=True, interop=interop,
+                    )
+                    self.assertEqual(batched_dispatch_count["n"], before_n + 1, "Batched W13 silently fell back to scalar")
+                    s2_sc, sr2_sc, sin2_sc, u2_sc, rot2_sc, _ = quantize_head_projection_bank(
+                        w2, layer_idx=2, head_idx=0, role="w2", code=code, rot_in_max=64, beam=16, starts=1,
+                        h_3d=h_w2, gptaq_alpha=0.0, compute_device=dev, use_batched_cuda=False, interop=interop,
+                    )
+                    self.assertEqual(batched_dispatch_count["n"], before_n + 1, "Scalar W2 unexpectedly hit batched kernel")
+                    s2_ba, sr2_ba, sin2_ba, u2_ba, rot2_ba, _ = quantize_head_projection_bank(
+                        w2, layer_idx=2, head_idx=0, role="w2", code=code, rot_in_max=64, beam=16, starts=1,
+                        h_3d=h_w2, gptaq_alpha=0.0, compute_device=dev, use_batched_cuda=True, interop=interop,
+                    )
+                    self.assertEqual(batched_dispatch_count["n"], before_n + 2, "Batched W2 silently fell back to scalar")
+
+                    self.assertEqual(tuple(s13_ba.shape), (e_cnt, (2 * d_exp) // 16, (d_head // 16) * spec.W))
+                    self.assertEqual(tuple(s2_ba.shape), (e_cnt, d_head // 16, (d_exp // 16) * spec.W))
+                    self.assertEqual(s13_ba.dtype, torch.int32)
+                    self.assertEqual(s2_ba.dtype, torch.int32)
+                    self.assertAlmostEqual(u13_sc, u13_ba, places=7)
+                    self.assertAlmostEqual(u2_sc, u2_ba, places=7)
+                    self.assertEqual(rot13_sc, rot13_ba)
+                    self.assertEqual(rot2_sc, rot2_ba)
+                    self.assertTrue(torch.allclose(sr13_sc, sr13_ba, atol=1e-5, rtol=1e-5))
+                    self.assertTrue(torch.allclose(sr2_sc, sr2_ba, atol=1e-5, rtol=1e-5))
+
+                    # Decode both scalar & batched banks via CUDA centered decoder and verify numerical parity!
+                    w13_dec_sc, _, _ = bank_mod._decode_bank_s8_centered(code, s13_sc.to(dev), 2 * d_exp, d_head, interop)
+                    w13_dec_ba, _, _ = bank_mod._decode_bank_s8_centered(code, s13_ba.to(dev), 2 * d_exp, d_head, interop)
+                    w2_dec_sc, _, _ = bank_mod._decode_bank_s8_centered(code, s2_sc.to(dev), d_head, d_exp, interop)
+                    w2_dec_ba, _, _ = bank_mod._decode_bank_s8_centered(code, s2_ba.to(dev), d_head, d_exp, interop)
+
+                    if not use_hessian:
+                        self.assertTrue(torch.equal(s13_sc, s13_ba), f"{code} H=None W13 scalar vs batched mismatch")
+                        self.assertTrue(torch.equal(s2_sc, s2_ba), f"{code} H=None W2 scalar vs batched mismatch")
+                        self.assertTrue(torch.equal(w13_dec_sc, w13_dec_ba))
+                        self.assertTrue(torch.equal(w2_dec_sc, w2_dec_ba))
+                    else:
+                        cos_w13 = torch.nn.functional.cosine_similarity(
+                            w13_dec_sc.float().flatten(), w13_dec_ba.float().flatten(), dim=0
+                        ).item()
+                        cos_w2 = torch.nn.functional.cosine_similarity(
+                            w2_dec_sc.float().flatten(), w2_dec_ba.float().flatten(), dim=0
+                        ).item()
+                        self.assertGreater(cos_w13, 0.98, f"{code} LDLQ W13 decode cos={cos_w13:.4f}")
+                        self.assertGreater(cos_w2, 0.98, f"{code} LDLQ W2 decode cos={cos_w2:.4f}")
+
+                    hw_sc = bank_mod.Fitq2HeadWeights(
+                        code_w13=code, unit_w13=u13_sc, rot_in_w13=rot13_sc,
+                        w13_streams=s13_sc, w13_s_row=sr13_sc, w13_sign_in=sin13_sc,
+                        code_w2=code, unit_w2=u2_sc, rot_in_w2=rot2_sc,
+                        w2_streams=s2_sc, w2_s_row=sr2_sc, w2_sign_in=sin2_sc,
+                    )
+                    hw_ba = bank_mod.Fitq2HeadWeights(
+                        code_w13=code, unit_w13=u13_ba, rot_in_w13=rot13_ba,
+                        w13_streams=s13_ba, w13_s_row=sr13_ba, w13_sign_in=sin13_ba,
+                        code_w2=code, unit_w2=u2_ba, rot_in_w2=rot2_ba,
+                        w2_streams=s2_ba, w2_s_row=sr2_ba, w2_sign_in=sin2_ba,
+                    )
+                    y_sc = bank_mod.execute_fitq2_head(x, hw_sc, rw, eb, top_k=2, route_scale=2.0, interop=interop)
+                    y_ba = bank_mod.execute_fitq2_head(x, hw_ba, rw, eb, top_k=2, route_scale=2.0, interop=interop)
+                    self.assertTrue(torch.isfinite(y_sc).all() and torch.isfinite(y_ba).all())
+                    if not use_hessian:
+                        self.assertTrue(torch.allclose(y_sc.float(), y_ba.float(), atol=1e-4, rtol=1e-4))
+                    else:
+                        cos_y = torch.nn.functional.cosine_similarity(
+                            y_sc.float().flatten(), y_ba.float().flatten(), dim=0
+                        ).item()
+                        self.assertGreater(cos_y, 0.98, f"{code} LDLQ forward cos={cos_y:.4f}")
+        self.assertEqual(batched_dispatch_count["n"], 8)
+        self.assertEqual(batched_chol_count["n"], 4)
 
     def test_e2e_real_cuda_gptaq_and_dtype_conversion_parity(self):
         """End-to-end real CUDA GPTAQ (w2='full') -> CUDA load -> BF16/FP16/FP32 forward & direct MoE cosine."""

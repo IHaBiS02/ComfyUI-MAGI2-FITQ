@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from ..fitq_interop import FitqInterop, get_fitq_interop
-from ..model.mhc import swiglu7_pair
+from ..model.mhc import LeasedPinnedBufferPool, PinnedBufferLease, swiglu7_pair
 from .triton_grouped_int8 import (
     grouped_int8_gemm,
     grouped_int8_gemm_swiglu7,
@@ -24,8 +24,7 @@ from .triton_grouped_int8 import (
 _DECODE_STREAMS_LOCK = threading.Lock()
 _DECODE_STREAMS: dict[int, torch.cuda.Stream] = {}
 _D2H_STREAMS: dict[int, torch.cuda.Stream] = {}
-_PIN_POOL_LOCK = threading.Lock()
-_PIN_POOL: dict[str, torch.Tensor] = {}
+_MOE_PIN_POOL = LeasedPinnedBufferPool(max_idle_per_key=8)
 _MOE_EXEC_STATS_LOCK = threading.Lock()
 _MOE_EXEC_STATS: dict[str, int] = {
     "fused_w13_calls": 0,
@@ -94,24 +93,6 @@ def _get_d2h_stream(device: torch.device) -> torch.cuda.Stream:
             stream = torch.cuda.Stream(device=device)
             _D2H_STREAMS[dev_idx] = stream
         return stream
-
-
-def _get_pinned_view(slot_name: str, shape: tuple[int, ...], dtype: torch.dtype) -> Optional[torch.Tensor]:
-    """Return a reusable pinned CPU tensor view of `(shape, dtype)`, growing only as needed (None if pinning fails)."""
-    nbytes = int(dtype.itemsize)
-    for d in shape:
-        nbytes *= int(d)
-    if nbytes <= 0:
-        return None
-    with _PIN_POOL_LOCK:
-        buf = _PIN_POOL.get(slot_name)
-        if buf is None or buf.numel() < nbytes:
-            try:
-                buf = torch.empty((nbytes,), dtype=torch.uint8, pin_memory=True)
-            except RuntimeError:
-                return None
-            _PIN_POOL[slot_name] = buf
-        return buf[:nbytes].view(dtype).view(shape)
 
 
 @dataclass
@@ -510,6 +491,7 @@ class FITQMHLMoEBank:
         max_activation_bytes: Optional[int] = None,
         head_loras: Optional[dict[int, object]] = None,
         gemm_autotune: bool = False,
+        head_buffer_slots_override: Optional[int] = None,
     ) -> torch.Tensor:
         """Run all `H` independent routing heads (`x_heads [S, H, D]` -> `[S, H, D]`)."""
         s_len, num_heads, d_head = x_heads.shape
@@ -521,9 +503,14 @@ class FITQMHLMoEBank:
         device = x_heads.device
         out = torch.empty_like(x_heads)
 
+        eff_slots = (
+            self.head_buffer_slots
+            if head_buffer_slots_override is None
+            else max(1, min(2, int(head_buffer_slots_override)))
+        )
         use_async = False
         if (
-            self.head_buffer_slots >= 2
+            eff_slots >= 2
             and device.type == "cuda"
             and num_heads > 1
             and self.interop.cuda_rt.is_v2_inference_runtime_available(device)
@@ -762,14 +749,24 @@ class FITQMHLMoEBank:
                 dec_stream.wait_event(ev_in)
 
                 dev_tag = exec_device.index if exec_device.index is not None else torch.cuda.current_device()
-                xh_pins = [
-                    _get_pinned_view(f"moe_xh_dev{dev_tag}_{slot}", (s_len, d_head), x_heads_cpu.dtype)
-                    for slot in range(2)
+                xh_leases: list[Optional[PinnedBufferLease]] = [
+                    _MOE_PIN_POOL.checkout(
+                        (f"cuda:{dev_tag}", "moe_xh", x_heads_cpu.dtype),
+                        (s_len, d_head),
+                        x_heads_cpu.dtype,
+                    )
+                    for _ in range(2)
                 ]
-                yh_pins = [
-                    _get_pinned_view(f"moe_yh_dev{dev_tag}_{slot}", (s_len, d_head), x_heads_cpu.dtype)
-                    for slot in range(2)
+                yh_leases: list[Optional[PinnedBufferLease]] = [
+                    _MOE_PIN_POOL.checkout(
+                        (f"cuda:{dev_tag}", "moe_yh", x_heads_cpu.dtype),
+                        (s_len, d_head),
+                        x_heads_cpu.dtype,
+                    )
+                    for _ in range(2)
                 ]
+                xh_pins: list[Optional[torch.Tensor]] = [None if l is None else l.tensor for l in xh_leases]
+                yh_pins: list[Optional[torch.Tensor]] = [None if l is None else l.tensor for l in yh_leases]
                 use_async_d2h = yh_pins[0] is not None and yh_pins[1] is not None
                 xh_ev_done: list[Optional[torch.cuda.Event]] = [None, None]
                 pending_d2h: list[Optional[tuple[int, torch.cuda.Event]]] = [None, None]
@@ -824,8 +821,10 @@ class FITQMHLMoEBank:
                         ev.record(dec_stream)
                     return hw_dev, xh_dev, rwh_dev, ebh_dev, pre_w13, pre_w2, ev
 
-                staged = _stage_head_cpu_io(0)
+                staged = None
+                had_error = False
                 try:
+                    staged = _stage_head_cpu_io(0)
                     for h in range(num_heads):
                         hw_dev, xh_dev, rwh_dev, ebh_dev, pre_w13, pre_w2, ev = staged
                         staged = None
@@ -882,13 +881,52 @@ class FITQMHLMoEBank:
                         del yh_dev, xh_dev, rwh_dev, ebh_dev, hw_dev, pre_w13, pre_w2
                     for slot_i in range(2):
                         _drain_d2h_slot(slot_i)
+                except BaseException:
+                    had_error = True
+                    raise
                 finally:
+                    sync_errors: list[BaseException] = []
                     if staged is not None:
-                        compute_stream.wait_event(staged[-1])
+                        try:
+                            compute_stream.wait_event(staged[-1])
+                        except BaseException as exc:
+                            sync_errors.append(exc)
                         staged = None
                     for ev_xh in xh_ev_done:
                         if ev_xh is not None:
-                            ev_xh.synchronize()
-                    compute_stream.wait_stream(dec_stream)
-                    d2h_stream.synchronize()
+                            try:
+                                ev_xh.synchronize()
+                            except BaseException as exc:
+                                sync_errors.append(exc)
+                    for slot_i in range(2):
+                        pend = pending_d2h[slot_i]
+                        if pend is not None:
+                            try:
+                                pend[1].synchronize()
+                            except BaseException as exc:
+                                sync_errors.append(exc)
+                            pending_d2h[slot_i] = None
+                    if had_error:
+                        try:
+                            dec_stream.synchronize()
+                        except BaseException as exc:
+                            sync_errors.append(exc)
+                    try:
+                        compute_stream.wait_stream(dec_stream)
+                    except BaseException as exc:
+                        sync_errors.append(exc)
+                    try:
+                        d2h_stream.synchronize()
+                    except BaseException as exc:
+                        sync_errors.append(exc)
+                    sync_ok = not sync_errors
+                    for lease in xh_leases:
+                        if lease is not None:
+                            lease.release(safe_to_reuse=sync_ok)
+                    for lease in yh_leases:
+                        if lease is not None:
+                            lease.release(safe_to_reuse=sync_ok)
+                    # Propagate synchronization failure ONLY when the body succeeded so we never mask the original exception!
+                    if sync_errors and not had_error:
+                        raise sync_errors[0]
         return x_heads_cpu

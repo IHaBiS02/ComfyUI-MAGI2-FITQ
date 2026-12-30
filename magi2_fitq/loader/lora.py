@@ -677,16 +677,7 @@ def _build_linear_target_specs(config: Magi2Config) -> dict[str, _LinearTargetSp
     return specs
 
 
-def _resolve_alpha(
-    alpha_tensor: Optional[torch.Tensor],
-    rank: int,
-    metadata: Mapping[str, str],
-) -> float:
-    if alpha_tensor is not None:
-        val = float(alpha_tensor.detach().float().reshape(-1)[0].item())
-        if not math.isfinite(val):
-            raise ValueError(f"Non-finite LoRA alpha tensor value: {val}")
-        return val
+def _resolve_default_alpha(rank: int, metadata: Mapping[str, str]) -> float:
     for mk in ("lora_alpha", "ss_network_alpha"):
         raw = metadata.get(mk)
         if raw is not None and str(raw).strip():
@@ -697,6 +688,57 @@ def _resolve_alpha(
             except ValueError:
                 pass
     return float(rank)
+
+
+def _resolve_alpha(
+    alpha_tensor: Optional[torch.Tensor],
+    rank: int,
+    metadata: Mapping[str, str],
+    *,
+    name: str = "",
+) -> float:
+    if alpha_tensor is not None:
+        flat = alpha_tensor.detach().float().reshape(-1)
+        if int(flat.numel()) != 1:
+            label = f" for {name!r}" if name else ""
+            raise ValueError(
+                f"LoRA alpha tensor{label} must be a scalar (1 element), got shape {tuple(alpha_tensor.shape)}"
+            )
+        val = float(flat[0].item())
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite LoRA alpha tensor value: {val}")
+        return val
+    return _resolve_default_alpha(rank, metadata)
+
+
+def _resolve_modality_alphas(
+    alpha_tensor: Optional[torch.Tensor],
+    rank: int,
+    metadata: Mapping[str, str],
+    *,
+    num_modality: int,
+    name: str = "",
+) -> tuple[float, ...]:
+    """Resolve scalar or per-modality 1D vector alpha of length `num_modality`."""
+    if alpha_tensor is None:
+        default_val = _resolve_default_alpha(rank, metadata)
+        return tuple(default_val for _ in range(num_modality))
+    t = alpha_tensor.detach().float()
+    if int(t.numel()) == 1:
+        val = float(t.reshape(-1)[0].item())
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite LoRA alpha tensor value: {val}")
+        return tuple(val for _ in range(num_modality))
+    if t.ndim == 1 and int(t.shape[0]) == int(num_modality):
+        vals = [float(v.item()) for v in t]
+        for v in vals:
+            if not math.isfinite(v):
+                raise ValueError(f"Non-finite LoRA alpha tensor value: {v}")
+        return tuple(vals)
+    label = f" for {name!r}" if name else ""
+    raise ValueError(
+        f"LoRA alpha tensor{label} shape {tuple(alpha_tensor.shape)} must be scalar or 1D of length {num_modality}"
+    )
 
 
 def _canonical_moe_tag(tag: str, d_expert: int) -> tuple[str, Optional[tuple[int, int, int]]]:
@@ -857,10 +899,12 @@ def load_magi2_lora_state_dict(
                     expected_in=spec.in_features,
                     expected_out=spec.out_features,
                 )
-                alpha_val = _resolve_alpha(alpha_t, rank, meta)
-                eff_scale = sm * (alpha_val / float(rank))
-                if eff_scale != 0.0:
-                    for m_i in range(spec.num_modality):
+                alphas = _resolve_modality_alphas(
+                    alpha_t, rank, meta, num_modality=spec.num_modality, name=raw_base
+                )
+                for m_i in range(spec.num_modality):
+                    eff_scale = sm * (alphas[m_i] / float(rank))
+                    if eff_scale != 0.0:
                         linear_map[spec.canonical_path].append(
                             LoRALinearAdapter(
                                 lora_a=a_t[m_i].contiguous(),
@@ -898,19 +942,38 @@ def load_magi2_lora_state_dict(
                 )
                 stacked_mods = 1
 
-            alpha_val = _resolve_alpha(alpha_t, rank, meta)
-            eff_scale = sm * (alpha_val / float(rank))
-            if eff_scale != 0.0:
-                linear_map[spec.canonical_path].append(
-                    LoRALinearAdapter(
-                        lora_a=a_t,
-                        lora_b=b_t,
-                        scale=eff_scale,
-                        out_slice=spec.out_slice,
-                        modality_idx=mod_idx,
-                        stacked_modalities=stacked_mods,
-                    )
+            if stacked_mods > 1 and alpha_t is not None and int(alpha_t.numel()) != 1:
+                alphas = _resolve_modality_alphas(
+                    alpha_t, rank, meta, num_modality=stacked_mods, name=raw_base
                 )
+                per_mod_out = b_t.shape[0] // stacked_mods
+                for m_i in range(stacked_mods):
+                    eff_scale = sm * (alphas[m_i] / float(rank))
+                    if eff_scale != 0.0:
+                        linear_map[spec.canonical_path].append(
+                            LoRALinearAdapter(
+                                lora_a=a_t,
+                                lora_b=b_t[m_i * per_mod_out : (m_i + 1) * per_mod_out].contiguous(),
+                                scale=eff_scale,
+                                out_slice=spec.out_slice,
+                                modality_idx=m_i,
+                                stacked_modalities=1,
+                            )
+                        )
+            else:
+                alpha_val = _resolve_alpha(alpha_t, rank, meta, name=raw_base)
+                eff_scale = sm * (alpha_val / float(rank))
+                if eff_scale != 0.0:
+                    linear_map[spec.canonical_path].append(
+                        LoRALinearAdapter(
+                            lora_a=a_t,
+                            lora_b=b_t,
+                            scale=eff_scale,
+                            out_slice=spec.out_slice,
+                            modality_idx=mod_idx,
+                            stacked_modalities=stacked_mods,
+                        )
+                    )
             matched_linear += 1
             continue
 
@@ -938,7 +1001,7 @@ def load_magi2_lora_state_dict(
                     rank = _validate_3d_lora_pair(
                         raw_base, a_t, b_t, expected_batch=h_cnt * e_cnt, expected_in=exp_in, expected_out=exp_out
                     )
-                    alpha_val = _resolve_alpha(alpha_t, rank, meta)
+                    alpha_val = _resolve_alpha(alpha_t, rank, meta, name=raw_base)
                     eff_scale = smoe * (alpha_val / float(rank))
                     if eff_scale != 0.0:
                         for h_i in range(h_cnt):
@@ -968,7 +1031,7 @@ def load_magi2_lora_state_dict(
                     rank = _validate_3d_lora_pair(
                         raw_base, a_t, b_t, expected_batch=e_cnt, expected_in=exp_in, expected_out=exp_out
                     )
-                    alpha_val = _resolve_alpha(alpha_t, rank, meta)
+                    alpha_val = _resolve_alpha(alpha_t, rank, meta, name=raw_base)
                     eff_scale = smoe * (alpha_val / float(rank))
                     if eff_scale != 0.0:
                         ba = BatchedExpertLoRA(lora_a=a_t, lora_b=b_t, scale=eff_scale, out_slice=out_sl)
@@ -992,7 +1055,7 @@ def load_magi2_lora_state_dict(
                     exp_in = d_head if kind == "w13" else d_exp
                     exp_out = (d_exp if out_sl is not None else 2 * d_exp) if kind == "w13" else d_head
                     rank = _validate_2d_lora_pair(raw_base, a_t, b_t, expected_in=exp_in, expected_out=exp_out)
-                    alpha_val = _resolve_alpha(alpha_t, rank, meta)
+                    alpha_val = _resolve_alpha(alpha_t, rank, meta, name=raw_base)
                     eff_scale = smoe * (alpha_val / float(rank))
                     if eff_scale != 0.0:
                         ad = LoRALinearAdapter(lora_a=a_t, lora_b=b_t, scale=eff_scale, out_slice=out_sl)
@@ -1014,7 +1077,7 @@ def load_magi2_lora_state_dict(
                     exp_in = d_head if kind == "w13" else d_exp
                     exp_out = (d_exp if out_sl is not None else 2 * d_exp) if kind == "w13" else d_head
                     rank = _validate_2d_lora_pair(raw_base, a_t, b_t, expected_in=exp_in, expected_out=exp_out)
-                    alpha_val = _resolve_alpha(alpha_t, rank, meta)
+                    alpha_val = _resolve_alpha(alpha_t, rank, meta, name=raw_base)
                     eff_scale = smoe * (alpha_val / float(rank))
                     if eff_scale != 0.0:
                         ad = LoRALinearAdapter(lora_a=a_t, lora_b=b_t, scale=eff_scale, out_slice=out_sl)

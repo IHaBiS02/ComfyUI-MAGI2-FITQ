@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import gc
 from typing import Any, Optional
 
 import torch
@@ -27,6 +28,40 @@ from .mhc import (
 
 
 _DENSE_MLP_EAGER_CHUNK_ROWS = 4096
+_OOM_RETRY_WORKSPACE_CAP_BYTES = 256 << 20
+_OOM_RETRY_DEFAULT_WORKSPACE_BYTES = 128 << 20
+
+
+def _compute_oom_retry_workspace(prev_workspace_bytes: Optional[int]) -> int:
+    """Compute an explicit, strictly reduced conservative workspace cap on GPU OOM retry (NEVER None!)."""
+    if prev_workspace_bytes is None or int(prev_workspace_bytes) <= 0:
+        return _OOM_RETRY_DEFAULT_WORKSPACE_BYTES
+    return max(1, min(_OOM_RETRY_WORKSPACE_CAP_BYTES, int(prev_workspace_bytes) // 2))
+
+
+def _run_bank_capture_oom(
+    exec_fn: Any,
+    bank_obj: Any,
+    active_ws: Optional[int],
+    *,
+    use_autotune: bool,
+    head_buffer_slots_override: Optional[int] = None,
+    oom_fallback: bool = False,
+    oom_retry_attempt: int = 0,
+) -> tuple[Optional[torch.Tensor], bool]:
+    """Execute `exec_fn` in an isolated frame so OOM traceback locals are released before caller recovery."""
+    try:
+        out = exec_fn(
+            bank_obj,
+            active_ws,
+            use_autotune=use_autotune,
+            head_buffer_slots_override=head_buffer_slots_override,
+            oom_fallback=oom_fallback,
+            oom_retry_attempt=oom_retry_attempt,
+        )
+        return out, False
+    except torch.cuda.OutOfMemoryError:
+        return None, True
 
 
 class Magi2DenseMLP(nn.Module):
@@ -419,7 +454,15 @@ class MultiHeadMoE(nn.Module):
         hp_exec = self._head_parallel_executor
         use_hp = bool(hp_exec is not None and hp_exec.is_active)
 
-        def _exec_bank(bank_obj: Any, active_ws: Optional[int]) -> torch.Tensor:
+        def _exec_bank(
+            bank_obj: Any,
+            active_ws: Optional[int],
+            *,
+            use_autotune: bool = use_autotune,
+            head_buffer_slots_override: Optional[int] = None,
+            oom_fallback: bool = False,
+            oom_retry_attempt: int = 0,
+        ) -> torch.Tensor:
             if use_hp:
                 return hp_exec.forward(
                     bank_obj,
@@ -437,6 +480,9 @@ class MultiHeadMoE(nn.Module):
                     max_activation_bytes=active_ws,
                     head_loras=head_loras,
                     gemm_autotune=use_autotune,
+                    head_buffer_slots_override=head_buffer_slots_override,
+                    oom_fallback=oom_fallback,
+                    oom_retry_attempt=oom_retry_attempt,
                 )
             return bank_obj.forward(
                 x_heads,
@@ -453,38 +499,85 @@ class MultiHeadMoE(nn.Module):
                 max_activation_bytes=active_ws,
                 head_loras=head_loras,
                 gemm_autotune=use_autotune,
+                head_buffer_slots_override=head_buffer_slots_override,
             )
 
-        # High-VRAM fast path: check complete-layer GPU packed cache BEFORE touching NVMe/RAM streamer!
         gpu_cache = self._gpu_cache if is_high_vram else None
+
+        def _release_vram_after_oom(*, shrink_to: Optional[int] = None, clear_all: bool = False) -> None:
+            if gpu_cache is not None:
+                if clear_all:
+                    # Always clear unconditionally so any concurrent in-flight admissions are invalidated via generation!
+                    gpu_cache.clear()
+                elif shrink_to is not None:
+                    gpu_cache.shrink(max(0, int(shrink_to)))
+                if self._layer_streamer is not None and hasattr(self._layer_streamer, "set_gpu_cached_layers"):
+                    self._layer_streamer.set_gpu_cached_layers(gpu_cache.cached_layer_ids)
+            gc.collect()
+            if use_hp:
+                hp_exec.empty_all_cuda_caches()
+            else:
+                try:
+                    torch.cuda.empty_cache()
+                except RuntimeError:
+                    pass
+
+        oom_fallback_active = False
+        oom_retry_attempt = 0
+        oom_slots_override: Optional[int] = None
+
+        # High-VRAM fast path: check complete-layer GPU packed cache BEFORE touching NVMe/RAM streamer!
         if gpu_cache is not None and x.device == gpu_cache.device:
             cached_bank = gpu_cache.get_layer(self.layer_idx)
             if cached_bank is not None:
                 if self._layer_streamer is not None and hasattr(self._layer_streamer, "notify_gpu_cache_hit"):
                     self._layer_streamer.notify_gpu_cache_hit(self.layer_idx)
-                try:
-                    out = _exec_bank(cached_bank, ws_bytes)
+                out, hit_oom = _run_bank_capture_oom(
+                    _exec_bank, cached_bank, ws_bytes, use_autotune=use_autotune
+                )
+                # Drop local reference to cached_bank OUTSIDE the except scope BEFORE shrinking/empty_cache!
+                cached_bank = None
+                if not hit_oom:
+                    assert out is not None
                     return out.reshape(s_len, self.num_heads * self.d_head)
-                except torch.cuda.OutOfMemoryError:
-                    # Clean OOM recovery: shrink GPU cache + fall back to smaller workspace & retry without double-accum!
-                    gpu_cache.shrink(max(0, gpu_cache.used_bytes // 2))
-                    if self._layer_streamer is not None and hasattr(self._layer_streamer, "set_gpu_cached_layers"):
-                        self._layer_streamer.set_gpu_cached_layers(gpu_cache.cached_layer_ids)
-                    if use_hp:
-                        hp_exec.empty_all_cuda_caches()
-                    else:
-                        torch.cuda.empty_cache()
-                    ws_bytes = None
-                    # Re-check if our own layer survived shrinking; if evicted, fall through to streamer cleanly!
-                    cached_after = gpu_cache.get_layer(self.layer_idx)
-                    if cached_after is not None:
-                        out = _exec_bank(cached_after, None)
+
+                retry_ws = _compute_oom_retry_workspace(ws_bytes)
+                _release_vram_after_oom(shrink_to=max(0, gpu_cache.used_bytes // 2))
+                ws_bytes = retry_ws
+                use_autotune = False
+                oom_fallback_active = True
+                oom_retry_attempt += 1
+                oom_slots_override = 1
+
+                # Re-check if our own layer survived shrinking; if evicted, fall through to streamer/resident cleanly!
+                cached_after = gpu_cache.get_layer(self.layer_idx)
+                if cached_after is not None:
+                    out, retry_oom = _run_bank_capture_oom(
+                        _exec_bank,
+                        cached_after,
+                        retry_ws,
+                        use_autotune=False,
+                        head_buffer_slots_override=1,
+                        oom_fallback=True,
+                        oom_retry_attempt=oom_retry_attempt,
+                    )
+                    cached_after = None
+                    if not retry_oom:
+                        assert out is not None
                         return out.reshape(s_len, self.num_heads * self.d_head)
+                    _release_vram_after_oom(clear_all=True)
+                    ws_bytes = _compute_oom_retry_workspace(retry_ws)
+                    oom_retry_attempt += 1
 
         if self._layer_streamer is not None:
             with self._layer_streamer.acquire_layer(self.layer_idx) as bank:
                 run_bank: Any = bank
-                if gpu_cache is not None and x.device == gpu_cache.device and gpu_cache.is_planned(self.layer_idx):
+                if (
+                    not oom_fallback_active
+                    and gpu_cache is not None
+                    and x.device == gpu_cache.device
+                    and gpu_cache.is_planned(self.layer_idx)
+                ):
                     admitted = gpu_cache.try_admit_layer(
                         self.layer_idx,
                         bank,
@@ -493,23 +586,41 @@ class MultiHeadMoE(nn.Module):
                     )
                     if admitted is not None:
                         run_bank = admitted
+                        admitted = None
                         if hasattr(self._layer_streamer, "set_gpu_cached_layers"):
                             self._layer_streamer.set_gpu_cached_layers(gpu_cache.cached_layer_ids)
-                try:
-                    out = _exec_bank(run_bank, ws_bytes)
-                except torch.cuda.OutOfMemoryError:
-                    if gpu_cache is not None and gpu_cache.used_bytes > 0:
-                        gpu_cache.clear()
-                        if hasattr(self._layer_streamer, "set_gpu_cached_layers"):
-                            self._layer_streamer.set_gpu_cached_layers(set())
-                    if use_hp:
-                        hp_exec.empty_all_cuda_caches()
-                    else:
-                        torch.cuda.empty_cache()
-                    out = _exec_bank(bank, None)
+                out, hit_oom = _run_bank_capture_oom(
+                    _exec_bank,
+                    run_bank,
+                    ws_bytes,
+                    use_autotune=use_autotune,
+                    head_buffer_slots_override=oom_slots_override,
+                    oom_fallback=oom_fallback_active,
+                    oom_retry_attempt=oom_retry_attempt,
+                )
+                # Drop admitted/run_bank reference OUTSIDE the except scope BEFORE clearing cache & retrying!
+                run_bank = None
+                if hit_oom:
+                    retry_ws = _compute_oom_retry_workspace(ws_bytes)
+                    oom_retry_attempt += 1
+                    _release_vram_after_oom(clear_all=True)
+                    out = _exec_bank(
+                        bank,
+                        retry_ws,
+                        use_autotune=False,
+                        head_buffer_slots_override=1,
+                        oom_fallback=True,
+                        oom_retry_attempt=oom_retry_attempt,
+                    )
+                assert out is not None
         elif self._fitq2_bank is not None:
             run_bank = self._fitq2_bank
-            if gpu_cache is not None and x.device == gpu_cache.device and gpu_cache.is_planned(self.layer_idx):
+            if (
+                not oom_fallback_active
+                and gpu_cache is not None
+                and x.device == gpu_cache.device
+                and gpu_cache.is_planned(self.layer_idx)
+            ):
                 admitted = gpu_cache.try_admit_layer(
                     self.layer_idx,
                     run_bank,
@@ -518,7 +629,31 @@ class MultiHeadMoE(nn.Module):
                 )
                 if admitted is not None:
                     run_bank = admitted
-            out = _exec_bank(run_bank, ws_bytes)
+                    admitted = None
+            out, hit_oom = _run_bank_capture_oom(
+                _exec_bank,
+                run_bank,
+                ws_bytes,
+                use_autotune=use_autotune,
+                head_buffer_slots_override=oom_slots_override,
+                oom_fallback=oom_fallback_active,
+                oom_retry_attempt=oom_retry_attempt,
+            )
+            # Release admitted/run_bank reference OUTSIDE the except scope BEFORE cache clear & retry!
+            run_bank = None
+            if hit_oom:
+                retry_ws = _compute_oom_retry_workspace(ws_bytes)
+                oom_retry_attempt += 1
+                _release_vram_after_oom(clear_all=True)
+                out = _exec_bank(
+                    self._fitq2_bank,
+                    retry_ws,
+                    use_autotune=False,
+                    head_buffer_slots_override=1,
+                    oom_fallback=True,
+                    oom_retry_attempt=oom_retry_attempt,
+                )
+            assert out is not None
         else:
             out = self._forward_dense(x_heads, head_loras=head_loras)
         return out.reshape(s_len, self.num_heads * self.d_head)

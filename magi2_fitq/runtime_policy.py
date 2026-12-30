@@ -101,6 +101,7 @@ def parse_moe_devices(
 
     - `None` / `""` / `"single"` -> `(primary_device,)` (100% single-GPU legacy-compatible default).
     - `"auto"` -> all visible CUDA GPUs (`primary_device` first) when >= 2 GPUs exist and not in `legacy` mode.
+    - `"all"` -> all visible CUDA GPUs (`primary_device` first) whenever CUDA is active (explicit multi-GPU request).
     - CSV string (`"0,1"`, `"cuda:0,cuda:1"`) or sequence -> explicit validated devices.
     """
     primary = _canonicalize_policy_device(primary_device)
@@ -120,6 +121,15 @@ def parse_moe_devices(
             return (primary,)
         if s.lower() == "auto":
             if performance_mode == "legacy" or primary.type != "cuda" or cuda_cnt < 2:
+                return (primary,)
+            ordered = [primary] + [
+                torch.device("cuda", i) for i in range(cuda_cnt) if i != primary.index
+            ]
+            if max_devices is not None and max_devices > 0:
+                ordered = ordered[: int(max_devices)]
+            return tuple(ordered)
+        if s.lower() == "all":
+            if primary.type != "cuda" or cuda_cnt < 2:
                 return (primary,)
             ordered = [primary] + [
                 torch.device("cuda", i) for i in range(cuda_cnt) if i != primary.index
@@ -223,7 +233,34 @@ def plan_head_shards(
     )
 
 
-def resolve_multi_gpu_cache_budgets(
+@dataclass(frozen=True)
+class WorkerDevicePolicy:
+    """Per-GPU execution policy resolved independently for each shard in Head-Parallel MoE."""
+
+    device: torch.device
+    high_vram: bool
+    gpu_cache_bytes: int
+    reserve_vram_bytes: int
+    workspace_bytes: Optional[int]
+    gemm_autotune: bool
+    head_buffer_slots: int
+
+
+def _low_vram_conservative_workspace(
+    free_vram_bytes: Optional[int],
+    moe_workspace_gb: float = 0.0,
+) -> int:
+    """Return an explicit conservative activation workspace cap (`<= 256 MiB`) for low-VRAM workers."""
+    if free_vram_bytes is None:
+        ws = 128 * MiB
+    else:
+        ws = min(256 * MiB, max(64 * MiB, int(free_vram_bytes) // 16))
+    if moe_workspace_gb > 0.0:
+        ws = min(ws, max(16 * MiB, int(moe_workspace_gb * GiB)))
+    return int(ws)
+
+
+def resolve_multi_gpu_worker_policies(
     *,
     plan: HeadShardPlan,
     primary_device: torch.device,
@@ -232,13 +269,18 @@ def resolve_multi_gpu_cache_budgets(
     per_layer_moe_bytes: int,
     gpu_cache_gb: float = -1.0,
     moe_workspace_gb: float = 0.0,
+    gemm_autotune: AutotuneMode = "auto",
     _device_mem_info: Optional[Mapping[int, tuple[int, int]]] = None,
-) -> tuple[tuple[int, ...], tuple[int, ...], tuple[Optional[int], ...], int]:
-    """Compute per-shard `(cache_budgets, reserve_bytes, workspace_bytes, aggregate_complete_layer_budget)`.
+) -> tuple[tuple[WorkerDevicePolicy, ...], int]:
+    """Resolve independent per-device `(WorkerDevicePolicy, ...)` and `aggregate_complete_layer_budget`.
 
     - Primary GPU uses `primary_policy` (already deducted core weights, full activations, and attention).
-    - Secondary worker GPUs ONLY host their MoE head shard + 2-slot decode working set + MoE workspace,
-      naturally unlocking substantially larger packed head cache capacity than the primary GPU!
+    - Every secondary GPU is evaluated strictly from ITS OWN VRAM via `allow_high_vram_path`:
+      - Low-VRAM secondary GPUs (`< 16 GiB` total or `< 4 GiB` free or unknown or `legacy`) ALWAYS
+        receive `high_vram=False`, `gpu_cache_bytes=0`, an explicit conservative `workspace_bytes <= 256 MiB`
+        (NEVER `None`!), `gemm_autotune=False`, and `head_buffer_slots=1`.
+      - High-VRAM secondary GPUs (`>= 16 GiB` total, `>= 4 GiB` free, non-legacy) compute their own
+        workspace, reserve, autotune, buffering, and packed head-cache capacity independently of primary.
     - `aggregate_complete_layer_budget` is the maximum total packed layer bytes whose per-shard splits
       fit simultaneously across ALL shards (`min_g(budget_g * H / len(shard_g))`).
     """
@@ -257,23 +299,37 @@ def resolve_multi_gpu_cache_budgets(
     else:
         worker_moe_working = 0
 
-    budgets: list[int] = []
-    reserves: list[int] = []
-    workspaces: list[Optional[int]] = []
+    policies: list[WorkerDevicePolicy] = []
 
     for shard_idx, dev in enumerate(plan.devices):
         shard_heads = len(plan.head_indices_per_device[shard_idx])
         frac = float(shard_heads) / float(h_total)
         if dev == primary:
-            budgets.append(int(primary_policy.gpu_cache_bytes))
-            reserves.append(int(primary_policy.reserve_vram_bytes))
-            workspaces.append(primary_policy.workspace_bytes)
+            policies.append(
+                WorkerDevicePolicy(
+                    device=dev,
+                    high_vram=bool(primary_policy.high_vram),
+                    gpu_cache_bytes=int(primary_policy.gpu_cache_bytes),
+                    reserve_vram_bytes=int(primary_policy.reserve_vram_bytes),
+                    workspace_bytes=primary_policy.workspace_bytes,
+                    gemm_autotune=bool(primary_policy.gemm_autotune) if primary_policy.high_vram else False,
+                    head_buffer_slots=2 if primary_policy.high_vram else 1,
+                )
+            )
             continue
 
         if dev.type != "cuda":
-            budgets.append(0)
-            reserves.append(0)
-            workspaces.append(None)
+            policies.append(
+                WorkerDevicePolicy(
+                    device=dev,
+                    high_vram=False,
+                    gpu_cache_bytes=0,
+                    reserve_vram_bytes=0,
+                    workspace_bytes=256 * MiB,
+                    gemm_autotune=False,
+                    head_buffer_slots=1,
+                )
+            )
             continue
 
         dev_idx = int(dev.index if dev.index is not None else 0)
@@ -288,10 +344,30 @@ def resolve_multi_gpu_cache_budgets(
             except RuntimeError:
                 free_b, total_b = None, None
 
-        if total_b is None or free_b is None or total_b < 8 * GiB:
-            budgets.append(0)
-            reserves.append(int(1.0 * GiB))
-            workspaces.append(None)
+        worker_high_vram = allow_high_vram_path(
+            dev,
+            total_b,
+            free_b,
+            "none",
+            primary_policy.performance_mode,
+        )
+        if not worker_high_vram or total_b is None or free_b is None:
+            res_low = (
+                min(int(1.0 * GiB), max(256 * MiB, int(total_b) // 4))
+                if total_b is not None
+                else int(1.0 * GiB)
+            )
+            policies.append(
+                WorkerDevicePolicy(
+                    device=dev,
+                    high_vram=False,
+                    gpu_cache_bytes=0,
+                    reserve_vram_bytes=int(res_low),
+                    workspace_bytes=_low_vram_conservative_workspace(free_b, moe_workspace_gb),
+                    gemm_autotune=False,
+                    head_buffer_slots=1,
+                )
+            )
             continue
 
         res_g = _recommended_vram_reserve(int(total_b))
@@ -300,11 +376,12 @@ def resolve_multi_gpu_cache_budgets(
         discretionary = max(0, int(free_b) - worker_moe_working - worker_act_io - res_g)
         auto_ws_cap = _recommended_workspace_cap(int(total_b))
         if moe_workspace_gb > 0.0:
-            ws_g: Optional[int] = min(int(moe_workspace_gb * GiB), max(256 * MiB, discretionary // 2))
+            ws_g = min(int(moe_workspace_gb * GiB), max(256 * MiB, discretionary // 2))
+        elif discretionary >= 2 * GiB:
+            ws_g = min(auto_ws_cap, max(256 * MiB, discretionary // 3))
         else:
-            ws_g = min(auto_ws_cap, max(256 * MiB, discretionary // 3)) if discretionary >= 2 * GiB else None
-        ws_res = int(ws_g) if ws_g is not None else (256 * MiB)
-        safe_cache = max(0, discretionary - ws_res)
+            ws_g = _low_vram_conservative_workspace(free_b, moe_workspace_gb)
+        safe_cache = max(0, discretionary - int(ws_g))
         min_shard_layer = int(math.ceil(per_layer_moe_bytes * frac)) if per_layer_moe_bytes > 0 else 0
 
         if not (config.moe.enabled and per_layer_moe_bytes > 0) or gpu_cache_gb == 0.0:
@@ -315,9 +392,20 @@ def resolve_multi_gpu_cache_budgets(
         else:
             b_g = safe_cache if safe_cache >= min_shard_layer else 0
 
-        budgets.append(int(b_g))
-        reserves.append(int(res_g))
-        workspaces.append(ws_g)
+        worker_autotune = (gemm_autotune != "disabled") and (discretionary >= 2 * GiB)
+        worker_slots = 2 if discretionary >= 1 * GiB else 1
+
+        policies.append(
+            WorkerDevicePolicy(
+                device=dev,
+                high_vram=True,
+                gpu_cache_bytes=int(b_g),
+                reserve_vram_bytes=int(res_g),
+                workspace_bytes=int(ws_g),
+                gemm_autotune=bool(worker_autotune),
+                head_buffer_slots=int(worker_slots),
+            )
+        )
 
     # Complete-layer aggregate capacity is bottlenecked by the tightest shard's proportional budget!
     agg_limits: list[int] = []
@@ -325,9 +413,37 @@ def resolve_multi_gpu_cache_budgets(
         shard_heads = len(plan.head_indices_per_device[shard_idx])
         if shard_heads <= 0:
             continue
-        agg_limits.append(int((budgets[shard_idx] * h_total) // shard_heads))
+        agg_limits.append(int((policies[shard_idx].gpu_cache_bytes * h_total) // shard_heads))
     aggregate_budget = min(agg_limits) if agg_limits else 0
-    return tuple(budgets), tuple(reserves), tuple(workspaces), int(aggregate_budget)
+    return tuple(policies), int(aggregate_budget)
+
+
+def resolve_multi_gpu_cache_budgets(
+    *,
+    plan: HeadShardPlan,
+    primary_device: torch.device,
+    primary_policy: Magi2RuntimePolicy,
+    config: Magi2Config,
+    per_layer_moe_bytes: int,
+    gpu_cache_gb: float = -1.0,
+    moe_workspace_gb: float = 0.0,
+    _device_mem_info: Optional[Mapping[int, tuple[int, int]]] = None,
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[Optional[int], ...], int]:
+    """Compute per-shard `(cache_budgets, reserve_bytes, workspace_bytes, aggregate_complete_layer_budget)`."""
+    worker_policies, aggregate_budget = resolve_multi_gpu_worker_policies(
+        plan=plan,
+        primary_device=primary_device,
+        primary_policy=primary_policy,
+        config=config,
+        per_layer_moe_bytes=per_layer_moe_bytes,
+        gpu_cache_gb=gpu_cache_gb,
+        moe_workspace_gb=moe_workspace_gb,
+        _device_mem_info=_device_mem_info,
+    )
+    budgets = tuple(p.gpu_cache_bytes for p in worker_policies)
+    reserves = tuple(p.reserve_vram_bytes for p in worker_policies)
+    workspaces = tuple(p.workspace_bytes for p in worker_policies)
+    return budgets, reserves, workspaces, int(aggregate_budget)
 
 
 @dataclass(frozen=True)
@@ -507,7 +623,13 @@ def resolve_runtime_policy(
         ram_cache_bytes = 0
     elif ram_cache_gb > 0.0:
         req_ram = int(ram_cache_gb * GiB)
-        ram_cache_bytes = min(req_ram, safe_ram_for_cache) if avail_ram is not None else req_ram
+        if avail_ram is not None:
+            ram_cache_bytes = min(req_ram, safe_ram_for_cache)
+        elif ram_reserve > 0:
+            # Fail closed when host RAM availability is unknown and a positive reserve is requested!
+            ram_cache_bytes = 0
+        else:
+            ram_cache_bytes = req_ram
     else:
         # Auto: use safe available RAM when it can cache at least 1 complete MoE layer
         ram_cache_bytes = safe_ram_for_cache if safe_ram_for_cache >= int(per_layer_moe_bytes) else 0
@@ -593,6 +715,49 @@ def resolve_runtime_policy(
         io_threads=resolved_io_threads,
         placement=placement,
     )
+
+
+def resolve_auto_load_mode(
+    *,
+    total_moe_bytes: int,
+    max_layer_bytes: int,
+    ram_cache_bytes: int,
+    ram_reserve_bytes: int = 0,
+    avail_ram_bytes: Optional[int] = None,
+    has_gpu_resident_plan: bool = False,
+) -> Literal["resident", "hybrid", "nvme_streaming"]:
+    """Resolve `load_mode='auto'` strictly respecting `ram_cache_bytes` and `ram_reserve_bytes`.
+
+    - Explicit `load_mode='resident'` remains an intentional override in `Magi2MoELayerStreamer`.
+    - `load_mode='auto'` ALWAYS enforces RAM cache & reserve eligibility first (even when a GPU-resident
+      plan is active — a GPU plan only prevents promoting `hybrid` to full `resident` so GPU layers are
+      never duplicated in host RAM).
+    """
+    budget = max(0, int(ram_cache_bytes))
+    reserve = max(0, int(ram_reserve_bytes))
+    total_b = max(0, int(total_moe_bytes))
+    max_l = max(0, int(max_layer_bytes))
+    if budget <= 0 or max_l <= 0:
+        return "nvme_streaming"
+    avail_after_reserve = (
+        None if avail_ram_bytes is None else max(0, int(avail_ram_bytes) - reserve)
+    )
+    # Fail closed on unknown host memory availability: automatic full residency requires known RAM
+    # proving the reserve is preserved, and automatic hybrid requires known RAM whenever reserve > 0.
+    if (
+        not has_gpu_resident_plan
+        and total_b > 0
+        and budget >= total_b
+        and avail_after_reserve is not None
+        and avail_after_reserve >= total_b
+    ):
+        return "resident"
+    if budget >= max_l and (
+        (avail_after_reserve is not None and avail_after_reserve >= max_l)
+        or (avail_after_reserve is None and reserve == 0)
+    ):
+        return "hybrid"
+    return "nvme_streaming"
 
 
 def plan_tiered_moe_placement(

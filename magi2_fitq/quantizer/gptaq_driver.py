@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import gc
 import logging
 import queue
 import threading
@@ -21,7 +22,7 @@ from ..kernels.fitq2_moe_bank import (
     _quantize_act_head,
     execute_fitq2_head,
 )
-from ..kernels.triton_grouped_int8 import grouped_int8_gemm, route_head_tokens
+from ..kernels.triton_grouped_int8 import grouped_int8_gemm, grouped_int8_gemm_swiglu7, route_head_tokens
 from ..loader.nvme_streamer import _available_host_ram_bytes
 from ..model.dit import Magi2TransformerLayer
 from ..model.mhc import FlagshipHyperConnection, GroupedLinear, preview_mhc_post, swiglu7, swiglu7_pair
@@ -35,7 +36,7 @@ from .head_ldlq import (
 )
 
 
-_TRITON_WARMED_SHAPES: set[tuple[int, int, int, int]] = set()
+_TRITON_WARMED_SHAPES: set[tuple[int, int, int, int, str, bool]] = set()
 _TRITON_WARMUP_LOCK = threading.Lock()
 _TF32_SCOPE_LOCK = threading.Lock()
 
@@ -47,28 +48,47 @@ def _warmup_triton_grouped_int8_once(
     k_in: int,
     *,
     num_experts: int = 1,
+    out_dtype: torch.dtype = torch.float32,
+    warm_fused_swiglu7: bool = False,
 ) -> None:
-    """Compile Triton grouped_int8_gemm (both HAS_GATHER=False and True) on `gpu_dev` before multi-GPU launch."""
+    """Compile Triton `grouped_int8_gemm` (and optionally fused `grouped_int8_gemm_swiglu7`) sequentially on `gpu_dev`."""
     import math as _math
 
     dev_idx = 0 if gpu_dev.index is None else int(gpu_dev.index)
     log2_e = 9 if num_experts <= 512 else max(1, _math.ceil(_math.log2(num_experts + 1)))
-    key = (dev_idx, int(n_out), int(k_in), int(log2_e))
+    warm_fused = bool(warm_fused_swiglu7 and (int(n_out) % 2) == 0)
+    key = (dev_idx, int(n_out), int(k_in), int(log2_e), str(out_dtype), warm_fused)
     if key in _TRITON_WARMED_SHAPES:
         return
     with _TRITON_WARMUP_LOCK:
         if key in _TRITON_WARMED_SHAPES:
             return
         with torch.cuda.device(gpu_dev):
-            a_i8 = torch.zeros((16, k_in), dtype=torch.int8, device=gpu_dev)
-            x_sc = torch.ones((16,), dtype=torch.float32, device=gpu_dev)
-            w_s8 = torch.zeros((1, n_out, k_in), dtype=torch.int8, device=gpu_dev)
-            w_sc = torch.ones((1, n_out), dtype=torch.float32, device=gpu_dev)
-            off = torch.tensor([0, 16], dtype=torch.int64, device=gpu_dev)
-            gather = torch.arange(16, dtype=torch.int32, device=gpu_dev)
-            _ = grouped_int8_gemm(a_i8, x_sc, w_s8, w_sc, None, off, out_dtype=torch.float32)
-            _ = grouped_int8_gemm(a_i8, x_sc, w_s8, w_sc, gather, off, out_dtype=torch.float32)
-            del a_i8, x_sc, w_s8, w_sc, off, gather
+            # Compile BOTH the large `LOG2_EXPERTS` specialization (when num_experts > 512) AND the
+            # standard `LOG2_EXPERTS=9` (`<= 512`) specialization used by single-expert / sliced replays!
+            dummy_e_list = [1, int(num_experts)] if int(num_experts) > 512 else [1]
+            for dummy_e in dummy_e_list:
+                dummy_n = 32 if dummy_e > 1 else int(n_out)
+                dummy_k = 16 if dummy_e > 1 else int(k_in)
+                a_i8 = torch.zeros((16, dummy_k), dtype=torch.int8, device=gpu_dev)
+                x_sc = torch.ones((16,), dtype=torch.float32, device=gpu_dev)
+                w_s8 = torch.zeros((dummy_e, dummy_n, dummy_k), dtype=torch.int8, device=gpu_dev)
+                w_sc = torch.ones((dummy_e, dummy_n), dtype=torch.float32, device=gpu_dev)
+                gather = torch.arange(16, dtype=torch.int32, device=gpu_dev)
+                # Pre-warm BOTH int64 and int32 expert_offsets specializations (replay uses int32, inference uses int64).
+                for off_dtype in (torch.int64, torch.int32):
+                    off = torch.zeros((dummy_e + 1,), dtype=off_dtype, device=gpu_dev)
+                    off[1:] = 16
+                    _ = grouped_int8_gemm(a_i8, x_sc, w_s8, w_sc, None, off, out_dtype=torch.float32)
+                    _ = grouped_int8_gemm(a_i8, x_sc, w_s8, w_sc, gather, off, out_dtype=torch.float32)
+                    if out_dtype != torch.float32:
+                        _ = grouped_int8_gemm(a_i8, x_sc, w_s8, w_sc, None, off, out_dtype=out_dtype)
+                        _ = grouped_int8_gemm(a_i8, x_sc, w_s8, w_sc, gather, off, out_dtype=out_dtype)
+                    if warm_fused:
+                        _ = grouped_int8_gemm_swiglu7(a_i8, x_sc, w_s8, w_sc, gather, off, out_dtype=out_dtype)
+                        _ = grouped_int8_gemm_swiglu7(a_i8, x_sc, w_s8, w_sc, None, off, out_dtype=out_dtype)
+                    del off
+                del a_i8, x_sc, w_s8, w_sc, gather
         _TRITON_WARMED_SHAPES.add(key)
 
 
@@ -79,31 +99,73 @@ def _prewarm_fitq_cuda_runtime(
     *,
     beam: int = 32,
 ) -> None:
-    """Sequentially initialize CUDA contexts and pre-compile comfyui-fitq C++/NVRTC runtimes on every GPU."""
+    """Sequentially initialize CUDA contexts, cuSOLVER/linalg lazy wrappers, and comfyui-fitq runtimes on every GPU."""
     cuda_rt = getattr(interop, "cuda_rt", None)
     for wd in cuda_workers:
         with torch.cuda.device(wd):
             _ = torch.empty(1, device=wd)
-            if cuda_rt is not None:
-                for fn_name in (
-                    "is_v2_encoder_runtime_available",
-                    "is_v2_inference_runtime_available",
-                    "is_inference_runtime_available",
-                ):
-                    fn = getattr(cuda_rt, fn_name, None)
-                    if callable(fn):
-                        try:
-                            fn(wd)
-                        except Exception:
-                            pass
+            # Pre-warm PyTorch 2.6+ lazy-loaded cuSOLVER/cuBLAS linalg wrappers sequentially
+            # so concurrent multi-GPU worker threads never race on `lazy wrapper should be called at most once`.
+            for _dt in (torch.float32, torch.float64):
+                _eye = torch.eye(16, dtype=_dt, device=wd).unsqueeze(0)
+                _chol, _ = torch.linalg.cholesky_ex(_eye, check_errors=False)
+                _ = torch.linalg.solve_triangular(_chol, _eye, upper=False)
+                _ = torch.linalg.solve_triangular(_chol.transpose(-1, -2), _eye, upper=True)
+                del _eye, _chol
+            _a = torch.zeros((1, 16, 16), dtype=torch.float32, device=wd)
+            _ = torch.bmm(_a, _a)
+            del _a
+            torch.cuda.synchronize(wd)
+            if cuda_rt is None:
+                raise RuntimeError(
+                    f"FITQ 2.0 CUDA runtime prewarm failed on {wd}: interop.cuda_rt is missing"
+                )
+            for fn_name in (
+                "is_v2_encoder_runtime_available",
+                "is_v2_inference_runtime_available",
+            ):
+                fn = getattr(cuda_rt, fn_name, None)
+                if not callable(fn):
+                    raise RuntimeError(
+                        f"FITQ 2.0 CUDA runtime prewarm failed on {wd}: required probe `{fn_name}` is missing or not callable"
+                    )
+                try:
+                    ok = fn(wd)
+                except Exception as exc:
+                    logging.error(
+                        "FITQ 2.0 CUDA runtime prewarm failed on %s during %s: %s",
+                        wd,
+                        fn_name,
+                        exc,
+                    )
+                    raise RuntimeError(
+                        f"FITQ 2.0 CUDA runtime initialization failed on {wd} during {fn_name}: {exc}"
+                    ) from exc
+                if not bool(ok):
+                    raise RuntimeError(
+                        f"FITQ 2.0 CUDA runtime probe {fn_name}({wd}) returned False (SM80+ NVRTC runtime unavailable)"
+                    )
+            legacy_fn = getattr(cuda_rt, "is_inference_runtime_available", None)
+            if callable(legacy_fn):
+                try:
+                    legacy_fn(wd)
+                except Exception as exc:
+                    logging.warning(
+                        "Optional legacy FITQ runtime probe `is_inference_runtime_available` raised on %s: %s",
+                        wd,
+                        exc,
+                    )
             if int(beam) > 128 and hasattr(interop, "encoder") and hasattr(interop.encoder, "encode_tiles"):
                 try:
                     spec = interop.spec._spec("fq2")
                     dummy = torch.zeros((1, 256), dtype=torch.float32, device=wd)
                     _ = interop.encoder.encode_tiles(spec, dummy, float(spec.default_unit), int(beam), starts=1)
                     del dummy
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logging.error("FITQ 2.0 beam=%d encoder prewarm failed on %s: %s", int(beam), wd, exc)
+                    raise RuntimeError(
+                        f"FITQ 2.0 beam={int(beam)} encoder prewarm failed on {wd}: {exc}"
+                    ) from exc
 
 
 @dataclass
@@ -538,7 +600,7 @@ def _syrk_f64_cpu(x: torch.Tensor, *, device: Optional[torch.device] = None) -> 
         finally:
             torch.backends.cuda.matmul.allow_tf32 = prev_tf32
         return out
-    xd = x.double()
+    xd = x.to(device=dev, dtype=torch.float64)
     return (xd.t() @ xd).cpu()
 
 
@@ -618,18 +680,24 @@ def compute_linear_hessian_only(
             with _TF32_SCOPE_LOCK:
                 prev_tf32 = torch.backends.cuda.matmul.allow_tf32
                 torch.backends.cuda.matmul.allow_tf32 = False
-                threads = [
-                    threading.Thread(target=_syrk_worker, args=(wi, gd), name=f"magi2-syrk-gpu{gd.index}", daemon=True)
-                    for wi, gd in enumerate(active)
-                ]
+                started_threads: list[threading.Thread] = []
                 try:
-                    for t in threads:
-                        t.start()
-                    for t in threads:
-                        t.join()
+                    threads = [
+                        threading.Thread(
+                            target=_syrk_worker, args=(wi, gd), name=f"magi2-syrk-gpu{gd.index}", daemon=True
+                        )
+                        for wi, gd in enumerate(active)
+                    ]
+                    try:
+                        for t in threads:
+                            t.start()
+                            started_threads.append(t)
+                        for t in started_threads:
+                            t.join()
+                    finally:
+                        for t in started_threads:
+                            t.join()
                 finally:
-                    for t in threads:
-                        t.join()
                     torch.backends.cuda.matmul.allow_tf32 = prev_tf32
             if not errs:
                 total_tok = sum(part_n)
@@ -640,23 +708,43 @@ def compute_linear_hessian_only(
                     if ph is not None:
                         h_acc.add_(ph)
                 return h_acc * (1.0 / float(total_tok))
+            non_oom_errs = [e for e in errs if not isinstance(e, torch.cuda.OutOfMemoryError)]
+            if non_oom_errs:
+                fatal_err = non_oom_errs[0]
+                errs.clear()
+                part_h.clear()
+                logging.error(
+                    "Multi-GPU Hessian SYRK worker failed with non-OOM error (%s: %s); re-raising",
+                    type(fatal_err).__name__,
+                    fatal_err,
+                )
+                raise fatal_err
+            oom_cnt = len(errs)
+            oom_msg = str(errs[0])
+            # Release worker exception tracebacks and partial tensors BEFORE gc.collect() + empty_cache()!
+            errs.clear()
+            part_h.clear()
+            gc.collect()
             for cd in active:
-                with torch.cuda.device(cd):
-                    torch.cuda.empty_cache()
+                try:
+                    with torch.cuda.device(cd):
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+            logging.warning(
+                "Multi-GPU Hessian SYRK encountered recoverable CUDA OOM across %d device(s) (%s); "
+                "falling back to single-device accumulation",
+                oom_cnt,
+                oom_msg,
+            )
 
-    use_gpu_acc = False
-    if dev.type == "cuda":
-        need_bytes = k * k * 8 + k * k * 4 + step * k * 4
-        free_bytes, _ = torch.cuda.mem_get_info(dev)
-        use_gpu_acc = (need_bytes + (2 << 30)) < free_bytes
-
-    if use_gpu_acc:
+    def _accumulate_single_gpu_hessian() -> Optional[torch.Tensor]:
         with _TF32_SCOPE_LOCK:
             prev_tf32 = torch.backends.cuda.matmul.allow_tf32
             torch.backends.cuda.matmul.allow_tf32 = False
             try:
                 h_gpu = torch.zeros((k, k), dtype=torch.float64, device=dev)
-                n_tok = 0
+                n_tok_l = 0
                 for xq in q_inputs:
                     rows = int(xq.shape[0])
                     if rows == 0:
@@ -666,18 +754,47 @@ def compute_linear_hessian_only(
                         xf = xq[r0:r1].to(device=dev, dtype=torch.float32)
                         h_gpu.add_((xf.t() @ xf).to(dtype=torch.float64))
                         del xf
-                    n_tok += rows
-                if n_tok <= 0:
+                    n_tok_l += rows
+                if n_tok_l <= 0:
                     del h_gpu
                     return torch.eye(k, dtype=torch.float64)
-                h_out = (h_gpu * (1.0 / float(n_tok))).cpu()
+                h_out = (h_gpu * (1.0 / float(n_tok_l))).cpu()
                 del h_gpu
                 return h_out
-            except torch.cuda.OutOfMemoryError:
-                torch.cuda.empty_cache()
             finally:
                 torch.backends.cuda.matmul.allow_tf32 = prev_tf32
 
+    use_gpu_acc = False
+    if dev.type == "cuda":
+        need_bytes = k * k * 8 + k * k * 4 + step * k * 4
+        free_bytes, _ = torch.cuda.mem_get_info(dev)
+        use_gpu_acc = (need_bytes + (2 << 30)) < free_bytes
+
+    gpu_oom_occurred = False
+    if use_gpu_acc:
+        oom_single_msg: Optional[str] = None
+        try:
+            res_single = _accumulate_single_gpu_hessian()
+            if res_single is not None:
+                return res_single
+        except torch.cuda.OutOfMemoryError as oom_exc:
+            oom_single_msg = str(oom_exc)
+            gpu_oom_occurred = True
+        if gpu_oom_occurred:
+            # Outside `except` scope so `_accumulate_single_gpu_hessian` frame & GPU tensors are freed first!
+            gc.collect()
+            try:
+                with torch.cuda.device(dev):
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+            logging.warning(
+                "Single-GPU Hessian SYRK encountered recoverable CUDA OOM on %s (%s); falling back strictly to CPU FP64",
+                dev,
+                oom_single_msg,
+            )
+
+    fallback_dev = torch.device("cpu") if (gpu_oom_occurred or dev.type == "cuda") else dev
     h_sum = torch.zeros((k, k), dtype=torch.float64)
     n_tok = 0
     for xq in q_inputs:
@@ -686,7 +803,7 @@ def compute_linear_hessian_only(
             continue
         for r0 in range(0, rows, step):
             r1 = min(r0 + step, rows)
-            h_sum.add_(_syrk_f64_cpu(xq[r0:r1], device=dev))
+            h_sum.add_(_syrk_f64_cpu(xq[r0:r1], device=fallback_dev))
         n_tok += rows
     if n_tok <= 0:
         return torch.eye(k, dtype=torch.float64)
@@ -2176,7 +2293,14 @@ def quantize_moe_layer_sequential_gptaq(
         _prewarm_fitq_cuda_runtime(active_workers, interop, beam=beam)
         if collect_w2:
             for wd in active_workers:
-                _warmup_triton_grouped_int8_once(wd, 2 * d_expert, d_head, num_experts=e_cnt)
+                _warmup_triton_grouped_int8_once(
+                    wd,
+                    2 * d_expert,
+                    d_head,
+                    num_experts=e_cnt,
+                    out_dtype=comp_dtype,
+                    warm_fused_swiglu7=True,
+                )
 
         q_heads: queue.Queue[int] = queue.Queue()
         for h_i in range(h_cnt):
@@ -2204,12 +2328,12 @@ def quantize_moe_layer_sequential_gptaq(
             prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
             torch.backends.cuda.matmul.allow_tf32 = False
             torch.backends.cudnn.allow_tf32 = False
-            threads = [
-                threading.Thread(target=_gpu_worker, args=(wd,), name=f"magi2-moe-gpu{wd.index}", daemon=True)
-                for wd in active_workers
-            ]
             started_threads: list[threading.Thread] = []
             try:
+                threads = [
+                    threading.Thread(target=_gpu_worker, args=(wd,), name=f"magi2-moe-gpu{wd.index}", daemon=True)
+                    for wd in active_workers
+                ]
                 for t in threads:
                     t.start()
                     started_threads.append(t)
@@ -2424,8 +2548,22 @@ def eval_fitq2_moe_heads_multi_gpu(
         active = cuda_workers[:h_cnt]
         _prewarm_fitq_cuda_runtime(active, interop, beam=32)
         for wd in active:
-            _warmup_triton_grouped_int8_once(wd, 2 * d_expert, d_head, num_experts=e_cnt)
-            _warmup_triton_grouped_int8_once(wd, d_head, d_expert, num_experts=e_cnt)
+            _warmup_triton_grouped_int8_once(
+                wd,
+                2 * d_expert,
+                d_head,
+                num_experts=e_cnt,
+                out_dtype=comp_dtype,
+                warm_fused_swiglu7=True,
+            )
+            _warmup_triton_grouped_int8_once(
+                wd,
+                d_head,
+                d_expert,
+                num_experts=e_cnt,
+                out_dtype=torch.float32,
+                warm_fused_swiglu7=False,
+            )
         q_h: queue.Queue[int] = queue.Queue()
         for hi in range(h_cnt):
             q_h.put(hi)

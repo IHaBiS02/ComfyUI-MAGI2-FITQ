@@ -29,6 +29,7 @@ from ..runtime_policy import (
     PlacementPolicy,
     default_io_threads,
     plan_tiered_moe_placement,
+    resolve_auto_load_mode,
 )
 from .format import (
     _parse_heads_from_dict,
@@ -772,18 +773,17 @@ class Magi2MoELayerStreamer:
                             total_bytes += l_sz
             self.total_moe_bytes = total_bytes
 
-            min_layer_b = min(self.layer_bytes.values()) if self.layer_bytes else 0
+            max_layer_b = max(self.layer_bytes.values()) if self.layer_bytes else 0
             if mode == "auto":
                 avail = _available_host_ram_bytes()
-                if self._gpu_resident_plan:
-                    # Disjoint GPU+RAM caching uses hybrid mode so GPU layers are never duplicated in RAM.
-                    resolved_mode: Literal["resident", "hybrid", "nvme_streaming"] = "hybrid"
-                elif avail is not None and avail >= int(total_bytes * 1.35):
-                    resolved_mode = "resident"
-                elif self._ram_cache_budget > 0 and min_layer_b > 0 and self._ram_cache_budget >= min_layer_b:
-                    resolved_mode = "hybrid"
-                else:
-                    resolved_mode = "nvme_streaming"
+                resolved_mode = resolve_auto_load_mode(
+                    total_moe_bytes=total_bytes,
+                    max_layer_bytes=max_layer_b,
+                    ram_cache_bytes=self._ram_cache_budget,
+                    ram_reserve_bytes=self._ram_reserve_bytes,
+                    avail_ram_bytes=avail,
+                    has_gpu_resident_plan=bool(self._gpu_resident_plan),
+                )
             elif mode in ("resident", "hybrid", "nvme_streaming"):
                 resolved_mode = mode
             else:
@@ -833,10 +833,11 @@ class Magi2MoELayerStreamer:
 
             if self.mode == "resident":
                 avail_for_pin = _available_host_ram_bytes()
+                pin_headroom = max(8 << 30, self._ram_reserve_bytes)
                 can_pin_resident = (
                     torch.cuda.is_available()
                     and avail_for_pin is not None
-                    and avail_for_pin >= int(total_bytes * 1.5 + (8 << 30))
+                    and avail_for_pin >= int(total_bytes * 1.5) + pin_headroom
                 )
                 for l_idx in self.moe_layers:
                     kp = f"block.layers.{l_idx}.mlp.heads." if self._unified_single_file else None
@@ -1021,26 +1022,40 @@ class Magi2MoELayerStreamer:
         return evicted
 
     def _schedule_prefetch(self, layer_idx: int) -> None:
-        with self._lock:
-            if self._closing or self._closed or self._executor is None or self.mode not in ("hybrid", "nvme_streaming"):
+        while True:
+            with self._lock:
+                if self._closing or self._closed or self._executor is None or self.mode not in ("hybrid", "nvme_streaming"):
+                    return
+                if layer_idx in self._resident_banks or layer_idx in self._gpu_cached_active:
+                    return
+                if self._prefetch_layer == layer_idx and self._prefetch_future is not None:
+                    return
+                old_future = self._prefetch_future
+                self._prefetch_layer = None
+                self._prefetch_future = None
+            if old_future is not None:
+                self._drain_future(old_future, wait=True)
+            with self._lock:
+                if self._closing or self._closed or self._executor is None or self.mode not in ("hybrid", "nvme_streaming"):
+                    return
+                if layer_idx in self._resident_banks or layer_idx in self._gpu_cached_active:
+                    return
+                if self._prefetch_layer == layer_idx and self._prefetch_future is not None:
+                    return
+                if self._prefetch_future is not None:
+                    # Another concurrent scheduler installed a fresh future while we drained; loop to coordinate cleanly.
+                    continue
+                self._prefetch_layer = layer_idx
+                self._prefetch_future = self._executor.submit(self._load_heads_from_disk, layer_idx)
                 return
-            if layer_idx in self._resident_banks or layer_idx in self._gpu_cached_active:
-                return
-            if self._prefetch_layer == layer_idx and self._prefetch_future is not None:
-                return
-            old_future = self._prefetch_future
-            self._prefetch_layer = None
-            self._prefetch_future = None
-        self._drain_future(old_future, wait=True)
-        with self._lock:
-            if self._closing or self._closed or self._executor is None:
-                return
-            self._prefetch_layer = layer_idx
-            self._prefetch_future = self._executor.submit(self._load_heads_from_disk, layer_idx)
 
     @contextmanager
     def acquire_layer(self, layer_idx: int) -> Iterator[FITQMHLMoEBank]:
-        """Yield a `FITQMHLMoEBank` for `layer_idx`, using RAM cache if hit and cache-aware prefetching next disk layer."""
+        """Yield a `FITQMHLMoEBank` for `layer_idx`, using RAM cache if hit and cache-aware prefetching next disk layer.
+
+        `_acquire_lock` serializes disk loading and RAM admission ONLY — it is released BEFORE `yield` so
+        same-thread `close()` or nested uncached acquisitions can NEVER deadlock!
+        """
         with self._lock:
             if self._closing or self._closed:
                 raise RuntimeError("Magi2MoELayerStreamer is closed")
@@ -1057,12 +1072,25 @@ class Magi2MoELayerStreamer:
             yield resident_bank
             return
 
+        heads: Optional[list[Fitq2HeadWeights]] = None
+        bank: Optional[FITQMHLMoEBank] = None
+        admitted_to_ram = False
+        reused_resident = False
+
         with self._acquire_lock:
-            heads: Optional[list[Fitq2HeadWeights]] = None
-            bank: Optional[FITQMHLMoEBank] = None
-            admitted_to_ram = False
-            had_error = False
-            try:
+            # Re-check RAM cache AFTER acquiring `_acquire_lock` so two concurrent callers that both missed
+            # outside the lock NEVER load twice or double-increment `_resident_bytes`!
+            with self._lock:
+                if self._closing or self._closed:
+                    raise RuntimeError("Magi2MoELayerStreamer is closed")
+                resident_bank = self._resident_banks.get(layer_idx)
+                if resident_bank is not None:
+                    self.stats["ram_cache_hits"] += 1
+                    self.stats["ram_cache_hit_bytes"] += int(self.layer_bytes.get(layer_idx, 0))
+            if resident_bank is not None:
+                bank = resident_bank
+                reused_resident = True
+            else:
                 with self._lock:
                     if self._closing or self._closed:
                         raise RuntimeError("Magi2MoELayerStreamer is closed")
@@ -1098,38 +1126,51 @@ class Magi2MoELayerStreamer:
                     if self._ram_reserve_bytes > 0 and avail_now is not None and avail_now < self._ram_reserve_bytes:
                         self.shrink_ram_cache(target_free_bytes=self._ram_reserve_bytes)
                         avail_now = _available_host_ram_bytes()
-                    can_admit_ram = (
-                        (self._resident_bytes + l_bytes) <= self._ram_cache_budget
-                        and (
-                            avail_now is None
-                            or self._ram_reserve_bytes == 0
-                            or avail_now >= self._ram_reserve_bytes
-                        )
+                    # Fail closed whenever a positive RAM reserve is configured and host availability is unknown!
+                    reserve_ok = (
+                        self._ram_reserve_bytes == 0
+                        or (avail_now is not None and avail_now >= self._ram_reserve_bytes)
                     )
-                    if can_admit_ram:
+                    if reserve_ok:
                         with self._lock:
-                            self._resident_banks[layer_idx] = bank
-                            self._resident_bytes += l_bytes
-                        admitted_to_ram = True
+                            if (
+                                layer_idx not in self._resident_banks
+                                and (self._resident_bytes + l_bytes) <= self._ram_cache_budget
+                            ):
+                                self._resident_banks[layer_idx] = bank
+                                self._resident_bytes += l_bytes
+                                admitted_to_ram = True
 
+        # `_acquire_lock` is now released! Schedule prefetch & yield safely without risking deadlock.
+        if reused_resident:
+            if self.mode == "hybrid":
                 next_disk = self._next_disk_layer(layer_idx)
                 if next_disk is not None:
                     self._schedule_prefetch(next_disk)
+            assert bank is not None
+            yield bank
+            return
 
-                yield bank
-            except BaseException:
-                had_error = True
-                raise
-            finally:
-                if not admitted_to_ram:
-                    bank = None
-                    heads = None
-                if had_error:
-                    self._cancel_prefetch(wait=True)
-                with self._lock:
-                    self.stats["layers_released"] += 1
-                if not admitted_to_ram and layer_idx == (self.moe_layers[-1] if self.moe_layers else -1):
-                    gc.collect()
+        had_error = False
+        try:
+            next_disk = self._next_disk_layer(layer_idx)
+            if next_disk is not None:
+                self._schedule_prefetch(next_disk)
+            assert bank is not None
+            yield bank
+        except BaseException:
+            had_error = True
+            raise
+        finally:
+            if not admitted_to_ram:
+                bank = None
+                heads = None
+            if had_error:
+                self._cancel_prefetch(wait=True)
+            with self._lock:
+                self.stats["layers_released"] += 1
+            if not admitted_to_ram and layer_idx == (self.moe_layers[-1] if self.moe_layers else -1):
+                gc.collect()
 
     def close(self) -> None:
         is_owner = False

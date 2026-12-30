@@ -184,6 +184,19 @@ class TestHeadParallelPlanningAndPolicy(unittest.TestCase):
             parse_moe_devices("auto", "cuda:2", performance_mode="auto", _cuda_device_count=4),
             (torch.device("cuda", 2), torch.device("cuda", 0), torch.device("cuda", 1), torch.device("cuda", 3)),
         )
+        # Explicit "all" uses all visible CUDA GPUs (primary first), even in legacy mode; single GPU falls back cleanly.
+        self.assertEqual(
+            parse_moe_devices("all", "cuda:1", performance_mode="legacy", _cuda_device_count=3),
+            (torch.device("cuda", 1), torch.device("cuda", 0), torch.device("cuda", 2)),
+        )
+        self.assertEqual(
+            parse_moe_devices("all", "cuda:0", performance_mode="auto", _cuda_device_count=1),
+            (torch.device("cuda", 0),),
+        )
+        self.assertEqual(
+            parse_moe_devices("all", "cpu", performance_mode="auto", _cuda_device_count=2),
+            (torch.device("cpu"),),
+        )
         # Explicit CSV deduplication & numeric shorthand
         self.assertEqual(
             parse_moe_devices("0, 1, cuda:1, 2", "cuda:0", _cuda_device_count=4),
@@ -389,7 +402,7 @@ class TestHeadParallelExecutorAndCacheParity(unittest.TestCase):
 
             def _boom_on_meta(self_hw, dev, *, non_blocking=False):
                 if torch.device(dev).type == "meta":
-                    raise RuntimeError("Simulated OOM on worker GPU 1")
+                    raise torch.cuda.OutOfMemoryError("Simulated OOM on worker GPU 1")
                 return self_hw
 
             with mock.patch.object(Fitq2HeadWeights, "to", _boom_on_meta):

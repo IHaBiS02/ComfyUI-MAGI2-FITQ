@@ -65,6 +65,9 @@ class StaticGPULayerCache:
         self._banks: dict[int, FITQMHLMoEBank] = {}
         self._layer_bytes: dict[int, int] = {}
         self._used_bytes: int = 0
+        self._inflight_events: dict[int, threading.Event] = {}
+        self._inflight_bytes: int = 0
+        self._clear_generation: int = 0
         self._closed: bool = False
         self.stats: dict[str, int] = {
             "hits": 0,
@@ -127,56 +130,124 @@ class StaticGPULayerCache:
         head_buffer_slots: int = 2,
         interop: Optional[FitqInterop] = None,
     ) -> Optional[FITQMHLMoEBank]:
-        """Admit a complete packed MoE layer into GPU VRAM if within budget & live safety reserve."""
+        """Atomically admit a complete packed MoE layer into GPU VRAM if within budget & live safety reserve."""
         li = int(layer_idx)
         if not self.is_planned(li):
             return None
 
         layer_sz = packed_layer_bytes(source_bank.heads)
-        with self._lock:
-            if self._closed:
-                return None
-            existing = self._banks.get(li)
-            if existing is not None:
-                return existing
-            if self._used_bytes + layer_sz > self.budget_bytes:
-                return None
-
-        eff_free = self._effective_free_vram_bytes()
-        if eff_free is not None and (eff_free - layer_sz) < self.reserve_vram_bytes:
-            return None
-
-        gpu_heads: list[Fitq2HeadWeights] = []
-        try:
-            stream = torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
-            for hw in source_bank.heads:
-                hw_g = hw if hw.w13_streams.device == self.device else hw.to(self.device, non_blocking=False)
-                if stream is not None:
-                    hw_g.record_stream(stream)
-                gpu_heads.append(hw_g)
-        except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
-            gpu_heads.clear()
+        my_ev: Optional[threading.Event] = None
+        entry_gen: Optional[int] = None
+        admit_gen = 0
+        while True:
+            wait_ev: Optional[threading.Event] = None
             with self._lock:
-                self.stats["oom_rollbacks"] += 1
-            if self.device.type == "cuda":
-                torch.cuda.empty_cache()
-            logging.warning("StaticGPULayerCache: skipped GPU admission for layer %d (%s)", li, exc)
-            return None
+                if self._closed:
+                    return None
+                if entry_gen is None:
+                    entry_gen = self._clear_generation
+                elif self._clear_generation != entry_gen:
+                    # An emergency clear() happened while this caller was waiting; do NOT refill the cleared cache!
+                    return None
+                existing = self._banks.get(li)
+                if existing is not None:
+                    return existing
+                wait_ev = self._inflight_events.get(li)
+                if wait_ev is None:
+                    if self._used_bytes + self._inflight_bytes + layer_sz > self.budget_bytes:
+                        return None
+                    # Check live VRAM safety reserve UNDER the lock subtracting ALL in-flight bytes;
+                    # fail closed when CUDA telemetry is unavailable and reserve_vram_bytes > 0!
+                    eff_free = self._effective_free_vram_bytes()
+                    if self.device.type == "cuda" and eff_free is None and self.reserve_vram_bytes > 0:
+                        return None
+                    if eff_free is not None and (eff_free - self._inflight_bytes - layer_sz) < self.reserve_vram_bytes:
+                        return None
+                    my_ev = threading.Event()
+                    admit_gen = entry_gen
+                    self._inflight_events[li] = my_ev
+                    self._inflight_bytes += layer_sz
+                    break
+            # Another thread is currently admitting this exact layer; wait without holding the lock.
+            wait_ev.wait()
 
-        gpu_bank = FITQMHLMoEBank(
-            gpu_heads,
-            head_buffer_slots=head_buffer_slots,
-            interop=interop or source_bank.interop,
-        )
-        with self._lock:
-            if self._closed or (self._used_bytes + layer_sz > self.budget_bytes):
+        assert my_ev is not None
+        reservation_released = False
+        event_signaled = False
+        gpu_heads: list[Fitq2HeadWeights] = []
+        gpu_bank: Optional[FITQMHLMoEBank] = None
+        try:
+            def _copy_heads_to_device() -> list[Fitq2HeadWeights]:
+                out_h: list[Fitq2HeadWeights] = []
+                stream = torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
+                for hw in source_bank.heads:
+                    hw_g = hw if hw.w13_streams.device == self.device else hw.to(self.device, non_blocking=False)
+                    if stream is not None:
+                        hw_g.record_stream(stream)
+                    out_h.append(hw_g)
+                return out_h
+
+            oom_msg: Optional[str] = None
+            try:
+                gpu_heads = _copy_heads_to_device()
+            except torch.cuda.OutOfMemoryError as exc:
+                oom_msg = str(exc)
+            if oom_msg is not None:
+                # Release failed transfer frames OUTSIDE `except` before emptying CUDA cache!
                 gpu_heads.clear()
+                with self._lock:
+                    self.stats["oom_rollbacks"] += 1
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
+                logging.warning("StaticGPULayerCache: skipped GPU admission for layer %d (OOM: %s)", li, oom_msg)
                 return None
-            self._banks[li] = gpu_bank
-            self._layer_bytes[li] = layer_sz
-            self._used_bytes += layer_sz
-            self.stats["admitted_layers"] += 1
-        return gpu_bank
+
+            gpu_bank = FITQMHLMoEBank(
+                gpu_heads,
+                head_buffer_slots=head_buffer_slots,
+                interop=interop or source_bank.interop,
+            )
+            rejected_duplicate: Optional[FITQMHLMoEBank] = None
+            rejected_budget = False
+            with self._lock:
+                self._inflight_events.pop(li, None)
+                self._inflight_bytes = max(0, self._inflight_bytes - layer_sz)
+                reservation_released = True
+                existing = self._banks.get(li)
+                if existing is not None:
+                    rejected_duplicate = existing
+                elif (
+                    self._closed
+                    or self._clear_generation != admit_gen
+                    or (self._used_bytes + layer_sz > self.budget_bytes)
+                ):
+                    rejected_budget = True
+                else:
+                    self._banks[li] = gpu_bank
+                    self._layer_bytes[li] = layer_sz
+                    self._used_bytes += layer_sz
+                    self.stats["admitted_layers"] += 1
+                    my_ev.set()
+                    event_signaled = True
+                    return gpu_bank
+
+            # Drop rejected GPU references outside lock before returning or emptying CUDA cache.
+            gpu_bank = None
+            gpu_heads.clear()
+            my_ev.set()
+            event_signaled = True
+            if rejected_duplicate is not None:
+                return rejected_duplicate
+            if rejected_budget and self.device.type == "cuda":
+                torch.cuda.empty_cache()
+            return None
+        finally:
+            if not reservation_released:
+                with self._lock:
+                    self._inflight_events.pop(li, None)
+                    self._inflight_bytes = max(0, self._inflight_bytes - layer_sz)
+            if not event_signaled:
+                my_ev.set()
 
     def evict_one(self) -> Optional[int]:
         """Evict the highest-index GPU-cached layer (preserving leading layers for step-start overlap)."""
@@ -189,6 +260,7 @@ class StaticGPULayerCache:
             sz = self._layer_bytes.pop(vict, 0)
             self._used_bytes = max(0, self._used_bytes - sz)
             self.stats["evictions"] += 1
+        removed_bank = None
         del removed_bank
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
@@ -198,19 +270,21 @@ class StaticGPULayerCache:
         """Shrink cached layers until `used_bytes <= target_budget_bytes`, returning evicted layer count."""
         target = max(0, int(target_budget_bytes))
         evicted = 0
+        to_drop: list[FITQMHLMoEBank] = []
         with self._lock:
             self.budget_bytes = min(self.budget_bytes, target)
-            to_drop: list[FITQMHLMoEBank] = []
             while self._banks and self._used_bytes > target:
                 vict = max(self._banks.keys())
                 b = self._banks.pop(vict, None)
                 if b is not None:
                     to_drop.append(b)
+                b = None
                 sz = self._layer_bytes.pop(vict, 0)
                 self._used_bytes = max(0, self._used_bytes - sz)
                 self.stats["evictions"] += 1
                 evicted += 1
         to_drop.clear()
+        del to_drop
         if evicted > 0 and self.device.type == "cuda":
             torch.cuda.empty_cache()
         return evicted
@@ -233,11 +307,13 @@ class StaticGPULayerCache:
 
     def clear(self) -> None:
         with self._lock:
+            self._clear_generation += 1
             banks = list(self._banks.values())
             self._banks.clear()
             self._layer_bytes.clear()
             self._used_bytes = 0
         banks.clear()
+        del banks
         if self.device.type == "cuda":
             try:
                 torch.cuda.empty_cache()
@@ -252,6 +328,7 @@ class StaticGPULayerCache:
             self._layer_bytes.clear()
             self._used_bytes = 0
         banks.clear()
+        del banks
         if self.device.type == "cuda":
             try:
                 torch.cuda.empty_cache()
@@ -306,6 +383,9 @@ class MultiGPUHeadCache:
         self._layer_shard_bytes: dict[int, tuple[int, ...]] = {}
         self._used_per_shard: list[int] = [0 for _ in range(plan.num_shards)]
         self._used_bytes: int = 0
+        self._inflight_events: dict[int, threading.Event] = {}
+        self._inflight_per_shard: list[int] = [0 for _ in range(plan.num_shards)]
+        self._clear_generation: int = 0
         self._closed: bool = False
         self.stats: dict[str, int] = {
             "hits": 0,
@@ -397,68 +477,149 @@ class MultiGPUHeadCache:
             sum(packed_head_bytes(source_bank.heads[h]) for h in h_ids)
             for h_ids in self.plan.head_indices_per_device
         )
-        with self._lock:
-            if self._closed:
-                return None
-            existing = self._banks.get(li)
-            if existing is not None:
-                return existing
-            for s_idx, sz in enumerate(shard_sizes):
-                if self._used_per_shard[s_idx] + sz > self.shard_budgets_bytes[s_idx]:
+        my_ev: Optional[threading.Event] = None
+        entry_gen: Optional[int] = None
+        admit_gen = 0
+        while True:
+            wait_ev: Optional[threading.Event] = None
+            with self._lock:
+                if self._closed:
                     return None
+                if entry_gen is None:
+                    entry_gen = self._clear_generation
+                elif self._clear_generation != entry_gen:
+                    # Emergency clear() occurred while waiting; never refill the cleared cache!
+                    return None
+                existing = self._banks.get(li)
+                if existing is not None:
+                    return existing
+                wait_ev = self._inflight_events.get(li)
+                if wait_ev is None:
+                    for s_idx, sz in enumerate(shard_sizes):
+                        if (
+                            self._used_per_shard[s_idx] + self._inflight_per_shard[s_idx] + sz
+                            > self.shard_budgets_bytes[s_idx]
+                        ):
+                            return None
+                    # Pre-check live free VRAM headroom on every CUDA shard UNDER the lock subtracting all
+                    # in-flight bytes; fail closed when CUDA telemetry is unavailable and reserve > 0!
+                    for s_idx, dev in enumerate(self.devices):
+                        eff_free = self._effective_free_vram_bytes(dev)
+                        if dev.type == "cuda" and eff_free is None and self.shard_reserves_bytes[s_idx] > 0:
+                            return None
+                        if (
+                            eff_free is not None
+                            and (eff_free - self._inflight_per_shard[s_idx] - shard_sizes[s_idx])
+                            < self.shard_reserves_bytes[s_idx]
+                        ):
+                            return None
+                    my_ev = threading.Event()
+                    admit_gen = entry_gen
+                    self._inflight_events[li] = my_ev
+                    for s_idx, sz in enumerate(shard_sizes):
+                        self._inflight_per_shard[s_idx] += sz
+                    break
+            wait_ev.wait()
 
-        # Pre-check live free VRAM headroom on every CUDA shard before copying any tensor!
-        for s_idx, dev in enumerate(self.devices):
-            eff_free = self._effective_free_vram_bytes(dev)
-            if eff_free is not None and (eff_free - shard_sizes[s_idx]) < self.shard_reserves_bytes[s_idx]:
-                return None
-
+        assert my_ev is not None
+        reservation_released = False
+        event_signaled = False
         shard_heads: dict[int, list[Fitq2HeadWeights]] = {}
+        sharded_bank: Optional[ShardedFITQ2LayerBank] = None
         try:
-            for s_idx, dev in enumerate(self.devices):
-                h_ids = self.plan.head_indices_per_device[s_idx]
-                moved: list[Fitq2HeadWeights] = []
-                if dev.type == "cuda":
-                    with torch.cuda.device(dev):
-                        stream = torch.cuda.current_stream(dev)
+            def _copy_shards_to_devices() -> dict[int, list[Fitq2HeadWeights]]:
+                out_shards: dict[int, list[Fitq2HeadWeights]] = {}
+                for s_idx, dev in enumerate(self.devices):
+                    h_ids = self.plan.head_indices_per_device[s_idx]
+                    moved_l: list[Fitq2HeadWeights] = []
+                    if dev.type == "cuda":
+                        with torch.cuda.device(dev):
+                            stream = torch.cuda.current_stream(dev)
+                            for h in h_ids:
+                                hw = source_bank.heads[h]
+                                hw_g = hw if hw.w13_streams.device == dev else hw.to(dev, non_blocking=False)
+                                hw_g.record_stream(stream)
+                                moved_l.append(hw_g)
+                    else:
                         for h in h_ids:
                             hw = source_bank.heads[h]
-                            hw_g = hw if hw.w13_streams.device == dev else hw.to(dev, non_blocking=False)
-                            hw_g.record_stream(stream)
-                            moved.append(hw_g)
-                else:
-                    for h in h_ids:
-                        hw = source_bank.heads[h]
-                        moved.append(hw if hw.w13_streams.device == dev else hw.to(dev))
-                shard_heads[s_idx] = moved
-        except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
-            shard_heads.clear()
-            with self._lock:
-                self.stats["oom_rollbacks"] += 1
-            self._empty_cuda_caches()
-            logging.warning("MultiGPUHeadCache: rolled back sharded GPU admission for layer %d (%s)", li, exc)
-            return None
+                            hw_g = hw if hw.w13_streams.device == dev else hw.to(dev)
+                            moved_l.append(hw_g)
+                    out_shards[s_idx] = moved_l
+                return out_shards
 
-        sharded_bank = ShardedFITQ2LayerBank(
-            plan=self.plan,
-            shard_heads=shard_heads,
-            head_buffer_slots=head_buffer_slots,
-            interop=interop or source_bank.interop,
-        )
-        with self._lock:
-            if self._closed or any(
-                self._used_per_shard[s_idx] + shard_sizes[s_idx] > self.shard_budgets_bytes[s_idx]
-                for s_idx in range(self.plan.num_shards)
-            ):
+            oom_msg: Optional[str] = None
+            try:
+                shard_heads = _copy_shards_to_devices()
+            except torch.cuda.OutOfMemoryError as exc:
+                oom_msg = str(exc)
+            if oom_msg is not None:
                 shard_heads.clear()
+                with self._lock:
+                    self.stats["oom_rollbacks"] += 1
+                self._empty_cuda_caches()
+                logging.warning("MultiGPUHeadCache: rolled back sharded GPU admission for layer %d (OOM: %s)", li, oom_msg)
                 return None
-            self._banks[li] = sharded_bank
-            self._layer_shard_bytes[li] = shard_sizes
-            for s_idx, sz in enumerate(shard_sizes):
-                self._used_per_shard[s_idx] += sz
-            self._used_bytes += sum(shard_sizes)
-            self.stats["admitted_layers"] += 1
-        return sharded_bank
+
+            sharded_bank = ShardedFITQ2LayerBank(
+                plan=self.plan,
+                shard_heads=shard_heads,
+                head_buffer_slots=head_buffer_slots,
+                interop=interop or source_bank.interop,
+            )
+            rejected_duplicate: Optional[ShardedFITQ2LayerBank] = None
+            rejected_budget = False
+            with self._lock:
+                self._inflight_events.pop(li, None)
+                for s_idx, sz in enumerate(shard_sizes):
+                    self._inflight_per_shard[s_idx] = max(0, self._inflight_per_shard[s_idx] - sz)
+                reservation_released = True
+                existing = self._banks.get(li)
+                if existing is not None:
+                    rejected_duplicate = existing
+                elif (
+                    self._closed
+                    or self._clear_generation != admit_gen
+                    or any(
+                        self._used_per_shard[s_idx] + shard_sizes[s_idx] > self.shard_budgets_bytes[s_idx]
+                        for s_idx in range(self.plan.num_shards)
+                    )
+                ):
+                    rejected_budget = True
+                else:
+                    self._banks[li] = sharded_bank
+                    self._layer_shard_bytes[li] = shard_sizes
+                    for s_idx, sz in enumerate(shard_sizes):
+                        self._used_per_shard[s_idx] += sz
+                    self._used_bytes = sum(self._used_per_shard)
+                    self.stats["admitted_layers"] += 1
+                    my_ev.set()
+                    event_signaled = True
+                    return sharded_bank
+
+            sharded_bank = None
+            shard_heads.clear()
+            my_ev.set()
+            event_signaled = True
+            if rejected_duplicate is not None:
+                return rejected_duplicate
+            if rejected_budget:
+                self._empty_cuda_caches()
+            return None
+        finally:
+            if not reservation_released:
+                with self._lock:
+                    self._inflight_events.pop(li, None)
+                    for s_idx, sz in enumerate(shard_sizes):
+                        self._inflight_per_shard[s_idx] = max(0, self._inflight_per_shard[s_idx] - sz)
+            if not event_signaled:
+                my_ev.set()
+
+    def _any_shard_over_budget_locked(self) -> bool:
+        return any(
+            self._used_per_shard[s_idx] > self.shard_budgets_bytes[s_idx]
+            for s_idx in range(len(self._used_per_shard))
+        )
 
     def _evict_highest_locked(self) -> Optional[ShardedFITQ2LayerBank]:
         if not self._banks:
@@ -480,6 +641,7 @@ class MultiGPUHeadCache:
                 return None
             vict = max(self._banks.keys())
             removed = self._evict_highest_locked()
+        removed = None
         del removed
         self._empty_cuda_caches()
         return vict
@@ -493,18 +655,25 @@ class MultiGPUHeadCache:
                 ratio = float(target) / float(max(1, self.budget_bytes))
                 self.shard_budgets_bytes = [int(b * ratio) for b in self.shard_budgets_bytes]
                 self.budget_bytes = sum(self.shard_budgets_bytes)
-            while self._banks and self._used_bytes > target:
+            effective_total = min(target, self.budget_bytes)
+            while self._banks and (
+                self._used_bytes > effective_total or self._any_shard_over_budget_locked()
+            ):
                 b = self._evict_highest_locked()
                 if b is not None:
                     to_drop.append(b)
+                b = None
                 evicted += 1
         to_drop.clear()
+        del to_drop
         if evicted > 0:
             self._empty_cuda_caches()
         return evicted
 
     def reevaluate_budget(self, new_budget_bytes: int) -> int:
         new_cap = max(0, int(new_budget_bytes))
+        evicted = 0
+        to_drop: list[ShardedFITQ2LayerBank] = []
         with self._lock:
             old_total = max(1, self.budget_bytes)
             if new_cap == 0:
@@ -513,9 +682,20 @@ class MultiGPUHeadCache:
                 scale = float(new_cap) / float(old_total)
                 self.shard_budgets_bytes = [int(b * scale) for b in self.shard_budgets_bytes]
             self.budget_bytes = sum(self.shard_budgets_bytes)
-        if self.used_bytes > new_cap:
-            return self.shrink(new_cap)
-        return 0
+            effective_total = min(new_cap, self.budget_bytes)
+            while self._banks and (
+                self._used_bytes > effective_total or self._any_shard_over_budget_locked()
+            ):
+                b = self._evict_highest_locked()
+                if b is not None:
+                    to_drop.append(b)
+                b = None
+                evicted += 1
+        to_drop.clear()
+        del to_drop
+        if evicted > 0:
+            self._empty_cuda_caches()
+        return evicted
 
     def free_primary_vram(self, deficit_bytes: int) -> int:
         """Evict complete sharded layers until primary GPU frees at least `deficit_bytes`."""
@@ -530,28 +710,36 @@ class MultiGPUHeadCache:
             for i in self._primary_shard_indices:
                 self.shard_budgets_bytes[i] = min(self.shard_budgets_bytes[i], prim_target)
             self.budget_bytes = sum(self.shard_budgets_bytes)
-            while self._banks and sum(self._used_per_shard[i] for i in self._primary_shard_indices) > prim_target:
+            while self._banks and (
+                sum(self._used_per_shard[i] for i in self._primary_shard_indices) > prim_target
+                or self._any_shard_over_budget_locked()
+            ):
                 b = self._evict_highest_locked()
                 if b is not None:
                     to_drop.append(b)
+                b = None
                 evicted += 1
         to_drop.clear()
+        del to_drop
         if evicted > 0:
             self._empty_cuda_caches()
         return evicted
 
     def clear(self) -> None:
         with self._lock:
+            self._clear_generation += 1
             banks = list(self._banks.values())
             self._banks.clear()
             self._layer_shard_bytes.clear()
             self._used_per_shard = [0 for _ in self._used_per_shard]
             self._used_bytes = 0
         banks.clear()
+        del banks
         self._empty_cuda_caches()
 
     def close(self) -> None:
         with self._lock:
+            self._clear_generation += 1
             self._closed = True
             banks = list(self._banks.values())
             self._banks.clear()
@@ -559,4 +747,5 @@ class MultiGPUHeadCache:
             self._used_per_shard = [0 for _ in self._used_per_shard]
             self._used_bytes = 0
         banks.clear()
+        del banks
         self._empty_cuda_caches()

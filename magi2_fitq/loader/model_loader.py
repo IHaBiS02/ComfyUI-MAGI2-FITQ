@@ -37,6 +37,7 @@ from ..runtime_policy import (
     plan_head_shards,
     plan_tiered_moe_placement,
     resolve_multi_gpu_cache_budgets,
+    resolve_multi_gpu_worker_policies,
     resolve_runtime_policy,
 )
 from .core_streamer import CheckpointResources, Magi2CoreLayerStreamer
@@ -1531,12 +1532,7 @@ def load_magi2_fitq2_checkpoint(
         if len(parsed_moe_devs) >= 2 and config.moe.enabled and config.moe.moe_layers:
             head_shard_plan = plan_head_shards(config.moe.num_heads, parsed_moe_devs)
             if head_shard_plan.is_multi_shard:
-                (
-                    multi_shard_budgets,
-                    multi_shard_reserves,
-                    worker_workspaces,
-                    agg_gpu_budget,
-                ) = resolve_multi_gpu_cache_budgets(
+                worker_policies, agg_gpu_budget = resolve_multi_gpu_worker_policies(
                     plan=head_shard_plan,
                     primary_device=dev,
                     primary_policy=runtime_policy,
@@ -1544,19 +1540,46 @@ def load_magi2_fitq2_checkpoint(
                     per_layer_moe_bytes=per_layer_moe_bytes,
                     gpu_cache_gb=gpu_cache_gb,
                     moe_workspace_gb=moe_workspace_gb,
+                    gemm_autotune=gemm_autotune,
                 )
-                effective_gpu_cache_budget = agg_gpu_budget
                 hp_executor = HeadParallelMoEExecutor(
                     head_shard_plan,
                     primary_device=dev,
-                    worker_workspace_bytes=worker_workspaces,
+                    worker_policies=worker_policies,
                     interop=interop,
                 )
+                # Keep per-shard GPU cache budgets strictly consistent with executor high-VRAM demotions!
+                multi_shard_budgets = tuple(
+                    (int(p.gpu_cache_bytes) if hp_executor.worker_high_vram[s_i] else 0)
+                    for s_i, p in enumerate(worker_policies)
+                )
+                multi_shard_reserves = tuple(p.reserve_vram_bytes for p in worker_policies)
+                if all(b > 0 for b in multi_shard_budgets) and all(hp_executor.worker_high_vram):
+                    min_eff_layers = min(
+                        (
+                            int(multi_shard_budgets[s_i])
+                            // max(
+                                1,
+                                (
+                                    int(per_layer_moe_bytes)
+                                    * len(head_shard_plan.head_indices_per_device[s_i])
+                                    + head_shard_plan.num_heads
+                                    - 1
+                                )
+                                // max(1, head_shard_plan.num_heads),
+                            )
+                        )
+                        for s_i in range(head_shard_plan.num_shards)
+                    )
+                    effective_gpu_cache_budget = int(min_eff_layers * int(per_layer_moe_bytes))
+                else:
+                    multi_shard_budgets = tuple(0 for _ in worker_policies)
+                    effective_gpu_cache_budget = 0
                 resources.attach_head_parallel_executor(hp_executor)
                 model.attach_head_parallel_executor(hp_executor)
                 runtime_policy = replace(
                     runtime_policy,
-                    gpu_cache_bytes=agg_gpu_budget if runtime_policy.high_vram else 0,
+                    gpu_cache_bytes=effective_gpu_cache_budget if runtime_policy.high_vram else 0,
                     moe_devices=tuple(str(d) for d in head_shard_plan.devices),
                     head_parallel_moe=True,
                 )
