@@ -21,6 +21,7 @@ from .config import (
 from .fitq_interop import get_fitq_interop
 from .loader.lora import apply_lora_to_handle
 from .loader.model_loader import Magi2ModelHandle, load_magi2_fitq2_checkpoint
+from .model.attention import set_attention_backend
 from .model.audio_vae import Magi2AudioVAE
 from .model.dit import estimate_activation_vram_bytes
 from .model.sampling import (
@@ -131,6 +132,13 @@ class MAGI2ModelLoader:
                         "tooltip": "Optional trusted SHA-256 hex digest for verify_hashes=True on a single unified .safetensors file (or place a sibling <file>.sha256 sidecar next to it).",
                     },
                 ),
+                "attention_backend": (
+                    ["auto", "sage", "flash", "sdpa"],
+                    {
+                        "default": "auto",
+                        "tooltip": "Attention kernel backend ('auto' uses SageAttention 2 on SM80+ when installed, else FlashAttention-2 / SDPA).",
+                    },
+                ),
             },
         }
 
@@ -151,7 +159,9 @@ class MAGI2ModelLoader:
         activation_offload: str = "auto",
         core_streaming: str = "auto",
         expected_sha256: str = "",
+        attention_backend: str = "auto",
     ) -> tuple[Magi2ModelHandle]:
+        set_attention_backend(attention_backend)  # type: ignore[arg-type]
         get_fitq_interop().ensure_comfy_bridge_installed()
         dt = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[dtype]
         exp_sha = expected_sha256.strip() or None

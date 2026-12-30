@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import math
-from typing import Optional
+import os
+from typing import Literal, Optional
 
 import torch
 from torch import nn
@@ -15,6 +17,90 @@ import torch.nn.functional as F
 from ..config import Magi2Config
 from .mhc import ForwardContext, GroupedLinear, ModalityRMSNorm, _slice_modality_sizes, run_linear_chunked_offload
 from .rope import apply_rope
+
+AttentionBackend = Literal["auto", "sage", "flash", "sdpa"]
+_ATTENTION_BACKEND: AttentionBackend = "auto"
+
+try:
+    from sageattention import sageattn as _sageattn_fn
+except Exception:
+    _sageattn_fn = None
+
+
+def set_attention_backend(backend: AttentionBackend) -> AttentionBackend:
+    """Configure the active MAGI-2 attention backend (`auto`, `sage`, `flash`, `sdpa`)."""
+    global _ATTENTION_BACKEND
+    b = str(backend).strip().lower()
+    if b not in ("auto", "sage", "flash", "sdpa"):
+        raise ValueError(f"Unsupported attention_backend={backend!r} (expected 'auto', 'sage', 'flash', or 'sdpa')")
+    _ATTENTION_BACKEND = b  # type: ignore[assignment]
+    return _ATTENTION_BACKEND
+
+
+def get_attention_backend() -> AttentionBackend:
+    """Return active attention backend (env `MAGI2_ATTENTION_BACKEND` overrides module setting when set)."""
+    env_b = os.environ.get("MAGI2_ATTENTION_BACKEND", "").strip().lower()
+    if env_b in ("auto", "sage", "flash", "sdpa"):
+        return env_b  # type: ignore[return-value]
+    return _ATTENTION_BACKEND
+
+
+def is_sageattention_available() -> bool:
+    return _sageattn_fn is not None
+
+
+def _should_use_sage(q: torch.Tensor) -> bool:
+    if _sageattn_fn is None or not q.is_cuda or q.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    backend = get_attention_backend()
+    if backend not in ("auto", "sage"):
+        return False
+    head_dim = int(q.shape[-1])
+    if head_dim not in (64, 96, 128):
+        return False
+    return torch.cuda.get_device_capability(q.device)[0] >= 8
+
+
+def _try_sage_hnd(
+    q_4d: torch.Tensor,
+    k_4d: torch.Tensor,
+    v_4d: torch.Tensor,
+    *,
+    return_lse: bool,
+) -> Optional[tuple[torch.Tensor, Optional[torch.Tensor]]]:
+    """Execute SageAttention 2 in `HND` layout (`[1, Hq, Q, D]` vs `[1, Hkv, K, D]`) with native GQA."""
+    if not _should_use_sage(q_4d):
+        return None
+    assert _sageattn_fn is not None
+    q_len = int(q_4d.shape[2])
+    k_len = int(k_4d.shape[2])
+    if q_len <= 0 or k_len <= 0:
+        return None
+    head_dim = int(q_4d.shape[-1])
+    try:
+        qc = q_4d if q_4d.is_contiguous() else q_4d.contiguous()
+        kc = k_4d if k_4d.is_contiguous() else k_4d.contiguous()
+        vc = v_4d if v_4d.is_contiguous() else v_4d.contiguous()
+        res = _sageattn_fn(
+            qc,
+            kc,
+            vc,
+            tensor_layout="HND",
+            is_causal=False,
+            sm_scale=head_dim ** -0.5,
+            return_lse=return_lse,
+            smooth_k=True,
+        )
+        if return_lse:
+            out_s, lse_s = res
+            return out_s, lse_s
+        return res, None
+    except (RuntimeError, NotImplementedError, AttributeError, TypeError) as exc:
+        if isinstance(exc, torch.cuda.OutOfMemoryError):
+            torch.cuda.empty_cache()
+        if get_attention_backend() == "sage":
+            logging.warning("SageAttention call failed (%s); falling back to FlashAttention/SDPA", exc)
+        return None
 
 
 @dataclass(frozen=True)
@@ -557,9 +643,23 @@ def attention_query_block(
     group = h_q // h_kv
     scale = head_dim ** -0.5
 
+    # Fast native-GQA SageAttention 2 path (1 fused INT8-QK / FP16-PV CUDA call with zero KV expansion!)
+    if _should_use_sage(q):
+        q_4d = q.transpose(0, 1).unsqueeze(0).contiguous()
+        sage_res = _try_sage_hnd(q_4d, k_4d, v_4d, return_lse=(sinks is not None))
+        del q_4d
+        if sage_res is not None:
+            out_s, lse_s = sage_res
+            if sinks is not None and lse_s is not None:
+                sink_vec = sinks.to(device=q.device, dtype=torch.float32).reshape(1, h_q)
+                w = torch.sigmoid(lse_s[0, :, :b_len].float().transpose(0, 1) - sink_vec)
+                return (out_s[0].transpose(0, 1).float() * w.unsqueeze(-1)).to(q.dtype)
+            return out_s[0].transpose(0, 1).to(q.dtype)
+
     # Fast zero-KV-expansion native ATen FlashAttention-2 path (handles BOTH sinks != None and sinks is None!)
     if (
-        q.is_cuda
+        get_attention_backend() != "sdpa"
+        and q.is_cuda
         and q.dtype in (torch.float16, torch.bfloat16)
         and head_dim <= 256
         and torch.cuda.get_device_capability(q.device)[0] >= 8
@@ -677,8 +777,17 @@ def attention_query_block_with_lse(
         )
     group = h_q // h_kv
     scale = head_dim ** -0.5
+    if _should_use_sage(q):
+        q_4d = q.transpose(0, 1).unsqueeze(0).contiguous()
+        sage_res = _try_sage_hnd(q_4d, k_4d, v_4d, return_lse=True)
+        del q_4d
+        if sage_res is not None:
+            out_s, lse_s = sage_res
+            if lse_s is not None:
+                return out_s[0].transpose(0, 1).float(), lse_s[0, :, :b_len].float().transpose(0, 1)
     if (
-        q.is_cuda
+        get_attention_backend() != "sdpa"
+        and q.is_cuda
         and q.dtype in (torch.float16, torch.bfloat16)
         and head_dim <= 256
         and torch.cuda.get_device_capability(q.device)[0] >= 8
@@ -810,11 +919,29 @@ def attention_with_sinks(
     if valid == 0:
         return torch.zeros_like(q)
 
-    ext_out = _try_external_flash_attention_with_sinks(q, k, v, sinks, valid)
+    if _should_use_sage(q):
+        q_4d = q[:valid].transpose(0, 1).unsqueeze(0).contiguous()
+        k_4d = k[:valid].transpose(0, 1).unsqueeze(0).contiguous()
+        v_4d = v[:valid].transpose(0, 1).unsqueeze(0).contiguous()
+        sage_res = _try_sage_hnd(q_4d, k_4d, v_4d, return_lse=(sinks is not None))
+        del q_4d, k_4d, v_4d
+        if sage_res is not None:
+            out_s, lse_s = sage_res
+            if sinks is not None and lse_s is not None:
+                sink_vec = sinks.to(device=q.device, dtype=torch.float32).reshape(1, h_q)
+                w = torch.sigmoid(lse_s[0, :, :valid].float().transpose(0, 1) - sink_vec)
+                out_valid = (out_s[0].transpose(0, 1).float() * w.unsqueeze(-1)).to(q.dtype)
+            else:
+                out_valid = out_s[0].transpose(0, 1).to(q.dtype)
+            if valid == seq_len:
+                return out_valid
+            return torch.cat([out_valid, out_valid.new_zeros(seq_len - valid, h_q, head_dim)], dim=0)
+
+    ext_out = _try_external_flash_attention_with_sinks(q, k, v, sinks, valid) if get_attention_backend() != "sdpa" else None
     if ext_out is not None:
         return ext_out
 
-    if sinks is not None:
+    if sinks is not None and get_attention_backend() != "sdpa":
         nat_out = _try_native_flash_attention_with_sinks(q, k, v, sinks, valid)
         if nat_out is not None:
             return nat_out
