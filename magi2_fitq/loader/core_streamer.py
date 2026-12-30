@@ -113,7 +113,7 @@ class CheckpointResources:
                         pass
 
     def release_moe_fds_if_unused(self) -> None:
-        """Close MoE shard fds once resident MoE loading finishes (unless shared with active `core_fd`)."""
+        """Close MoE shard fds once resident MoE loading finishes (keep open for hybrid & nvme_streaming)."""
         with self._lock:
             moe_st = self._state["moe_streamer"]
             if moe_st is None or getattr(moe_st, "mode", None) == "resident":
@@ -135,7 +135,7 @@ class CheckpointResources:
             has_core = self._state["core_streamer"] is not None or self._state["core_fd"] is not None
             moe_st = self._state["moe_streamer"]
             has_moe = bool(self._state["moe_fds"]) or (
-                moe_st is not None and getattr(moe_st, "mode", None) == "nvme_streaming"
+                moe_st is not None and getattr(moe_st, "mode", None) in ("hybrid", "nvme_streaming")
             )
             if not has_core and not has_moe and self._state["shared_lock_fd"] is not None:
                 lock_fd = self._state["shared_lock_fd"]
@@ -175,6 +175,7 @@ class Magi2CoreLayerStreamer:
         verify_layer_digests: bool = False,
         ignore_moe_head_keys: bool = False,
         prefetch_next: bool = True,
+        io_threads: Optional[int] = None,
         interop: Optional[FitqInterop] = None,
     ) -> None:
         from .model_loader import _validate_fitq2_linear_contract
@@ -183,6 +184,7 @@ class Magi2CoreLayerStreamer:
         self.dtype = dtype
         self.strict = bool(strict)
         self.prefetch_next = bool(prefetch_next)
+        self.io_threads = io_threads
         self.interop = interop or get_fitq_interop()
         self._lock = threading.Lock()
         self._acquire_lock = threading.Lock()
@@ -198,7 +200,7 @@ class Magi2CoreLayerStreamer:
         self.stats = {"layer_reads": 0, "prefetch_hits": 0, "layers_released": 0}
 
         self._reader = _PinnedSafeTensorsReader(
-            core_fd, expected_stat=expected_stat, stop_event=self._stop_event
+            core_fd, expected_stat=expected_stat, stop_event=self._stop_event, io_threads=io_threads
         )
         raw_all_keys = list(self._reader.keys())
         all_keys = [k for k in raw_all_keys if not (ignore_moe_head_keys and is_moe_head_bank_key(k))]

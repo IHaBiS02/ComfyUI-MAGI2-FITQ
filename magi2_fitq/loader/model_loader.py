@@ -25,6 +25,14 @@ from ..fitq_interop import FitqInterop, get_fitq_interop
 from ..model.dit import Magi2Transformer, estimate_activation_vram_bytes
 from ..model.mhc import GroupedLinear
 from ..model.rope import freq_bands
+from ..runtime_policy import (
+    LEGACY_POLICY,
+    AutotuneMode,
+    Magi2RuntimePolicy,
+    PerformanceMode,
+    PlacementPolicy,
+    resolve_runtime_policy,
+)
 from .core_streamer import CheckpointResources, Magi2CoreLayerStreamer
 from .format import (
     CORE_SHARD_NAME,
@@ -696,6 +704,7 @@ class Magi2ModelHandle:
     core_streaming: str = "resident"
     core_streamer: Optional[Magi2CoreLayerStreamer] = None
     resources: Optional[CheckpointResources] = field(default=None, repr=False)
+    runtime_policy: Magi2RuntimePolicy = field(default=LEGACY_POLICY)
     lora_stack: Optional[Magi2LoRAStack] = field(default=None, repr=False)
     _parent_handle: Optional["Magi2ModelHandle"] = field(default=None, repr=False)
     _owns_resources: bool = field(default=True, repr=False)
@@ -741,6 +750,7 @@ class Magi2ModelHandle:
             core_streaming=self.core_streaming,
             core_streamer=self.core_streamer,
             resources=self.resources,
+            runtime_policy=self.runtime_policy,
             lora_stack=None if (combined is None or combined.is_empty) else combined,
             _parent_handle=self,
             _owns_resources=False,
@@ -926,6 +936,15 @@ def load_magi2_fitq2_checkpoint(
     expected_sha256: Optional[str] = None,
     strict: bool = True,
     interop: Optional[FitqInterop] = None,
+    performance_mode: PerformanceMode = "auto",
+    gpu_cache_gb: float = -1.0,
+    ram_cache_gb: float = -1.0,
+    ram_reserve_gb: float = -1.0,
+    moe_workspace_gb: float = 0.0,
+    gemm_autotune: AutotuneMode = "auto",
+    pinned_pool_mb: int = -1,
+    io_threads: Optional[int] = None,
+    placement: PlacementPolicy = "spaced",
 ) -> Magi2ModelHandle:
     """Load a MAGI-2 FITQ 2.0 checkpoint from EITHER a layer-sharded directory OR a unified single `.safetensors` file.
 
@@ -1277,6 +1296,7 @@ def load_magi2_fitq2_checkpoint(
                 verify_layer_digests=bool(verify_hashes),
                 ignore_moe_head_keys=is_single_file,
                 prefetch_next=core_prefetch_ok,
+                io_threads=io_threads,
                 interop=interop,
             )
             resources.attach_core_streamer(core_streamer_obj)
@@ -1453,6 +1473,33 @@ def load_magi2_fitq2_checkpoint(
         if leftover_meta:
             raise RuntimeError(f"Unmaterialized meta tensors remain after load: {leftover_meta[:8]}")
 
+        total_moe_est_bytes = (
+            int(per_layer_moe_bytes) * len(config.moe.moe_layers)
+            if (config.moe.enabled and config.moe.moe_layers)
+            else 0
+        )
+        runtime_policy = resolve_runtime_policy(
+            exec_device=dev,
+            config=config,
+            core_bytes=core_bytes,
+            per_layer_moe_bytes=per_layer_moe_bytes,
+            total_moe_bytes=total_moe_est_bytes,
+            core_offload=actual_core_offload,
+            activation_offload=actual_act_offload,
+            core_streaming=actual_core_streaming,
+            performance_mode=performance_mode,
+            gpu_cache_gb=gpu_cache_gb,
+            ram_cache_gb=ram_cache_gb,
+            ram_reserve_gb=ram_reserve_gb,
+            moe_workspace_gb=moe_workspace_gb,
+            gemm_autotune=gemm_autotune,
+            pinned_pool_mb=pinned_pool_mb,
+            io_threads=io_threads,
+            placement=placement,
+            core_already_allocated=True,
+        )
+        model._runtime_policy = runtime_policy
+
         streamer: Optional[Magi2MoELayerStreamer] = None
         actual_mode = "dense_only"
         if config.moe.enabled and config.moe.moe_layers:
@@ -1497,6 +1544,10 @@ def load_magi2_fitq2_checkpoint(
                     expected_num_experts=config.moe.num_experts,
                     expected_d_head=config.moe_d_head,
                     expected_d_expert=config.moe.expert_intermediate_size,
+                    ram_cache_bytes=runtime_policy.ram_cache_bytes,
+                    ram_reserve_bytes=runtime_policy.ram_reserve_bytes,
+                    placement=runtime_policy.placement,
+                    io_threads=runtime_policy.io_threads,
                     interop=interop,
                 )
                 resources.attach_moe_streamer(streamer)
@@ -1523,6 +1574,7 @@ def load_magi2_fitq2_checkpoint(
             core_streaming=actual_core_streaming,
             core_streamer=core_streamer_obj,
             resources=resources,
+            runtime_policy=runtime_policy,
         )
     finally:
         if dir_fd is not None:

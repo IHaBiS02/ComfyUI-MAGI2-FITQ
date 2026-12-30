@@ -15,6 +15,7 @@ from pathlib import Path
 import stat
 import struct
 import threading
+import time
 from typing import Any, Iterator, Literal, Mapping, Optional
 import weakref
 
@@ -24,6 +25,11 @@ import torch
 
 from ..fitq_interop import FitqInterop, get_fitq_interop
 from ..kernels.fitq2_moe_bank import FITQMHLMoEBank, Fitq2HeadWeights
+from ..runtime_policy import (
+    PlacementPolicy,
+    default_io_threads,
+    plan_tiered_moe_placement,
+)
 from .format import (
     _parse_heads_from_dict,
     acquire_checkpoint_lock,
@@ -34,7 +40,19 @@ from .format import (
     sha256_fd,
 )
 
-LoadMode = Literal["auto", "resident", "nvme_streaming"]
+LoadMode = Literal["auto", "resident", "hybrid", "nvme_streaming"]
+
+_PREAD_POOL_LOCK = threading.Lock()
+_PREAD_POOL: Optional[ThreadPoolExecutor] = None
+_PARALLEL_PREAD_THRESHOLD_BYTES = 64 << 20  # 64 MiB: parallel stripe pread for large MoE/Core tensors
+
+
+def _get_pread_pool() -> ThreadPoolExecutor:
+    global _PREAD_POOL
+    with _PREAD_POOL_LOCK:
+        if _PREAD_POOL is None:
+            _PREAD_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="magi2-pread")
+        return _PREAD_POOL
 
 _ST_DTYPE_TO_TORCH: dict[str, torch.dtype] = {
     "F64": torch.float64,
@@ -64,6 +82,28 @@ def _stat_identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
     return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), int(st.st_ctime_ns))
 
 
+def _pread_range_exact(
+    fd: int,
+    mv: memoryview,
+    file_offset: int,
+    start: int,
+    end: int,
+    *,
+    chunk_bytes: int = 16 << 20,
+    stop_event: Optional[threading.Event] = None,
+) -> None:
+    done = start
+    while done < end:
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError(f"Aborted pinned shard read on fd={fd}")
+        n_req = min(chunk_bytes, end - done)
+        chunk = os.pread(fd, n_req, file_offset + done)
+        if not chunk:
+            raise EOFError(f"Unexpected short read on pinned fd={fd}: read {done} of {end} bytes")
+        mv[done : done + len(chunk)] = chunk
+        done += len(chunk)
+
+
 def _pread_exact_into(
     fd: int,
     mv: memoryview,
@@ -71,18 +111,59 @@ def _pread_exact_into(
     *,
     chunk_bytes: int = 16 << 20,
     stop_event: Optional[threading.Event] = None,
+    io_threads: int = 1,
 ) -> None:
     total = len(mv)
-    done = 0
-    while done < total:
-        if stop_event is not None and stop_event.is_set():
-            raise InterruptedError(f"Aborted pinned shard read on fd={fd}")
-        n_req = min(chunk_bytes, total - done)
-        chunk = os.pread(fd, n_req, file_offset + done)
-        if not chunk:
-            raise EOFError(f"Unexpected short read on pinned fd={fd}: read {done} of {total} bytes")
-        mv[done : done + len(chunk)] = chunk
-        done += len(chunk)
+    if total == 0:
+        return
+    workers = max(1, min(8, int(io_threads)))
+    if workers <= 1 or total < _PARALLEL_PREAD_THRESHOLD_BYTES:
+        _pread_range_exact(
+            fd, mv, file_offset, 0, total, chunk_bytes=chunk_bytes, stop_event=stop_event
+        )
+        return
+
+    # Parallel stateless `os.pread` stripes into disjoint slices of the same preallocated bytearray!
+    # Increases NVMe queue depth (1 -> 4..8) with ZERO extra host RAM copy and full stop_event support.
+    stripe_size = max(chunk_bytes, (total + workers - 1) // workers)
+    # Align stripe size up to 4 KiB page boundary
+    stripe_size = ((stripe_size + 4095) // 4096) * 4096
+    ranges: list[tuple[int, int]] = []
+    pos = 0
+    while pos < total:
+        end = min(pos + stripe_size, total)
+        ranges.append((pos, end))
+        pos = end
+
+    if len(ranges) <= 1:
+        _pread_range_exact(
+            fd, mv, file_offset, 0, total, chunk_bytes=chunk_bytes, stop_event=stop_event
+        )
+        return
+
+    pool = _get_pread_pool()
+    futs = [
+        pool.submit(
+            _pread_range_exact,
+            fd,
+            mv,
+            file_offset,
+            s0,
+            s1,
+            chunk_bytes=chunk_bytes,
+            stop_event=stop_event,
+        )
+        for s0, s1 in ranges
+    ]
+    first_err: Optional[BaseException] = None
+    for f in futs:
+        try:
+            f.result()
+        except BaseException as exc:
+            if first_err is None:
+                first_err = exc
+    if first_err is not None:
+        raise first_err
 
 
 def _parse_json_no_duplicates(raw_text: str) -> Any:
@@ -110,9 +191,11 @@ class _PinnedSafeTensorsReader:
         *,
         expected_stat: Optional[tuple[int, int, int, int, int]] = None,
         stop_event: Optional[threading.Event] = None,
+        io_threads: Optional[int] = None,
     ) -> None:
         self.fd = fd
         self.stop_event = stop_event
+        self.io_threads = default_io_threads(io_threads)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Pinned safetensors fd={fd} is not a regular file")
@@ -199,7 +282,13 @@ class _PinnedSafeTensorsReader:
         if nbytes == 0:
             return b""
         buf = bytearray(nbytes)
-        _pread_exact_into(self.fd, memoryview(buf), self.data_base + start, stop_event=self.stop_event)
+        _pread_exact_into(
+            self.fd,
+            memoryview(buf),
+            self.data_base + start,
+            stop_event=self.stop_event,
+            io_threads=self.io_threads,
+        )
         return bytes(buf)
 
     def advise_dontneed_range(self, start: int, end: int) -> None:
@@ -215,7 +304,13 @@ class _PinnedSafeTensorsReader:
         if nbytes == 0:
             return torch.empty(shape, dtype=dt)
         buf = bytearray(nbytes)
-        _pread_exact_into(self.fd, memoryview(buf), self.data_base + start, stop_event=self.stop_event)
+        _pread_exact_into(
+            self.fd,
+            memoryview(buf),
+            self.data_base + start,
+            stop_event=self.stop_event,
+            io_threads=self.io_threads,
+        )
         return torch.frombuffer(buf, dtype=dt).reshape(shape)
 
     def verify_unchanged(self) -> None:
@@ -241,6 +336,7 @@ def _read_heads_from_pinned_fd(
     stop_event: Optional[threading.Event] = None,
     reader: Optional[_PinnedSafeTensorsReader] = None,
     key_prefix: Optional[str] = None,
+    io_threads: Optional[int] = None,
 ) -> list[Fitq2HeadWeights]:
     """Read MoE layer heads directly from a pinned file descriptor (1x private RAM, zero path reopen).
 
@@ -249,7 +345,9 @@ def _read_heads_from_pinned_fd(
     also verifies cryptographic SHA-256 content integrity on the pinned descriptor.
     """
     if reader is None:
-        reader = _PinnedSafeTensorsReader(fd, expected_stat=expected_stat, stop_event=stop_event)
+        reader = _PinnedSafeTensorsReader(
+            fd, expected_stat=expected_stat, stop_event=stop_event, io_threads=io_threads
+        )
     else:
         reader.verify_unchanged()
 
@@ -490,6 +588,11 @@ class Magi2MoELayerStreamer:
         expected_num_experts: Optional[int] = None,
         expected_d_head: Optional[int] = None,
         expected_d_expert: Optional[int] = None,
+        ram_cache_bytes: int = 0,
+        ram_reserve_bytes: int = 0,
+        gpu_resident_layers: tuple[int, ...] = (),
+        placement: PlacementPolicy = "spaced",
+        io_threads: Optional[int] = None,
         interop: Optional[FitqInterop] = None,
     ) -> None:
         self.checkpoint_dir = Path(checkpoint_dir)
@@ -502,6 +605,12 @@ class Magi2MoELayerStreamer:
         self.expected_num_experts = expected_num_experts
         self.expected_d_head = expected_d_head
         self.expected_d_expert = expected_d_expert
+        self.io_threads = default_io_threads(io_threads)
+        self.placement: PlacementPolicy = placement
+        self._ram_cache_budget = max(0, int(ram_cache_bytes))
+        self._ram_reserve_bytes = max(0, int(ram_reserve_bytes))
+        self._gpu_resident_plan: set[int] = {int(l) for l in gpu_resident_layers}
+        self._gpu_cached_active: set[int] = set()
         self.interop = interop or get_fitq_interop()
         self._owns_fds = bool(owns_fds)
         self._owns_lock = bool(owns_lock)
@@ -551,6 +660,7 @@ class Magi2MoELayerStreamer:
                 dir_fd = os.open(str(d_resolved), os.O_RDONLY | os.O_DIRECTORY)
 
             total_bytes = 0
+            self.layer_bytes: dict[int, int] = {}
             nofollow = getattr(os, "O_NOFOLLOW", 0)
             if self._unified_single_file:
                 single_path = d_resolved
@@ -589,16 +699,25 @@ class Magi2MoELayerStreamer:
                 self._stop_event = threading.Event()
                 if single_fd is not None and _SUPPORTS_PREAD:
                     self._unified_reader = _PinnedSafeTensorsReader(
-                        single_fd, expected_stat=single_stat, stop_event=self._stop_event
+                        single_fd,
+                        expected_stat=single_stat,
+                        stop_event=self._stop_event,
+                        io_threads=self.io_threads,
                     )
                     for l_idx in self.moe_layers:
                         pref = f"block.layers.{l_idx}.mlp.heads."
+                        l_sz = 0
                         for k in self._unified_reader.keys():
                             if k.startswith(pref):
                                 _, _, s0, s1 = self._unified_reader.get_meta(k)
-                                total_bytes += (s1 - s0)
+                                l_sz += (s1 - s0)
+                        self.layer_bytes[l_idx] = l_sz
+                        total_bytes += l_sz
                 else:
                     total_bytes = int(single_path.stat().st_size)
+                    per_l = total_bytes // max(1, len(self.moe_layers))
+                    for l_idx in self.moe_layers:
+                        self.layer_bytes[l_idx] = per_l
             else:
                 self._stop_event = threading.Event()
                 for l_idx in self.moe_layers:
@@ -618,7 +737,9 @@ class Magi2MoELayerStreamer:
                             if (pinned_shard_stats is not None and l_idx in pinned_shard_stats)
                             else _stat_identity(st)
                         )
-                        total_bytes += int(st.st_size)
+                        l_sz = int(st.st_size)
+                        self.layer_bytes[l_idx] = l_sz
+                        total_bytes += l_sz
                     else:
                         if _SUPPORTS_PREAD:
                             if dir_fd is not None:
@@ -640,23 +761,33 @@ class Magi2MoELayerStreamer:
                             internally_opened_fds.append(fd)
                             self._shard_fds[l_idx] = fd
                             self._shard_stats[l_idx] = _stat_identity(st)
-                            total_bytes += int(st.st_size)
+                            l_sz = int(st.st_size)
+                            self.layer_bytes[l_idx] = l_sz
+                            total_bytes += l_sz
                         else:
                             if not p.is_file():
                                 raise FileNotFoundError(f"Missing MoE shard {p}")
-                            total_bytes += p.stat().st_size
+                            l_sz = p.stat().st_size
+                            self.layer_bytes[l_idx] = l_sz
+                            total_bytes += l_sz
             self.total_moe_bytes = total_bytes
 
+            min_layer_b = min(self.layer_bytes.values()) if self.layer_bytes else 0
             if mode == "auto":
                 avail = _available_host_ram_bytes()
-                if avail is not None and avail >= int(total_bytes * 1.35):
-                    resolved_mode: Literal["resident", "nvme_streaming"] = "resident"
+                if self._gpu_resident_plan:
+                    # Disjoint GPU+RAM caching uses hybrid mode so GPU layers are never duplicated in RAM.
+                    resolved_mode: Literal["resident", "hybrid", "nvme_streaming"] = "hybrid"
+                elif avail is not None and avail >= int(total_bytes * 1.35):
+                    resolved_mode = "resident"
+                elif self._ram_cache_budget > 0 and min_layer_b > 0 and self._ram_cache_budget >= min_layer_b:
+                    resolved_mode = "hybrid"
                 else:
                     resolved_mode = "nvme_streaming"
-            elif mode in ("resident", "nvme_streaming"):
+            elif mode in ("resident", "hybrid", "nvme_streaming"):
                 resolved_mode = mode
             else:
-                raise ValueError(f"Unsupported load mode {mode!r}; expected auto|resident|nvme_streaming")
+                raise ValueError(f"Unsupported load mode {mode!r}; expected auto|resident|hybrid|nvme_streaming")
             self.mode = resolved_mode
 
             self._lock = threading.Lock()
@@ -665,6 +796,9 @@ class Magi2MoELayerStreamer:
             self._closed = False
             self._closed_event = threading.Event()
             self._resident_banks: dict[int, FITQMHLMoEBank] = {}
+            self._resident_bytes: int = 0
+            self._ram_resident_plan: set[int] = set()
+            self._disk_plan: set[int] = set(self.moe_layers)
             self._executor: Optional[ThreadPoolExecutor] = None
             self._prefetch_layer: Optional[int] = None
             self._prefetch_future: Optional[Future[list[Fitq2HeadWeights]]] = None
@@ -672,7 +806,30 @@ class Magi2MoELayerStreamer:
                 self.moe_layers[i]: self.moe_layers[i + 1]
                 for i in range(len(self.moe_layers) - 1)
             }
-            self.stats = {"disk_reads": 0, "prefetch_hits": 0, "layers_released": 0}
+            self.stats: dict[str, Any] = {
+                "disk_reads": 0,
+                "disk_bytes_read": 0,
+                "ram_cache_hits": 0,
+                "ram_cache_hit_bytes": 0,
+                "gpu_cache_hits": 0,
+                "gpu_cache_hit_bytes": 0,
+                "prefetch_hits": 0,
+                "prefetch_wait_s": 0.0,
+                "ram_evictions": 0,
+                "layers_released": 0,
+            }
+
+            if self.mode == "hybrid":
+                non_gpu_layers = tuple(l for l in self.moe_layers if l not in self._gpu_resident_plan)
+                plan = plan_tiered_moe_placement(
+                    non_gpu_layers,
+                    self.layer_bytes,
+                    gpu_budget_bytes=0,
+                    ram_budget_bytes=self._ram_cache_budget,
+                    placement=self.placement,
+                )
+                self._ram_resident_plan = set(plan.ram_layers)
+                self._disk_plan = set(plan.disk_layers)
 
             if self.mode == "resident":
                 avail_for_pin = _available_host_ram_bytes()
@@ -780,6 +937,7 @@ class Magi2MoELayerStreamer:
                 stop_event=self._stop_event,
                 reader=self._unified_reader,
                 key_prefix=kp,
+                io_threads=self.io_threads,
             )
         else:
             heads = _read_heads_eager_evict(
@@ -795,6 +953,7 @@ class Magi2MoELayerStreamer:
             )
         with self._lock:
             self.stats["disk_reads"] += 1
+            self.stats["disk_bytes_read"] += int(self.layer_bytes.get(layer_idx, 0))
         return heads
 
     @staticmethod
@@ -815,9 +974,57 @@ class Magi2MoELayerStreamer:
             self._prefetch_future = None
         self._drain_future(fut, wait=wait)
 
+    def _next_disk_layer(self, layer_idx: int) -> Optional[int]:
+        """Find the next layer in sequence that is NOT currently cached in RAM or active GPU cache."""
+        next_idx = self._next_map.get(layer_idx)
+        while next_idx is not None:
+            if next_idx not in self._resident_banks and next_idx not in self._gpu_cached_active:
+                return next_idx
+            next_idx = self._next_map.get(next_idx)
+        return None
+
+    def set_gpu_cached_layers(self, cached_layers: set[int]) -> None:
+        """Synchronize the set of complete layers currently resident in GPU VRAM cache."""
+        with self._lock:
+            self._gpu_cached_active = set(int(l) for l in cached_layers)
+
+    def notify_gpu_cache_hit(self, layer_idx: int) -> None:
+        """Record a GPU cache hit and trigger cache-aware prefetch for the next uncached disk layer."""
+        with self._lock:
+            self.stats["gpu_cache_hits"] += 1
+            self.stats["gpu_cache_hit_bytes"] += int(self.layer_bytes.get(layer_idx, 0))
+        next_disk = self._next_disk_layer(layer_idx)
+        if next_disk is not None:
+            self._schedule_prefetch(next_disk)
+
+    def shrink_ram_cache(self, target_free_bytes: Optional[int] = None) -> int:
+        """Safely evict hybrid RAM-cached banks under host memory pressure (returning evicted layer count)."""
+        if self.mode != "hybrid":
+            return 0
+        evicted = 0
+        with self._lock:
+            while self._resident_banks:
+                if target_free_bytes is not None:
+                    avail = _available_host_ram_bytes()
+                    if avail is not None and avail >= target_free_bytes:
+                        break
+                # Evict highest-index cached layer first (preserves leading layers for step-start overlap)
+                vict = max(self._resident_banks.keys())
+                self._resident_banks.pop(vict, None)
+                self._resident_bytes = max(0, self._resident_bytes - int(self.layer_bytes.get(vict, 0)))
+                self.stats["ram_evictions"] += 1
+                evicted += 1
+                if target_free_bytes is None:
+                    break
+        if evicted > 0:
+            gc.collect()
+        return evicted
+
     def _schedule_prefetch(self, layer_idx: int) -> None:
         with self._lock:
-            if self._closing or self._closed or self._executor is None or self.mode != "nvme_streaming":
+            if self._closing or self._closed or self._executor is None or self.mode not in ("hybrid", "nvme_streaming"):
+                return
+            if layer_idx in self._resident_banks or layer_idx in self._gpu_cached_active:
                 return
             if self._prefetch_layer == layer_idx and self._prefetch_future is not None:
                 return
@@ -833,19 +1040,27 @@ class Magi2MoELayerStreamer:
 
     @contextmanager
     def acquire_layer(self, layer_idx: int) -> Iterator[FITQMHLMoEBank]:
-        """Yield a `FITQMHLMoEBank` for `layer_idx`, prefetching the next layer and releasing after use."""
+        """Yield a `FITQMHLMoEBank` for `layer_idx`, using RAM cache if hit and cache-aware prefetching next disk layer."""
         with self._lock:
             if self._closing or self._closed:
                 raise RuntimeError("Magi2MoELayerStreamer is closed")
-            resident_bank = self._resident_banks[layer_idx] if self.mode == "resident" else None
+            resident_bank = self._resident_banks.get(layer_idx)
+            if resident_bank is not None:
+                self.stats["ram_cache_hits"] += 1
+                self.stats["ram_cache_hit_bytes"] += int(self.layer_bytes.get(layer_idx, 0))
 
         if resident_bank is not None:
+            if self.mode == "hybrid":
+                next_disk = self._next_disk_layer(layer_idx)
+                if next_disk is not None:
+                    self._schedule_prefetch(next_disk)
             yield resident_bank
             return
 
         with self._acquire_lock:
             heads: Optional[list[Fitq2HeadWeights]] = None
             bank: Optional[FITQMHLMoEBank] = None
+            admitted_to_ram = False
             had_error = False
             try:
                 with self._lock:
@@ -859,31 +1074,61 @@ class Magi2MoELayerStreamer:
                         fut = None
 
                 if fut is not None:
+                    t_pw = time.perf_counter()
                     heads = fut.result()
+                    wait_dt = time.perf_counter() - t_pw
                     with self._lock:
                         self.stats["prefetch_hits"] += 1
+                        self.stats["prefetch_wait_s"] += wait_dt
                 else:
                     # Wait-drain any stale in-flight prefetch before loading synchronously so <= 2 layers stay live.
                     self._cancel_prefetch(wait=True)
                     heads = self._load_heads_from_disk(layer_idx)
 
-                next_l = self._next_map.get(layer_idx)
-                if next_l is not None:
-                    self._schedule_prefetch(next_l)
-
                 bank = FITQMHLMoEBank(heads, head_buffer_slots=self.head_buffer_slots, interop=self.interop)
+
+                # Hybrid static RAM admission (strictly disjoint from GPU-cached layers, guarded by live MemAvailable!)
+                if (
+                    self.mode == "hybrid"
+                    and layer_idx in self._ram_resident_plan
+                    and layer_idx not in self._gpu_cached_active
+                ):
+                    l_bytes = int(self.layer_bytes.get(layer_idx, 0))
+                    avail_now = _available_host_ram_bytes()
+                    if self._ram_reserve_bytes > 0 and avail_now is not None and avail_now < self._ram_reserve_bytes:
+                        self.shrink_ram_cache(target_free_bytes=self._ram_reserve_bytes)
+                        avail_now = _available_host_ram_bytes()
+                    can_admit_ram = (
+                        (self._resident_bytes + l_bytes) <= self._ram_cache_budget
+                        and (
+                            avail_now is None
+                            or self._ram_reserve_bytes == 0
+                            or avail_now >= self._ram_reserve_bytes
+                        )
+                    )
+                    if can_admit_ram:
+                        with self._lock:
+                            self._resident_banks[layer_idx] = bank
+                            self._resident_bytes += l_bytes
+                        admitted_to_ram = True
+
+                next_disk = self._next_disk_layer(layer_idx)
+                if next_disk is not None:
+                    self._schedule_prefetch(next_disk)
+
                 yield bank
             except BaseException:
                 had_error = True
                 raise
             finally:
-                bank = None
-                heads = None
+                if not admitted_to_ram:
+                    bank = None
+                    heads = None
                 if had_error:
                     self._cancel_prefetch(wait=True)
                 with self._lock:
                     self.stats["layers_released"] += 1
-                if layer_idx == (self.moe_layers[-1] if self.moe_layers else -1):
+                if not admitted_to_ram and layer_idx == (self.moe_layers[-1] if self.moe_layers else -1):
                     gc.collect()
 
     def close(self) -> None:
