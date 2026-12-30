@@ -203,9 +203,11 @@ def main() -> None:
     ap.add_argument("--preset", choices=tuple(QWEN35_PRESETS.keys()), default="balanced")
     ap.add_argument("--target-bpw", type=float, default=None,
                     help="Target global average BPW via 2-point Hessian sensitivity probe + exact DP bit allocation (overrides --preset codes)")
-    ap.add_argument("--probe-beam", type=int, default=16, help="Beam width for fast 2-point Hessian sensitivity probing")
+    ap.add_argument("--probe-beam", type=int, default=8, help="Beam width for fast 2-point Hessian sensitivity probing")
     ap.add_argument("--probe-low-code", type=str, default="fq2", help="Low reference code for 2-point sensitivity probe")
-    ap.add_argument("--probe-high-code", type=str, default="fq5", help="High reference code for 2-point sensitivity probe")
+    ap.add_argument("--probe-high-code", type=str, default="fq4", help="High reference code for 2-point sensitivity probe")
+    ap.add_argument("--probe-max-rows", type=int, default=1024,
+                    help="Subsample up to this many output rows per linear during Pass 1 sensitivity probe (unbiased H-weighted ratio, ~10x faster)")
     ap.add_argument("--min-code", type=str, default=None,
                     help="Optional minimum FITQ2 code floor for DP solver (defaults to fq2 when target-bpw >= 2.5 else fq1)")
     ap.add_argument("--no-protect-edges", action="store_true",
@@ -546,9 +548,17 @@ def main() -> None:
 
                         for mod_name in cand_mods:
                             mod = layer_m.get_submodule(mod_name)
+                            w_full = mod.weight.detach()
+                            n_full, k_full = int(w_full.shape[0]), int(w_full.shape[1])
+                            max_r = max(16, (int(args.probe_max_rows) // 16) * 16)
+                            if n_full > max_r:
+                                row_idx = torch.linspace(0, n_full - 1, steps=max_r, device=w_full.device).long()
+                                w_probe = w_full.index_select(0, row_idx).contiguous()
+                            else:
+                                w_probe = w_full
                             h_mat = h_sums_p[mod_name] / float(max(1, n_toks_p[mod_name]))
                             rec = probe_core_linear_sensitivity(
-                                mod.weight.detach(),
+                                w_probe,
                                 hessian=h_mat,
                                 low_code=args.probe_low_code,
                                 high_code=args.probe_high_code,
@@ -557,8 +567,11 @@ def main() -> None:
                                 device=dev,
                                 interop=interop,
                             )
+                            # Restore exact full matrix shape & numel so DP solver accounts for exact full-layer byte budget!
+                            rec["shape"] = [n_full, k_full]
+                            rec["numel"] = int(n_full * k_full)
                             layer_stats[f"{prefix}{mod_name}.weight"] = rec
-                            del h_mat
+                            del h_mat, w_probe
                         del h_sums_p
                     else:
                         probe_hidden = [
