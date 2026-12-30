@@ -11,8 +11,9 @@ Preserves the proven 4 GB `LEGACY_POLICY` execution path untouched while enablin
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import os
-from typing import Literal, Mapping, Optional
+from typing import Literal, Mapping, Optional, Sequence
 
 import torch
 
@@ -47,8 +48,286 @@ class Magi2RuntimePolicy:
     io_threads: int = 4
     placement: PlacementPolicy = "spaced"
 
+    # Optional Head-Parallel Multi-GPU MoE controls (strictly empty/False in LEGACY_POLICY & single-GPU)
+    moe_devices: tuple[str, ...] = ()
+    head_parallel_moe: bool = False
+
 
 LEGACY_POLICY = Magi2RuntimePolicy()
+
+
+@dataclass(frozen=True)
+class HeadShardPlan:
+    """Balanced contiguous partition of `H` independent MoE routing heads across `G` execution devices."""
+
+    devices: tuple[torch.device, ...]
+    head_indices_per_device: tuple[tuple[int, ...], ...]
+    head_to_device_idx: tuple[int, ...]
+    num_heads: int
+
+    @property
+    def num_shards(self) -> int:
+        return len(self.devices)
+
+    @property
+    def is_multi_shard(self) -> bool:
+        return len(self.devices) > 1
+
+
+def _canonicalize_policy_device(dev_spec: torch.device | str) -> torch.device:
+    if isinstance(dev_spec, str):
+        s = dev_spec.strip().lower()
+        if s.isdigit():
+            dev = torch.device("cuda", int(s))
+        else:
+            dev = torch.device(s)
+    else:
+        dev = torch.device(dev_spec)
+    if dev.type == "cuda" and dev.index is None:
+        idx = torch.cuda.current_device() if torch.cuda.is_available() else 0
+        dev = torch.device("cuda", idx)
+    return dev
+
+
+def parse_moe_devices(
+    moe_devices: Optional[str | Sequence[torch.device | str]],
+    primary_device: torch.device | str,
+    *,
+    performance_mode: PerformanceMode = "auto",
+    max_devices: Optional[int] = None,
+    _cuda_device_count: Optional[int] = None,
+) -> tuple[torch.device, ...]:
+    """Parse optional `moe_devices` into an ordered tuple of execution devices for Head-Parallel MoE.
+
+    - `None` / `""` / `"single"` -> `(primary_device,)` (100% single-GPU legacy-compatible default).
+    - `"auto"` -> all visible CUDA GPUs (`primary_device` first) when >= 2 GPUs exist and not in `legacy` mode.
+    - CSV string (`"0,1"`, `"cuda:0,cuda:1"`) or sequence -> explicit validated devices.
+    """
+    primary = _canonicalize_policy_device(primary_device)
+    cuda_cnt = (
+        int(_cuda_device_count)
+        if _cuda_device_count is not None
+        else (int(torch.cuda.device_count()) if torch.cuda.is_available() else 0)
+    )
+
+    if moe_devices is None:
+        return (primary,)
+
+    raw_items: list[torch.device | str]
+    if isinstance(moe_devices, str):
+        s = moe_devices.strip()
+        if not s or s.lower() in ("single", "none", "off", "false"):
+            return (primary,)
+        if s.lower() == "auto":
+            if performance_mode == "legacy" or primary.type != "cuda" or cuda_cnt < 2:
+                return (primary,)
+            ordered = [primary] + [
+                torch.device("cuda", i) for i in range(cuda_cnt) if i != primary.index
+            ]
+            if max_devices is not None and max_devices > 0:
+                ordered = ordered[: int(max_devices)]
+            return tuple(ordered)
+        raw_items = [tok.strip() for tok in s.split(",") if tok.strip()]
+    else:
+        raw_items = list(moe_devices)
+
+    if not raw_items:
+        return (primary,)
+
+    parsed: list[torch.device] = []
+    seen_cuda: set[int] = set()
+    for item in raw_items:
+        d = _canonicalize_policy_device(item)
+        if d.type == "cuda":
+            idx = int(d.index if d.index is not None else 0)
+            if idx < 0 or idx >= cuda_cnt:
+                raise ValueError(
+                    f"Requested CUDA device {d} in moe_devices={moe_devices!r}, "
+                    f"but only {cuda_cnt} CUDA device(s) are visible"
+                )
+            if idx in seen_cuda:
+                continue
+            seen_cuda.add(idx)
+            parsed.append(torch.device("cuda", idx))
+        else:
+            parsed.append(d)
+
+    if not parsed:
+        return (primary,)
+    if max_devices is not None and max_devices > 0:
+        parsed = parsed[: int(max_devices)]
+    return tuple(parsed)
+
+
+def plan_head_shards(
+    num_heads: int,
+    devices: Sequence[torch.device | str],
+    *,
+    device_weights: Optional[Sequence[float]] = None,
+) -> HeadShardPlan:
+    """Partition `num_heads` independent MoE heads contiguously across `devices`.
+
+    Defaults to equal compute balance (`device_weights=None`). When positive `device_weights` are
+    supplied (e.g. heterogeneous GPU capacities), allocates heads proportionally via largest-remainder
+    apportionment while guaranteeing at least 1 head per active device.
+    """
+    h_cnt = int(num_heads)
+    if h_cnt <= 0:
+        raise ValueError(f"num_heads must be positive, got {h_cnt}")
+    dev_list = [_canonicalize_policy_device(d) for d in devices]
+    if not dev_list:
+        raise ValueError("plan_head_shards requires at least one device")
+
+    # Never allocate empty shards if more devices than heads are passed.
+    active_devs = tuple(dev_list[: min(h_cnt, len(dev_list))])
+    g = len(active_devs)
+
+    if device_weights is not None:
+        raw_w = [float(w) for w in list(device_weights)[:g]]
+        if len(raw_w) != g or any((not math.isfinite(w)) or w <= 0.0 for w in raw_w):
+            raise ValueError(f"device_weights must contain {g} finite positive floats, got {device_weights!r}")
+        w_sum = sum(raw_w)
+        quotas = [h_cnt * (w / w_sum) for w in raw_w]
+        counts = [int(math.floor(q)) for q in quotas]
+        rem_total = h_cnt - sum(counts)
+        order = sorted(range(g), key=lambda i: (quotas[i] - counts[i], raw_w[i]), reverse=True)
+        for i in order[:rem_total]:
+            counts[i] += 1
+        # Guarantee >= 1 head per active device by borrowing from the largest shard(s).
+        for i in range(g):
+            if counts[i] == 0:
+                donor = max(range(g), key=lambda j: (counts[j], raw_w[j]))
+                counts[donor] -= 1
+                counts[i] += 1
+    else:
+        base = h_cnt // g
+        rem = h_cnt % g
+        counts = [base + (1 if i < rem else 0) for i in range(g)]
+
+    shards: list[tuple[int, ...]] = []
+    head_to_dev = [0] * h_cnt
+    cursor = 0
+    for shard_idx, sz in enumerate(counts):
+        ids = tuple(range(cursor, cursor + sz))
+        shards.append(ids)
+        for h in ids:
+            head_to_dev[h] = shard_idx
+        cursor += sz
+
+    assert cursor == h_cnt
+    return HeadShardPlan(
+        devices=active_devs,
+        head_indices_per_device=tuple(shards),
+        head_to_device_idx=tuple(head_to_dev),
+        num_heads=h_cnt,
+    )
+
+
+def resolve_multi_gpu_cache_budgets(
+    *,
+    plan: HeadShardPlan,
+    primary_device: torch.device,
+    primary_policy: Magi2RuntimePolicy,
+    config: Magi2Config,
+    per_layer_moe_bytes: int,
+    gpu_cache_gb: float = -1.0,
+    moe_workspace_gb: float = 0.0,
+    _device_mem_info: Optional[Mapping[int, tuple[int, int]]] = None,
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[Optional[int], ...], int]:
+    """Compute per-shard `(cache_budgets, reserve_bytes, workspace_bytes, aggregate_complete_layer_budget)`.
+
+    - Primary GPU uses `primary_policy` (already deducted core weights, full activations, and attention).
+    - Secondary worker GPUs ONLY host their MoE head shard + 2-slot decode working set + MoE workspace,
+      naturally unlocking substantially larger packed head cache capacity than the primary GPU!
+    - `aggregate_complete_layer_budget` is the maximum total packed layer bytes whose per-shard splits
+      fit simultaneously across ALL shards (`min_g(budget_g * H / len(shard_g))`).
+    """
+    primary = _canonicalize_policy_device(primary_device)
+    g = plan.num_shards
+    h_total = max(1, int(plan.num_heads))
+    per_head_packed = int(per_layer_moe_bytes) // h_total if per_layer_moe_bytes > 0 else 0
+    if config.moe.enabled and per_layer_moe_bytes > 0:
+        per_head_w13 = int(config.moe.num_experts) * (
+            2 * int(config.moe.expert_intermediate_size) * int(config.moe_d_head)
+        )
+        per_head_w2 = int(config.moe.num_experts) * (
+            int(config.moe_d_head) * int(config.moe.expert_intermediate_size)
+        )
+        worker_moe_working = (per_head_packed + per_head_w13 + per_head_w2) + (per_head_packed + per_head_w13)
+    else:
+        worker_moe_working = 0
+
+    budgets: list[int] = []
+    reserves: list[int] = []
+    workspaces: list[Optional[int]] = []
+
+    for shard_idx, dev in enumerate(plan.devices):
+        shard_heads = len(plan.head_indices_per_device[shard_idx])
+        frac = float(shard_heads) / float(h_total)
+        if dev == primary:
+            budgets.append(int(primary_policy.gpu_cache_bytes))
+            reserves.append(int(primary_policy.reserve_vram_bytes))
+            workspaces.append(primary_policy.workspace_bytes)
+            continue
+
+        if dev.type != "cuda":
+            budgets.append(0)
+            reserves.append(0)
+            workspaces.append(None)
+            continue
+
+        dev_idx = int(dev.index if dev.index is not None else 0)
+        free_b: Optional[int] = None
+        total_b: Optional[int] = None
+        if _device_mem_info is not None and dev_idx in _device_mem_info:
+            free_b, total_b = _device_mem_info[dev_idx]
+        else:
+            try:
+                qf, qt = torch.cuda.mem_get_info(dev)
+                free_b, total_b = int(qf), int(qt)
+            except RuntimeError:
+                free_b, total_b = None, None
+
+        if total_b is None or free_b is None or total_b < 8 * GiB:
+            budgets.append(0)
+            reserves.append(int(1.0 * GiB))
+            workspaces.append(None)
+            continue
+
+        res_g = _recommended_vram_reserve(int(total_b))
+        # Worker GPU has NO core weights, NO attention KV, and NO full 4-stream hidden state!
+        worker_act_io = int(512 * MiB)
+        discretionary = max(0, int(free_b) - worker_moe_working - worker_act_io - res_g)
+        auto_ws_cap = _recommended_workspace_cap(int(total_b))
+        if moe_workspace_gb > 0.0:
+            ws_g: Optional[int] = min(int(moe_workspace_gb * GiB), max(256 * MiB, discretionary // 2))
+        else:
+            ws_g = min(auto_ws_cap, max(256 * MiB, discretionary // 3)) if discretionary >= 2 * GiB else None
+        ws_res = int(ws_g) if ws_g is not None else (256 * MiB)
+        safe_cache = max(0, discretionary - ws_res)
+        min_shard_layer = int(math.ceil(per_layer_moe_bytes * frac)) if per_layer_moe_bytes > 0 else 0
+
+        if not (config.moe.enabled and per_layer_moe_bytes > 0) or gpu_cache_gb == 0.0:
+            b_g = 0
+        elif gpu_cache_gb > 0.0:
+            # Explicit gpu_cache_gb is total across GPUs -> scale proportionally per shard
+            b_g = min(int(gpu_cache_gb * GiB * frac), safe_cache)
+        else:
+            b_g = safe_cache if safe_cache >= min_shard_layer else 0
+
+        budgets.append(int(b_g))
+        reserves.append(int(res_g))
+        workspaces.append(ws_g)
+
+    # Complete-layer aggregate capacity is bottlenecked by the tightest shard's proportional budget!
+    agg_limits: list[int] = []
+    for shard_idx in range(g):
+        shard_heads = len(plan.head_indices_per_device[shard_idx])
+        if shard_heads <= 0:
+            continue
+        agg_limits.append(int((budgets[shard_idx] * h_total) // shard_heads))
+    aggregate_budget = min(agg_limits) if agg_limits else 0
+    return tuple(budgets), tuple(reserves), tuple(workspaces), int(aggregate_budget)
 
 
 @dataclass(frozen=True)

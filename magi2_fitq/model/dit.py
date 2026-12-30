@@ -798,6 +798,7 @@ class Magi2Transformer(nn.Module):
         self._core_streamer: Optional[Any] = None
         self._gpu_cache: Optional[Any] = None
         self._runtime_policy: Optional[Any] = None
+        self._head_parallel_executor: Optional[Any] = None
         self._streamed_core_layers: set[int] = set()
         self._offload_config: dict[str, int] = {
             "adapter_chunk_rows": 1024,
@@ -1008,6 +1009,15 @@ class Magi2Transformer(nn.Module):
         if self._core_streamer is not None:
             self._core_streamer.attach_runtime_policy(policy)
 
+    def attach_head_parallel_executor(self, executor: Optional[Any]) -> None:
+        """Bind an optional single-process multi-GPU `HeadParallelMoEExecutor` to all MoE layers."""
+        self._head_parallel_executor = executor
+        for layer in self.block.layers:
+            if layer.is_moe:
+                layer.mlp.moe_mlp.attach_head_parallel_executor(executor)
+        if self._core_streamer is not None:
+            self._core_streamer.attach_head_parallel_executor(executor)
+
     def _reevaluate_gpu_cache_for_sequence(self, seq_tokens: int) -> None:
         """Shrink GPU MoE cache proactively if an unusually high-res sequence needs extra activation VRAM."""
         cache = self._gpu_cache
@@ -1031,8 +1041,11 @@ class Magi2Transformer(nn.Module):
         needed_now = act_need + ws_need + reserve
         if eff_free < needed_now:
             deficit = needed_now - eff_free
-            new_cap = max(0, cache.used_bytes - deficit)
-            evicted = cache.reevaluate_budget(new_cap)
+            if hasattr(cache, "free_primary_vram"):
+                evicted = cache.free_primary_vram(deficit)
+            else:
+                new_cap = max(0, cache.used_bytes - deficit)
+                evicted = cache.reevaluate_budget(new_cap)
             if evicted > 0:
                 for layer in self.block.layers:
                     if layer.is_moe and layer.mlp.moe_mlp._layer_streamer is not None:

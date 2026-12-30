@@ -210,6 +210,14 @@ class MAGI2ModelLoader:
                         "tooltip": "Tiered GPU/RAM/SSD layer placement ('spaced' spreads SSD layers evenly to maximize async prefetch overlap).",
                     },
                 ),
+                "moe_devices": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": "Optional single-process Head-Parallel Multi-GPU MoE devices ('' = single GPU, 'auto' = all CUDA GPUs on non-legacy, or comma-separated e.g. '0,1' / 'cuda:0,cuda:1,cuda:2,cuda:3').",
+                    },
+                ),
             },
         }
 
@@ -239,6 +247,7 @@ class MAGI2ModelLoader:
         gemm_autotune: str = "auto",
         io_threads: int = 0,
         cache_placement: str = "spaced",
+        moe_devices: str = "",
     ) -> tuple[Magi2ModelHandle]:
         set_attention_backend(attention_backend)  # type: ignore[arg-type]
         get_fitq_interop().ensure_comfy_bridge_installed()
@@ -263,6 +272,7 @@ class MAGI2ModelLoader:
             gemm_autotune=gemm_autotune,  # type: ignore[arg-type]
             io_threads=None if int(io_threads) <= 0 else int(io_threads),
             placement=cache_placement,  # type: ignore[arg-type]
+            moe_devices=moe_devices.strip() or None,
         )
         return (handle,)
 

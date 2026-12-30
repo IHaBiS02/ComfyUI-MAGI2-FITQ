@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from contextlib import contextmanager
 import hashlib
 import json
@@ -12,7 +12,7 @@ import math
 import os
 from pathlib import Path
 import stat
-from typing import Any, Iterator, Literal, Optional
+from typing import Any, Iterator, Literal, Optional, Sequence
 import weakref
 
 from safetensors import safe_open
@@ -22,20 +22,25 @@ from torch import nn
 
 from ..config import Magi2Config, config_from_dict, load_config_from_dir
 from ..fitq_interop import FitqInterop, get_fitq_interop
+from ..kernels.head_parallel_moe import HeadParallelMoEExecutor
 from ..model.dit import Magi2Transformer, estimate_activation_vram_bytes
 from ..model.mhc import GroupedLinear
 from ..model.rope import freq_bands
 from ..runtime_policy import (
     LEGACY_POLICY,
     AutotuneMode,
+    HeadShardPlan,
     Magi2RuntimePolicy,
     PerformanceMode,
     PlacementPolicy,
+    parse_moe_devices,
+    plan_head_shards,
     plan_tiered_moe_placement,
+    resolve_multi_gpu_cache_budgets,
     resolve_runtime_policy,
 )
 from .core_streamer import CheckpointResources, Magi2CoreLayerStreamer
-from .gpu_head_cache import StaticGPULayerCache
+from .gpu_head_cache import MultiGPUHeadCache, StaticGPULayerCache
 from .format import (
     CORE_SHARD_NAME,
     FORMAT_VERSION,
@@ -705,7 +710,9 @@ class Magi2ModelHandle:
     activation_offload: str = "none"
     core_streaming: str = "resident"
     core_streamer: Optional[Magi2CoreLayerStreamer] = None
-    gpu_cache: Optional[StaticGPULayerCache] = None
+    gpu_cache: Optional[StaticGPULayerCache | MultiGPUHeadCache] = None
+    head_parallel_executor: Optional[HeadParallelMoEExecutor] = None
+    moe_devices: tuple[str, ...] = ()
     resources: Optional[CheckpointResources] = field(default=None, repr=False)
     runtime_policy: Magi2RuntimePolicy = field(default=LEGACY_POLICY)
     lora_stack: Optional[Magi2LoRAStack] = field(default=None, repr=False)
@@ -753,6 +760,8 @@ class Magi2ModelHandle:
             core_streaming=self.core_streaming,
             core_streamer=self.core_streamer,
             gpu_cache=self.gpu_cache,
+            head_parallel_executor=self.head_parallel_executor,
+            moe_devices=self.moe_devices,
             resources=self.resources,
             runtime_policy=self.runtime_policy,
             lora_stack=None if (combined is None or combined.is_empty) else combined,
@@ -768,6 +777,8 @@ class Magi2ModelHandle:
         if self.resources is not None:
             self.resources.close()
             return
+        if self.head_parallel_executor is not None:
+            self.head_parallel_executor.close()
         if self.gpu_cache is not None:
             self.gpu_cache.close()
         if self.core_streamer is not None:
@@ -951,6 +962,7 @@ def load_magi2_fitq2_checkpoint(
     pinned_pool_mb: int = -1,
     io_threads: Optional[int] = None,
     placement: PlacementPolicy = "spaced",
+    moe_devices: Optional[str | Sequence[torch.device | str]] = None,
 ) -> Magi2ModelHandle:
     """Load a MAGI-2 FITQ 2.0 checkpoint from EITHER a layer-sharded directory OR a unified single `.safetensors` file.
 
@@ -1504,13 +1516,57 @@ def load_magi2_fitq2_checkpoint(
             placement=placement,
             core_already_allocated=True,
         )
+        parsed_moe_devs = parse_moe_devices(
+            moe_devices,
+            dev,
+            performance_mode=performance_mode,
+            max_devices=int(config.moe.num_heads) if config.moe.enabled else 1,
+        )
+        hp_executor: Optional[HeadParallelMoEExecutor] = None
+        head_shard_plan: Optional[HeadShardPlan] = None
+        multi_shard_budgets: tuple[int, ...] = ()
+        multi_shard_reserves: tuple[int, ...] = ()
+        effective_gpu_cache_budget = runtime_policy.gpu_cache_bytes
+
+        if len(parsed_moe_devs) >= 2 and config.moe.enabled and config.moe.moe_layers:
+            head_shard_plan = plan_head_shards(config.moe.num_heads, parsed_moe_devs)
+            if head_shard_plan.is_multi_shard:
+                (
+                    multi_shard_budgets,
+                    multi_shard_reserves,
+                    worker_workspaces,
+                    agg_gpu_budget,
+                ) = resolve_multi_gpu_cache_budgets(
+                    plan=head_shard_plan,
+                    primary_device=dev,
+                    primary_policy=runtime_policy,
+                    config=config,
+                    per_layer_moe_bytes=per_layer_moe_bytes,
+                    gpu_cache_gb=gpu_cache_gb,
+                    moe_workspace_gb=moe_workspace_gb,
+                )
+                effective_gpu_cache_budget = agg_gpu_budget
+                hp_executor = HeadParallelMoEExecutor(
+                    head_shard_plan,
+                    primary_device=dev,
+                    worker_workspace_bytes=worker_workspaces,
+                    interop=interop,
+                )
+                resources.attach_head_parallel_executor(hp_executor)
+                model.attach_head_parallel_executor(hp_executor)
+                runtime_policy = replace(
+                    runtime_policy,
+                    gpu_cache_bytes=agg_gpu_budget if runtime_policy.high_vram else 0,
+                    moe_devices=tuple(str(d) for d in head_shard_plan.devices),
+                    head_parallel_moe=True,
+                )
         model.attach_runtime_policy(runtime_policy)
 
-        gpu_cache_obj: Optional[StaticGPULayerCache] = None
+        gpu_cache_obj: Optional[StaticGPULayerCache | MultiGPUHeadCache] = None
         gpu_planned_layers: tuple[int, ...] = ()
         if (
             runtime_policy.high_vram
-            and runtime_policy.gpu_cache_bytes > 0
+            and effective_gpu_cache_budget > 0
             and config.moe.enabled
             and config.moe.moe_layers
             and dev.type == "cuda"
@@ -1526,18 +1582,27 @@ def load_magi2_fitq2_checkpoint(
             tiered_plan = plan_tiered_moe_placement(
                 tuple(int(l) for l in config.moe.moe_layers),
                 moe_size_map,
-                gpu_budget_bytes=runtime_policy.gpu_cache_bytes,
+                gpu_budget_bytes=effective_gpu_cache_budget,
                 ram_budget_bytes=runtime_policy.ram_cache_bytes,
                 placement=runtime_policy.placement,
             )
             if tiered_plan.gpu_layers:
                 gpu_planned_layers = tiered_plan.gpu_layers
-                gpu_cache_obj = StaticGPULayerCache(
-                    device=dev,
-                    budget_bytes=runtime_policy.gpu_cache_bytes,
-                    planned_layers=gpu_planned_layers,
-                    reserve_vram_bytes=runtime_policy.reserve_vram_bytes,
-                )
+                if head_shard_plan is not None and head_shard_plan.is_multi_shard:
+                    gpu_cache_obj = MultiGPUHeadCache(
+                        head_shard_plan,
+                        primary_device=dev,
+                        shard_budgets_bytes=multi_shard_budgets,
+                        shard_reserves_bytes=multi_shard_reserves,
+                        planned_layers=gpu_planned_layers,
+                    )
+                else:
+                    gpu_cache_obj = StaticGPULayerCache(
+                        device=dev,
+                        budget_bytes=runtime_policy.gpu_cache_bytes,
+                        planned_layers=gpu_planned_layers,
+                        reserve_vram_bytes=runtime_policy.reserve_vram_bytes,
+                    )
                 resources.attach_gpu_cache(gpu_cache_obj)
                 model.attach_gpu_cache(gpu_cache_obj)
 
@@ -1616,6 +1681,8 @@ def load_magi2_fitq2_checkpoint(
             core_streaming=actual_core_streaming,
             core_streamer=core_streamer_obj,
             gpu_cache=gpu_cache_obj,
+            head_parallel_executor=hp_executor,
+            moe_devices=tuple(str(d) for d in parsed_moe_devs),
             resources=resources,
             runtime_policy=runtime_policy,
         )

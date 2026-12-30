@@ -36,7 +36,7 @@ def _close_checkpoint_resources(
     if state.get("closed"):
         return
     state["closed"] = True
-    for streamer_key in ("gpu_cache", "core_streamer", "moe_streamer"):
+    for streamer_key in ("head_parallel_executor", "gpu_cache", "core_streamer", "moe_streamer"):
         st_obj = state.get(streamer_key)
         state[streamer_key] = None
         if st_obj is not None:
@@ -89,6 +89,7 @@ class CheckpointResources:
             "core_streamer": None,
             "moe_streamer": None,
             "gpu_cache": None,
+            "head_parallel_executor": None,
         }
         self._finalizer = weakref.finalize(self, _close_checkpoint_resources, self._state)
 
@@ -103,6 +104,10 @@ class CheckpointResources:
     def attach_gpu_cache(self, gpu_cache: Optional[Any]) -> None:
         with self._lock:
             self._state["gpu_cache"] = gpu_cache
+
+    def attach_head_parallel_executor(self, executor: Optional[Any]) -> None:
+        with self._lock:
+            self._state["head_parallel_executor"] = executor
 
     def release_core_fd_if_unused(self) -> None:
         """Close `core_fd` once resident core loading finishes (unless shared with active streamed MoE fds)."""
@@ -200,6 +205,7 @@ class Magi2CoreLayerStreamer:
         self._moe_streamer: Optional[Any] = None
         self._gpu_cache: Optional[Any] = None
         self._runtime_policy: Optional[Any] = None
+        self._head_parallel_executor: Optional[Any] = None
         self._executor: Optional[ThreadPoolExecutor] = None
         self._prefetch_layer: Optional[int] = None
         self._prefetch_future: Optional[Future[Magi2TransformerLayer]] = None
@@ -375,6 +381,9 @@ class Magi2CoreLayerStreamer:
     def attach_runtime_policy(self, policy: Optional[Any]) -> None:
         self._runtime_policy = policy
 
+    def attach_head_parallel_executor(self, executor: Optional[Any]) -> None:
+        self._head_parallel_executor = executor
+
     def read_non_layer_tensor(self, key: str) -> torch.Tensor:
         with self._acquire_lock:
             if self._closing or self._closed:
@@ -549,6 +558,8 @@ class Magi2CoreLayerStreamer:
                         layer.mlp.moe_mlp.attach_gpu_cache(self._gpu_cache)
                     if self._runtime_policy is not None:
                         layer.mlp.moe_mlp.attach_runtime_policy(self._runtime_policy)
+                    if self._head_parallel_executor is not None:
+                        layer.mlp.moe_mlp.attach_head_parallel_executor(self._head_parallel_executor)
 
                 next_l = self._next_map.get(li)
                 if next_l is not None:

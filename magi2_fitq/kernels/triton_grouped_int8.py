@@ -50,6 +50,7 @@ HIGH_VRAM_FUSED_SWIGLU_CONFIGS: tuple[TileConfig, ...] = (
 )
 
 _AUTOTUNE_LOCK = threading.Lock()
+_AUTOTUNE_TUNE_LOCK = threading.Lock()
 _AUTOTUNE_CACHE: dict[str, TileConfig] = {}
 _AUTOTUNE_CACHE_LOADED: bool = False
 _AUTOTUNE_STATS: dict[str, int] = {"tune_runs": 0, "cache_hits": 0, "candidates_tested": 0, "fallbacks": 0}
@@ -96,7 +97,7 @@ def _save_autotune_cache_locked() -> None:
     for p in (_autotune_cache_path(), Path("/tmp/magi2_fitq_triton_autotune_v1.json")):
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = p.with_suffix(f".tmp.{os.getpid()}")
+            tmp = p.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
             tmp.write_text(payload, encoding="utf-8")
             os.replace(tmp, p)
             return
@@ -195,58 +196,69 @@ def _select_or_autotune_tile_config(
             _AUTOTUNE_STATS["cache_hits"] += 1
             return cached, None
 
-    # Benchmark baseline `legacy_cfg` FIRST so we have exact reference output & latency floor!
-    with torch.cuda.device(device):
-        def _measure(cfg: TileConfig) -> tuple[float, torch.Tensor]:
-            out_w = run_fn(cfg)
-            torch.cuda.synchronize(device)
-            times: list[float] = []
-            for _ in range(3):
-                ev0 = torch.cuda.Event(enable_timing=True)
-                ev1 = torch.cuda.Event(enable_timing=True)
-                ev0.record()
-                _ = run_fn(cfg)
-                ev1.record()
-                torch.cuda.synchronize(device)
-                times.append(float(ev0.elapsed_time(ev1)))
-            times.sort()
-            return times[len(times) // 2], out_w
+    # Serialize one-time tuning per process so concurrent multi-GPU worker threads never
+    # duplicate JIT compilation or race writing the same autotune key.
+    with _AUTOTUNE_TUNE_LOCK:
+        with _AUTOTUNE_LOCK:
+            cached = _AUTOTUNE_CACHE.get(key)
+            if cached is not None:
+                _AUTOTUNE_STATS["cache_hits"] += 1
+                return cached, None
 
-        best_cfg = legacy_cfg
-        try:
-            base_ms, ref_out = _measure(legacy_cfg)
-        except Exception as exc:
-            with _AUTOTUNE_LOCK:
-                _AUTOTUNE_STATS["fallbacks"] += 1
-            logging.warning("Triton autotune baseline failed for %s (%s); keeping legacy config", proj_kind, exc)
-            return legacy_cfg, None
+        # Benchmark baseline `legacy_cfg` FIRST so we have exact reference output & latency floor!
+        with torch.cuda.device(device):
+            def _measure(cfg: TileConfig) -> tuple[float, torch.Tensor]:
+                out_w = run_fn(cfg)
+                ev_w = torch.cuda.Event()
+                ev_w.record()
+                ev_w.synchronize()
+                times: list[float] = []
+                for _ in range(3):
+                    ev0 = torch.cuda.Event(enable_timing=True)
+                    ev1 = torch.cuda.Event(enable_timing=True)
+                    ev0.record()
+                    _ = run_fn(cfg)
+                    ev1.record()
+                    ev1.synchronize()
+                    times.append(float(ev0.elapsed_time(ev1)))
+                times.sort()
+                return times[len(times) // 2], out_w
 
-        best_ms = base_ms
-        ref_f32 = ref_out.float()
-        tested = 1
-        for cand in candidates:
-            if cand == legacy_cfg:
-                continue
-            tested += 1
+            best_cfg = legacy_cfg
             try:
-                cand_ms, cand_out = _measure(cand)
-                if not bool(torch.isfinite(cand_out).all()):
-                    continue
-                if not torch.allclose(cand_out.float(), ref_f32, atol=5e-2, rtol=5e-2):
-                    continue
-                # Require >=2% measured improvement over current best before replacing legacy
-                if cand_ms < best_ms * 0.98:
-                    best_ms = cand_ms
-                    best_cfg = cand
-            except Exception:
-                continue
+                base_ms, ref_out = _measure(legacy_cfg)
+            except Exception as exc:
+                with _AUTOTUNE_LOCK:
+                    _AUTOTUNE_STATS["fallbacks"] += 1
+                logging.warning("Triton autotune baseline failed for %s (%s); keeping legacy config", proj_kind, exc)
+                return legacy_cfg, None
 
-    with _AUTOTUNE_LOCK:
-        _AUTOTUNE_CACHE[key] = best_cfg
-        _AUTOTUNE_STATS["tune_runs"] += 1
-        _AUTOTUNE_STATS["candidates_tested"] += tested
-        _save_autotune_cache_locked()
-    return best_cfg, ref_out
+            best_ms = base_ms
+            ref_f32 = ref_out.float()
+            tested = 1
+            for cand in candidates:
+                if cand == legacy_cfg:
+                    continue
+                tested += 1
+                try:
+                    cand_ms, cand_out = _measure(cand)
+                    if not bool(torch.isfinite(cand_out).all()):
+                        continue
+                    if not torch.allclose(cand_out.float(), ref_f32, atol=5e-2, rtol=5e-2):
+                        continue
+                    # Require >=2% measured improvement over current best before replacing legacy
+                    if cand_ms < best_ms * 0.98:
+                        best_ms = cand_ms
+                        best_cfg = cand
+                except Exception:
+                    continue
+
+        with _AUTOTUNE_LOCK:
+            _AUTOTUNE_CACHE[key] = best_cfg
+            _AUTOTUNE_STATS["tune_runs"] += 1
+            _AUTOTUNE_STATS["candidates_tested"] += tested
+            _save_autotune_cache_locked()
+        return best_cfg, ref_out
 
 
 def route_head_tokens(

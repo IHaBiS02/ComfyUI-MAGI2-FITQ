@@ -761,12 +761,13 @@ class FITQMHLMoEBank:
                 ev_in.record(compute_stream)
                 dec_stream.wait_event(ev_in)
 
+                dev_tag = exec_device.index if exec_device.index is not None else torch.cuda.current_device()
                 xh_pins = [
-                    _get_pinned_view(f"moe_xh_{slot}", (s_len, d_head), x_heads_cpu.dtype)
+                    _get_pinned_view(f"moe_xh_dev{dev_tag}_{slot}", (s_len, d_head), x_heads_cpu.dtype)
                     for slot in range(2)
                 ]
                 yh_pins = [
-                    _get_pinned_view(f"moe_yh_{slot}", (s_len, d_head), x_heads_cpu.dtype)
+                    _get_pinned_view(f"moe_yh_dev{dev_tag}_{slot}", (s_len, d_head), x_heads_cpu.dtype)
                     for slot in range(2)
                 ]
                 use_async_d2h = yh_pins[0] is not None and yh_pins[1] is not None
