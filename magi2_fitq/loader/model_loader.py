@@ -651,11 +651,32 @@ def _resolve_constrained_plan(
         else:
             actual_core_streaming = "resident"
 
+    req_slots = max(1, min(2, int(head_buffer_slots)))
     if actual_act_offload == "cpu":
-        actual_head_slots = 1
-        actual_prefetch = False
+        # Allow VRAM-guarded 2-slot async MoE head double-buffering when free VRAM comfortably fits active + staged head.
+        if req_slots >= 2 and config.moe.enabled and per_layer_moe_bytes > 0 and free_vram is not None:
+            per_head_packed = int(per_layer_moe_bytes) // max(1, int(config.moe.num_heads))
+            per_head_w13_dec = int(config.moe.num_experts) * (2 * int(config.moe.expert_intermediate_size) * int(config.moe_d_head))
+            per_head_w2_dec = int(config.moe.num_experts) * (int(config.moe_d_head) * int(config.moe.expert_intermediate_size))
+            vram_2slot_est = (
+                (per_head_packed + per_head_w13_dec + per_head_w2_dec + (256 << 20))
+                + (per_head_packed + per_head_w13_dec)
+                + (512 << 20)
+            )
+            actual_head_slots = 2 if int(free_vram) >= vram_2slot_est else 1
+        else:
+            actual_head_slots = 1
+
+        # Allow next-MoE-layer background prefetch when host RAM comfortably fits 2 MoE layers + core + CPU activations.
+        if prefetch_next is False or not (config.moe.enabled and per_layer_moe_bytes > 0):
+            actual_prefetch = False
+        else:
+            avail_ram_pref = _avail_ram_bytes if _avail_ram_bytes is not None else _available_host_ram_bytes()
+            core_ram_est = int(core_bytes) if actual_core_streaming == "resident" else (2 * layer_core_est)
+            prefetch_ram_needed = core_ram_est + 2 * int(per_layer_moe_bytes) + (3 << 30)
+            actual_prefetch = avail_ram_pref is not None and int(avail_ram_pref) >= prefetch_ram_needed
     else:
-        actual_head_slots = max(1, min(2, int(head_buffer_slots)))
+        actual_head_slots = req_slots
         actual_prefetch = True if prefetch_next is None else bool(prefetch_next)
 
     return actual_core_offload, actual_act_offload, actual_core_streaming, actual_head_slots, actual_prefetch
@@ -1242,6 +1263,11 @@ def load_magi2_fitq2_checkpoint(
         if actual_core_streaming == "nvme_streaming":
             if active_core_fd is None:
                 raise RuntimeError("core_streaming='nvme_streaming' requires a pinned core file descriptor")
+            avail_ram_core = _available_host_ram_bytes()
+            layer_core_est_bytes = max(int(core_bytes) // max(1, int(config.num_layers)), 0)
+            core_prefetch_ok = avail_ram_core is None or int(avail_ram_core) >= (
+                2 * layer_core_est_bytes + (2 << 30)
+            )
             core_streamer_obj = Magi2CoreLayerStreamer(
                 active_core_fd,
                 config,
@@ -1250,6 +1276,7 @@ def load_magi2_fitq2_checkpoint(
                 strict=strict,
                 verify_layer_digests=bool(verify_hashes),
                 ignore_moe_head_keys=is_single_file,
+                prefetch_next=core_prefetch_ok,
                 interop=interop,
             )
             resources.attach_core_streamer(core_streamer_obj)

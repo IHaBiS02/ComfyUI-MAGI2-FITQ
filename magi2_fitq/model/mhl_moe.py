@@ -723,7 +723,7 @@ class Magi2MoELayer(nn.Module):
                     r1 = min(r0 + shared_chunk_rows, rows)
                     xb = x_moe_cpu[r0:r1].to(device=exec_device)
                     routed_b = self.merge_linear(xb).to("cpu")
-                    mlp_out_cpu[r0:r1].copy_(routed_b + mlp_out_cpu[r0:r1])
+                    mlp_out_cpu[r0:r1].add_(routed_b)
                     del xb, routed_b
             finally:
                 if mg_orig is not None and mg_orig != exec_device:

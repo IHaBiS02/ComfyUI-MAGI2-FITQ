@@ -452,10 +452,11 @@ class Magi2TransformerLayer(nn.Module):
         ctx: ForwardContext,
         *,
         chunk_rows: Optional[int] = None,
+        exec_device: Optional[torch.device] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.mhc_style == "flagship":
             assert self.mhc_attn is not None
-            return self.mhc_attn.pre(s, ctx, chunk_rows=chunk_rows)
+            return self.mhc_attn.pre(s, ctx, chunk_rows=chunk_rows, exec_device=exec_device)
         return preview_mhc_pre_branch(
             s,
             ctx,
@@ -472,6 +473,7 @@ class Magi2TransformerLayer(nn.Module):
             sinkhorn_iters=self._mhc_sinkhorn_iters,
             sinkhorn_eps=self._mhc_sinkhorn_eps,
             chunk_rows=chunk_rows,
+            exec_device=exec_device,
         )
 
     def mhc_pre_mlp(
@@ -480,10 +482,11 @@ class Magi2TransformerLayer(nn.Module):
         ctx: ForwardContext,
         *,
         chunk_rows: Optional[int] = None,
+        exec_device: Optional[torch.device] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.mhc_style == "flagship":
             assert self.mhc_mlp is not None
-            return self.mhc_mlp.pre(s, ctx, chunk_rows=chunk_rows)
+            return self.mhc_mlp.pre(s, ctx, chunk_rows=chunk_rows, exec_device=exec_device)
         return preview_mhc_pre_branch(
             s,
             ctx,
@@ -500,6 +503,7 @@ class Magi2TransformerLayer(nn.Module):
             sinkhorn_iters=self._mhc_sinkhorn_iters,
             sinkhorn_eps=self._mhc_sinkhorn_eps,
             chunk_rows=chunk_rows,
+            exec_device=exec_device,
         )
 
     def finish_attention_residual(
@@ -671,7 +675,9 @@ class Magi2TransformerLayer(nn.Module):
                 else preview_mhc_post_inplace_chunked
             )
 
-            h_post_a, h_res_a, inp_a = self.mhc_pre_attn(s, ctx, chunk_rows=mhc_chunk)
+            h_post_a, h_res_a, inp_a = self.mhc_pre_attn(
+                s, ctx, chunk_rows=mhc_chunk, exec_device=exec_device
+            )
             attn_out = self.attention.forward_activation_offload(
                 inp_a,
                 rope_cpu,
@@ -686,10 +692,12 @@ class Magi2TransformerLayer(nn.Module):
                 max_kv_vram_bytes=max_kv_vram_bytes,
             )
             del inp_a
-            post_inplace(s, attn_out, h_post_a, h_res_a, chunk_rows=mhc_chunk)
+            post_inplace(s, attn_out, h_post_a, h_res_a, chunk_rows=mhc_chunk, exec_device=exec_device)
             del attn_out, h_post_a, h_res_a
 
-            h_post_m, h_res_m, inp_m = self.mhc_pre_mlp(s, ctx, chunk_rows=mhc_chunk)
+            h_post_m, h_res_m, inp_m = self.mhc_pre_mlp(
+                s, ctx, chunk_rows=mhc_chunk, exec_device=exec_device
+            )
             if self.is_moe:
                 assert isinstance(self.mlp, Magi2MoELayer)
                 mlp_out = self.mlp.forward_activation_offload(
@@ -705,7 +713,7 @@ class Magi2TransformerLayer(nn.Module):
                     inp_m, ctx, exec_device, chunk_rows=dense_mlp_chunk
                 )
             del inp_m
-            post_inplace(s, mlp_out, h_post_m, h_res_m, chunk_rows=mhc_chunk)
+            post_inplace(s, mlp_out, h_post_m, h_res_m, chunk_rows=mhc_chunk, exec_device=exec_device)
             del mlp_out, h_post_m, h_res_m, s
             return hidden_cpu
 

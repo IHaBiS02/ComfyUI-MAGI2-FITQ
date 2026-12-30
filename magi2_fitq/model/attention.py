@@ -1353,7 +1353,11 @@ class Magi2Attention(nn.Module):
                         if not bool(valid_mask.any()):
                             proj_in_cpu[r0:r1].zero_()
                             continue
-                        qb = q_cpu[r0:r1].clone().to(device=exec_device)
+                        qb = (
+                            q_cpu[r0:r1].clone()
+                            if exec_device.type == "cpu"
+                            else q_cpu[r0:r1].to(device=exec_device)
+                        )
                         gb = g_cpu[r0:r1].to(device=exec_device)
                         if bool(valid_mask.all()):
                             attn_b = attention_query_block_streamed_kv(

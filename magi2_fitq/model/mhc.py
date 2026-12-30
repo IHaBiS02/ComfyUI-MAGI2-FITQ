@@ -377,30 +377,65 @@ class FlagshipHyperConnection(nn.Module):
         ctx: ForwardContext,
         *,
         chunk_rows: Optional[int] = None,
+        exec_device: Optional[torch.device] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         t, n, c = s.shape[0], self.n, s.shape[2]
         h_post = torch.empty((t, n), dtype=s.dtype, device=s.device)
         h_res = torch.empty((t, n, n), dtype=s.dtype, device=s.device)
         mixed = torch.empty((t, c), dtype=s.dtype, device=s.device)
-        bias_f = self.bias.float()
-        proj_dt = self.proj.weight.dtype
+        run_dev = s.device if exec_device is None else torch.device(exec_device)
+        move = run_dev != s.device
         step = _MHC_TOKEN_CHUNK if chunk_rows is None else max(1, int(chunk_rows))
-        for t0 in range(0, t, step):
-            t1 = min(t0 + step, t)
-            s_blk = s[t0:t1]
-            blk_sizes = _slice_modality_sizes(ctx.sizes, t0, t1) if self.proj.num_modality > 1 else [t1 - t0]
-            x = rms_norm(s_blk.flatten(1), None, [], 1e-6, torch.float32)
-            h = self.proj(x.to(proj_dt), blk_sizes).float() + bias_f
-            pre, post, res = h.split([n, n, n * n], dim=-1)
-            m = sinkhorn_knopp_from_logits(
-                res.view(t1 - t0, n, n),
-                num_iters=self.sinkhorn_iters,
-                eps=self.sinkhorn_eps,
-                use_row_softmax_init=True,
-            )
-            h_post[t0:t1] = (2.0 * torch.sigmoid(post)).to(s.dtype)
-            h_res[t0:t1] = m.to(s.dtype)
-            mixed[t0:t1] = torch.einsum("tn,tnc->tc", torch.sigmoid(pre).to(s.dtype).float(), s_blk.float()).to(s.dtype)
+
+        orig_proj_dev: Optional[torch.device] = None
+        moved_proj = False
+        bias_f: Optional[torch.Tensor] = None
+        try:
+            if move:
+                for p in list(self.proj.parameters()) + list(self.proj.buffers()):
+                    if p is not None:
+                        orig_proj_dev = p.device
+                        break
+                if orig_proj_dev is not None and orig_proj_dev != run_dev:
+                    with torch.inference_mode(False), torch.no_grad():
+                        self.proj.to(run_dev)
+                    moved_proj = True
+                bias_f = self.bias.detach().to(device=run_dev, dtype=torch.float32)
+            else:
+                bias_f = self.bias.float()
+            proj_dt = self.proj.weight.dtype
+
+            for t0 in range(0, t, step):
+                t1 = min(t0 + step, t)
+                s_blk = s[t0:t1].to(device=run_dev) if move else s[t0:t1]
+                blk_sizes = _slice_modality_sizes(ctx.sizes, t0, t1) if self.proj.num_modality > 1 else [t1 - t0]
+                x = rms_norm(s_blk.flatten(1), None, [], 1e-6, torch.float32)
+                h = self.proj(x.to(proj_dt), blk_sizes).float() + bias_f
+                del x
+                pre, post, res = h.split([n, n, n * n], dim=-1)
+                m = sinkhorn_knopp_from_logits(
+                    res.view(t1 - t0, n, n),
+                    num_iters=self.sinkhorn_iters,
+                    eps=self.sinkhorn_eps,
+                    use_row_softmax_init=True,
+                )
+                h_post_b = (2.0 * torch.sigmoid(post)).to(s.dtype)
+                h_res_b = m.to(s.dtype)
+                mixed_b = torch.einsum("tn,tnc->tc", torch.sigmoid(pre).to(s.dtype).float(), s_blk.float()).to(s.dtype)
+                if move:
+                    h_post[t0:t1].copy_(h_post_b.to(device=s.device))
+                    h_res[t0:t1].copy_(h_res_b.to(device=s.device))
+                    mixed[t0:t1].copy_(mixed_b.to(device=s.device))
+                else:
+                    h_post[t0:t1] = h_post_b
+                    h_res[t0:t1] = h_res_b
+                    mixed[t0:t1] = mixed_b
+                del s_blk, h, pre, post, res, m, h_post_b, h_res_b, mixed_b
+        finally:
+            bias_f = None
+            if moved_proj and orig_proj_dev is not None:
+                with torch.inference_mode(False), torch.no_grad():
+                    self.proj.to(orig_proj_dev)
         return h_post, h_res, mixed
 
     @staticmethod
@@ -424,15 +459,32 @@ class FlagshipHyperConnection(nn.Module):
         h_res: torch.Tensor,
         *,
         chunk_rows: int = 2048,
+        exec_device: Optional[torch.device] = None,
     ) -> torch.Tensor:
-        """Overwrite `s [T, n, c]` in-place in bounded chunks (zero duplicate full-sequence hidden buffer)."""
+        """Overwrite `s [T, n, c]` in-place in bounded chunks (optionally accelerated chunk-by-chunk on `exec_device`)."""
         t = int(s.shape[0])
+        run_dev = s.device if exec_device is None else torch.device(exec_device)
+        move = run_dev != s.device
         for t0 in range(0, t, chunk_rows):
             t1 = min(t0 + chunk_rows, t)
-            spread = torch.einsum("tn,tc->tnc", h_post[t0:t1].float(), out[t0:t1].float())
-            updated = (torch.einsum("tij,tjc->tic", h_res[t0:t1].float(), s[t0:t1].float()) + spread).to(s.dtype)
-            s[t0:t1].copy_(updated)
-            del spread, updated
+            if move:
+                s_b = s[t0:t1].to(device=run_dev)
+                hr_b = h_res[t0:t1].to(device=run_dev)
+                res_f = torch.einsum("tij,tjc->tic", hr_b.float(), s_b.float())
+                del s_b, hr_b
+                hp_b = h_post[t0:t1].to(device=run_dev)
+                out_b = out[t0:t1].to(device=run_dev)
+                res_f.add_(torch.einsum("tn,tc->tnc", hp_b.float(), out_b.float()))
+                del hp_b, out_b
+                updated = res_f.to(s.dtype)
+                del res_f
+                s[t0:t1].copy_(updated.to(device=s.device))
+                del updated
+            else:
+                spread = torch.einsum("tn,tc->tnc", h_post[t0:t1].float(), out[t0:t1].float())
+                updated = (torch.einsum("tij,tjc->tic", h_res[t0:t1].float(), s[t0:t1].float()) + spread).to(s.dtype)
+                s[t0:t1].copy_(updated)
+                del spread, updated
         return s
 
 
@@ -453,38 +505,62 @@ def preview_mhc_pre_branch(
     sinkhorn_iters: int = 20,
     sinkhorn_eps: float = 1e-12,
     chunk_rows: Optional[int] = None,
+    exec_device: Optional[torch.device] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Stateless Preview mHC pre-branch computation matching SandAI `MHCHandler` (token-chunked for low VRAM)."""
     t, n, c = s.shape[0], num_stream, s.shape[2]
     h_post = torch.empty((t, n), dtype=s.dtype, device=s.device)
     h_res = torch.empty((t, n, n), dtype=s.dtype, device=s.device)
     mixed = torch.empty((t, c), dtype=s.dtype, device=s.device)
-    phi_f = phi_fused.float()
-    a_pre_f = alpha_pre.float() * matmul_scale
-    b_pre_f = bias_pre.float().unsqueeze(0)
-    a_post_f = alpha_post.float() * matmul_scale
-    b_post_f = bias_post.float().unsqueeze(0)
-    a_res_f = alpha_res.float() * matmul_scale
-    b_res_f = bias_res.float().unsqueeze(0)
+    run_dev = s.device if exec_device is None else torch.device(exec_device)
+    move = run_dev != s.device
+    phi_f = phi_fused.detach().to(device=run_dev, dtype=torch.float32) if move else phi_fused.float()
+    a_pre_f = (alpha_pre.detach().to(device=run_dev, dtype=torch.float32) if move else alpha_pre.float()) * matmul_scale
+    b_pre_f = (bias_pre.detach().to(device=run_dev, dtype=torch.float32) if move else bias_pre.float()).unsqueeze(0)
+    a_post_f = (alpha_post.detach().to(device=run_dev, dtype=torch.float32) if move else alpha_post.float()) * matmul_scale
+    b_post_f = (bias_post.detach().to(device=run_dev, dtype=torch.float32) if move else bias_post.float()).unsqueeze(0)
+    a_res_f = (alpha_res.detach().to(device=run_dev, dtype=torch.float32) if move else alpha_res.float()) * matmul_scale
+    b_res_f = (bias_res.detach().to(device=run_dev, dtype=torch.float32) if move else bias_res.float()).unsqueeze(0)
+    norm_w = mhc_norm.weight.detach().to(device=run_dev) if move else mhc_norm.weight
     step = _MHC_TOKEN_CHUNK if chunk_rows is None else max(1, int(chunk_rows))
-    for t0 in range(0, t, step):
-        t1 = min(t0 + step, t)
-        s_blk = s[t0:t1]
-        blk_sizes = _slice_modality_sizes(ctx.sizes, t0, t1) if mhc_norm.num_modality > 1 else [t1 - t0]
-        normed = mhc_norm(s_blk.reshape(t1 - t0, -1), blk_sizes).float()
-        h_fused = torch.matmul(normed, phi_f)
-        h_pre_, h_post_, h_res_ = h_fused.split([n, n, n * n], dim=-1)
+    try:
+        for t0 in range(0, t, step):
+            t1 = min(t0 + step, t)
+            s_blk = s[t0:t1].to(device=run_dev) if move else s[t0:t1]
+            blk_sizes = _slice_modality_sizes(ctx.sizes, t0, t1) if mhc_norm.num_modality > 1 else [t1 - t0]
+            normed = rms_norm(
+                s_blk.reshape(t1 - t0, -1),
+                norm_w,
+                blk_sizes,
+                mhc_norm.eps,
+                torch.float32,
+                weight_bias=mhc_norm.weight_bias,
+            )
+            h_fused = torch.matmul(normed, phi_f)
+            del normed
+            h_pre_, h_post_, h_res_ = h_fused.split([n, n, n * n], dim=-1)
 
-        h_pre = torch.sigmoid(a_pre_f * h_pre_ + b_pre_f)
-        mixed[t0:t1] = torch.einsum("tn,tnc->tc", h_pre.to(s.dtype).float(), s_blk.float()).to(s.dtype)
-        h_post[t0:t1] = (2.0 * torch.sigmoid(a_post_f * h_post_ + b_post_f)).to(s.dtype)
-        h_res_logits = a_res_f * h_res_.view(t1 - t0, n, n) + b_res_f
-        h_res[t0:t1] = sinkhorn_knopp_from_logits(
-            h_res_logits,
-            num_iters=sinkhorn_iters,
-            eps=sinkhorn_eps,
-            use_row_softmax_init=False,
-        ).to(s.dtype)
+            h_pre = torch.sigmoid(a_pre_f * h_pre_ + b_pre_f)
+            mixed_b = torch.einsum("tn,tnc->tc", h_pre.to(s.dtype).float(), s_blk.float()).to(s.dtype)
+            h_post_b = (2.0 * torch.sigmoid(a_post_f * h_post_ + b_post_f)).to(s.dtype)
+            h_res_logits = a_res_f * h_res_.view(t1 - t0, n, n) + b_res_f
+            h_res_b = sinkhorn_knopp_from_logits(
+                h_res_logits,
+                num_iters=sinkhorn_iters,
+                eps=sinkhorn_eps,
+                use_row_softmax_init=False,
+            ).to(s.dtype)
+            if move:
+                mixed[t0:t1].copy_(mixed_b.to(device=s.device))
+                h_post[t0:t1].copy_(h_post_b.to(device=s.device))
+                h_res[t0:t1].copy_(h_res_b.to(device=s.device))
+            else:
+                mixed[t0:t1] = mixed_b
+                h_post[t0:t1] = h_post_b
+                h_res[t0:t1] = h_res_b
+            del s_blk, h_fused, h_pre_, h_post_, h_res_, h_pre, h_res_logits, mixed_b, h_post_b, h_res_b
+    finally:
+        phi_f = a_pre_f = b_pre_f = a_post_f = b_post_f = a_res_f = b_res_f = norm_w = None
     return h_post, h_res, mixed
 
 
@@ -501,8 +577,11 @@ def preview_mhc_post_inplace_chunked(
     h_res: torch.Tensor,
     *,
     chunk_rows: int = 2048,
+    exec_device: Optional[torch.device] = None,
 ) -> torch.Tensor:
-    return FlagshipHyperConnection.post_inplace_chunked(s, out, h_post, h_res, chunk_rows=chunk_rows)
+    return FlagshipHyperConnection.post_inplace_chunked(
+        s, out, h_post, h_res, chunk_rows=chunk_rows, exec_device=exec_device
+    )
 
 
 class PreviewLayerMHC(nn.Module):

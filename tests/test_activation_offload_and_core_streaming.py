@@ -704,7 +704,8 @@ class TestActivationOffloadAndCoreStreaming(unittest.TestCase):
         ref_cfg = magi2_refiner_config()
         cuda0 = torch.device("cuda:0")
 
-        # 1. 4 GB GPU + 28 GB RAM + Flagship (22 GiB core, 3.1 GiB MoE layer) -> full 4 GB / 30 GB constrained profile!
+        # 1. 4 GB GPU + 28 GB RAM + Flagship (22 GiB core, 3.1 GiB MoE layer) -> full 4 GB / 30 GB constrained profile
+        #    with VRAM-guarded 2-slot async MoE double-buffering & RAM-guarded MoE prefetch enabled!
         co, ao, cs, slots, pref = _resolve_constrained_plan(
             exec_device=cuda0,
             config=flag_cfg,
@@ -718,6 +719,24 @@ class TestActivationOffloadAndCoreStreaming(unittest.TestCase):
             _total_vram_bytes=4 << 30,
             _free_vram_bytes=3500 << 20,
             _avail_ram_bytes=28 << 30,
+            _supports_pread=True,
+        )
+        self.assertEqual((co, ao, cs, slots, pref), ("layer", "cpu", "nvme_streaming", 2, True))
+
+        # 1b. Tight 4 GB GPU (only 2.0 GiB free VRAM) + tight 8 GiB free RAM -> clamps back to 1-slot & no MoE prefetch!
+        co, ao, cs, slots, pref = _resolve_constrained_plan(
+            exec_device=cuda0,
+            config=flag_cfg,
+            dtype=torch.bfloat16,
+            core_bytes=22 << 30,
+            per_layer_moe_bytes=3200 << 20,
+            core_offload="auto",
+            activation_offload="auto",
+            core_streaming="auto",
+            head_buffer_slots=2,
+            _total_vram_bytes=4 << 30,
+            _free_vram_bytes=2048 << 20,
+            _avail_ram_bytes=8 << 30,
             _supports_pread=True,
         )
         self.assertEqual((co, ao, cs, slots, pref), ("layer", "cpu", "nvme_streaming", 1, False))
@@ -738,7 +757,7 @@ class TestActivationOffloadAndCoreStreaming(unittest.TestCase):
             _avail_ram_bytes=28 << 30,
             _supports_pread=True,
         )
-        self.assertEqual((co, ao, cs, slots, pref), ("layer", "cpu", "resident", 1, False))
+        self.assertEqual((co, ao, cs, slots, pref), ("layer", "cpu", "resident", 2, True))
 
         # 3. 8 GB GPU + Refiner (eager SwiGLU7 = 14.05 GiB > 7.2 GiB free) -> auto-enables activation offload!
         co, ao, cs, slots, pref = _resolve_constrained_plan(

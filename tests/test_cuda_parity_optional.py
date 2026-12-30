@@ -79,6 +79,28 @@ class TestCudaParityOptional(unittest.TestCase):
         self.assertEqual(predecoded_seen, [True, True, True], "2-slot CUDA execution must stage predecoded W13 async")
         self.assertTrue(torch.allclose(y1, y2, atol=1e-3, rtol=1e-3))
 
+        # Verify CPU-IO activation-offload path ALSO uses 2-slot async double-buffering & matches 1-slot!
+        x_cpu = x.detach().cpu()
+        rw_cpu = rw.detach().cpu()
+        eb_cpu = eb.detach().cpu()
+        x1 = x_cpu.clone()
+        x2 = x_cpu.clone()
+        FITQMHLMoEBank(heads, head_buffer_slots=1).forward_cpu_io_inplace(
+            x1, rw_cpu, eb_cpu, exec_device=dev, top_k=2, route_scale=2.0
+        )
+        predecoded_cpu_io = []
+
+        def _spy_exec_cpu_io(*args, **kwargs):
+            predecoded_cpu_io.append(kwargs.get("predecoded_w13") is not None)
+            return orig_exec(*args, **kwargs)
+
+        with patch.object(bank_mod, "execute_fitq2_head", side_effect=_spy_exec_cpu_io):
+            FITQMHLMoEBank(heads, head_buffer_slots=2).forward_cpu_io_inplace(
+                x2, rw_cpu, eb_cpu, exec_device=dev, top_k=2, route_scale=2.0
+            )
+        self.assertEqual(predecoded_cpu_io, [True, True, True], "2-slot CPU-IO offload must stage predecoded W13 async")
+        self.assertTrue(torch.allclose(x1, x2, atol=1e-3, rtol=1e-3))
+
     def test_real_fitq2_encoder_roundtrip_cuda(self):
         torch.manual_seed(2)
         dev = torch.device("cuda", torch.cuda.current_device())
@@ -302,7 +324,14 @@ class TestCudaParityOptional(unittest.TestCase):
             )
             for dt_val in (torch.bfloat16, torch.float16):
                 h = load_magi2_fitq2_checkpoint(
-                    out, load_mode="nvme_streaming", device=dev, dtype=dt_val, verify_hashes=True, interop=interop
+                    out,
+                    load_mode="nvme_streaming",
+                    core_offload="none",
+                    activation_offload="none",
+                    device=dev,
+                    dtype=dt_val,
+                    verify_hashes=True,
+                    interop=interop,
                 )
                 try:
                     seq = Magi2Sequence(cfg, grid=(2, 2, 2), fps=12.5, audio_len=4, text=torch.randn(5, 32, device=dev), device=dev)

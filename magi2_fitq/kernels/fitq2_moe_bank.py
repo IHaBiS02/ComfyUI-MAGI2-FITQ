@@ -509,10 +509,11 @@ class FITQMHLMoEBank:
         max_activation_bytes: int = 256 << 20,
         head_loras: Optional[dict[int, object]] = None,
     ) -> torch.Tensor:
-        """Ultra-low-VRAM synchronous 1-head-at-a-time execution overwriting CPU `x_heads_cpu [S, H, D]` in-place.
+        """Low-VRAM head-by-head execution overwriting CPU `x_heads_cpu [S, H, D]` in-place.
 
-        Keeps only ONE head's input (`56 MiB` Flagship), ONE head's router/bias slice, ONE packed+decoded
-        bank, and `max_activation_bytes` workspace on `exec_device` simultaneously, with transactional cleanup.
+        Automatically enables VRAM-guarded 2-slot async head prefetch/decode (`dec_stream`) when
+        `head_buffer_slots >= 2` and live free VRAM comfortably fits the staged next head; otherwise
+        falls back to strict 1-head synchronous execution with zero OOM risk.
         """
         s_len, num_heads, d_head = x_heads_cpu.shape
         if len(self.heads) != num_heads:
@@ -523,41 +524,146 @@ class FITQMHLMoEBank:
         rw = router_weight_cpu.detach().view(num_heads, e_cnt, d_head)
         eb = None if expert_bias_cpu is None else expert_bias_cpu.detach().view(num_heads, e_cnt)
 
+        use_async = False
+        if (
+            self.head_buffer_slots >= 2
+            and exec_device.type == "cuda"
+            and num_heads > 1
+            and self.interop.cuda_rt.is_v2_inference_runtime_available(exec_device)
+        ):
+            with torch.cuda.device(exec_device):
+                if not torch.cuda.is_current_stream_capturing():
+                    try:
+                        free_vram, _ = torch.cuda.mem_get_info(exec_device)
+                        cached_unused = max(
+                            0,
+                            int(torch.cuda.memory_reserved(exec_device))
+                            - int(torch.cuda.memory_allocated(exec_device)),
+                        )
+                        eff_free_vram = int(free_vram) + cached_unused
+                        h0 = self.heads[0]
+                        n_w13 = int(h0.w13_s_row.shape[1])
+                        d_exp = n_w13 // 2
+                        packed_b = int(h0.w13_streams.numel() * h0.w13_streams.element_size()) + int(
+                            h0.w2_streams.numel() * h0.w2_streams.element_size()
+                        )
+                        w13_dec_b = int(e_cnt) * n_w13 * d_head
+                        w2_dec_b = int(e_cnt) * d_head * d_exp
+                        xh_b = s_len * d_head * int(x_heads_cpu.element_size())
+                        # Active head (packed + w13 + w2 + xh + out + workspace) + staged next head (packed + w13 + xh) + 384 MiB cushion
+                        est_2slot = (
+                            (packed_b + w13_dec_b + w2_dec_b + 2 * xh_b + int(max_activation_bytes))
+                            + (packed_b + w13_dec_b + xh_b)
+                            + (384 << 20)
+                        )
+                        use_async = eff_free_vram >= est_2slot
+                    except RuntimeError:
+                        use_async = False
+
         with torch.inference_mode(False), torch.no_grad():
-            for h in range(num_heads):
-                hw_dev = None
-                xh_dev = None
-                rwh_dev = None
-                ebh_dev = None
-                yh_dev = None
-                try:
-                    hw = self.heads[h]
-                    hw_dev = hw if hw.w13_streams.device == exec_device else hw.to(exec_device)
-                    xh_dev = x_heads_cpu[:, h].contiguous().to(device=exec_device)
-                    rwh_dev = rw[h].to(device=exec_device)
-                    ebh_dev = None if eb is None else eb[h].to(device=exec_device)
-                    yh_dev = execute_fitq2_head(
-                        xh_dev,
-                        hw_dev,
-                        rwh_dev,
-                        ebh_dev,
-                        top_k=top_k,
-                        route_scale=route_scale,
-                        score_func=score_func,
-                        route_norm=route_norm,
-                        norm_eps=norm_eps,
-                        swiglu_alpha=swiglu_alpha,
-                        swiglu_limit=swiglu_limit,
-                        swiglu_bias=swiglu_bias,
-                        max_activation_bytes=int(max_activation_bytes),
-                        interop=self.interop,
-                        head_lora=None if head_loras is None else head_loras.get(h),
-                    )
-                    x_heads_cpu[:, h].copy_(yh_dev.to(device="cpu", dtype=x_heads_cpu.dtype))
-                finally:
-                    yh_dev = None
+            if not use_async:
+                for h in range(num_heads):
+                    hw_dev = None
                     xh_dev = None
                     rwh_dev = None
                     ebh_dev = None
-                    hw_dev = None
+                    yh_dev = None
+                    try:
+                        hw = self.heads[h]
+                        hw_dev = hw if hw.w13_streams.device == exec_device else hw.to(exec_device)
+                        xh_dev = x_heads_cpu[:, h].contiguous().to(device=exec_device)
+                        rwh_dev = rw[h].to(device=exec_device)
+                        ebh_dev = None if eb is None else eb[h].to(device=exec_device)
+                        yh_dev = execute_fitq2_head(
+                            xh_dev,
+                            hw_dev,
+                            rwh_dev,
+                            ebh_dev,
+                            top_k=top_k,
+                            route_scale=route_scale,
+                            score_func=score_func,
+                            route_norm=route_norm,
+                            norm_eps=norm_eps,
+                            swiglu_alpha=swiglu_alpha,
+                            swiglu_limit=swiglu_limit,
+                            swiglu_bias=swiglu_bias,
+                            max_activation_bytes=int(max_activation_bytes),
+                            interop=self.interop,
+                            head_lora=None if head_loras is None else head_loras.get(h),
+                        )
+                        x_heads_cpu[:, h].copy_(yh_dev.to(device="cpu", dtype=x_heads_cpu.dtype))
+                    finally:
+                        yh_dev = None
+                        xh_dev = None
+                        rwh_dev = None
+                        ebh_dev = None
+                        hw_dev = None
+                return x_heads_cpu
+
+            with torch.cuda.device(exec_device):
+                compute_stream = torch.cuda.current_stream(exec_device)
+                dec_stream = _get_decode_stream(exec_device)
+                ev_in = torch.cuda.Event()
+                ev_in.record(compute_stream)
+                dec_stream.wait_event(ev_in)
+
+                def _stage_head_cpu_io(h_idx: int):
+                    hw = self.heads[h_idx]
+                    xh_contig = x_heads_cpu[:, h_idx].contiguous()
+                    with torch.cuda.stream(dec_stream):
+                        if hw.w13_streams.device == exec_device:
+                            hw_dev = hw
+                            hw_dev.record_stream(dec_stream)
+                        else:
+                            hw_dev = hw.to(exec_device, non_blocking=True)
+                        xh_dev = xh_contig.to(device=exec_device, non_blocking=True)
+                        rwh_dev = rw[h_idx].to(device=exec_device, non_blocking=True)
+                        ebh_dev = None if eb is None else eb[h_idx].to(device=exec_device, non_blocking=True)
+                        n_w13 = hw_dev.w13_s_row.shape[1]
+                        pre_w13 = _decode_bank_s8_centered(
+                            hw_dev.code_w13, hw_dev.w13_streams, n_w13, d_head, self.interop
+                        )
+                        ev = torch.cuda.Event()
+                        ev.record(dec_stream)
+                    return hw_dev, xh_dev, rwh_dev, ebh_dev, pre_w13, ev
+
+                staged = _stage_head_cpu_io(0)
+                try:
+                    for h in range(num_heads):
+                        hw_dev, xh_dev, rwh_dev, ebh_dev, pre_w13, ev = staged
+                        staged = None
+                        compute_stream.wait_event(ev)
+                        hw_dev.record_stream(compute_stream)
+                        xh_dev.record_stream(compute_stream)
+                        rwh_dev.record_stream(compute_stream)
+                        if ebh_dev is not None:
+                            ebh_dev.record_stream(compute_stream)
+                        pre_w13[0].record_stream(compute_stream)
+                        if h + 1 < num_heads:
+                            staged = _stage_head_cpu_io(h + 1)
+                        yh_dev = execute_fitq2_head(
+                            xh_dev,
+                            hw_dev,
+                            rwh_dev,
+                            ebh_dev,
+                            top_k=top_k,
+                            route_scale=route_scale,
+                            score_func=score_func,
+                            route_norm=route_norm,
+                            norm_eps=norm_eps,
+                            swiglu_alpha=swiglu_alpha,
+                            swiglu_limit=swiglu_limit,
+                            swiglu_bias=swiglu_bias,
+                            max_activation_bytes=int(max_activation_bytes),
+                            interop=self.interop,
+                            predecoded_w13=pre_w13,
+                            head_lora=None if head_loras is None else head_loras.get(h),
+                        )
+                        x_heads_cpu[:, h].copy_(yh_dev.to(device="cpu", dtype=x_heads_cpu.dtype))
+                        del yh_dev, xh_dev, rwh_dev, ebh_dev, hw_dev, pre_w13
+                finally:
+                    if staged is not None:
+                        compute_stream.wait_event(staged[-1])
+                        staged = None
+                    compute_stream.wait_stream(dec_stream)
         return x_heads_cpu
