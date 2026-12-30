@@ -517,6 +517,74 @@ class TestQuantizerAndNodes(unittest.TestCase):
         self.assertGreater(estimate_activation_vram_bytes(magi2_flagship_config(), 57344), 1 << 30)
         self.assertEqual(_resolve_core_offload("auto", torch.device("cpu"), 10 << 30), "none")
 
+    def test_constrained_byte_capped_bpw_solver_protects_core_and_caps_total_bytes(self) -> None:
+        from magi2_fitq.quantizer.sensitivity_bpw import (
+            FULL_V2_BUDGET_CODES,
+            ZERO_CENTRE_V2_BUDGET_CODES,
+            solve_magi2_fitq2_code_map,
+        )
+
+        # Synthetic stats mirroring Flagship Core vs MoE scale ratio
+        stats = {
+            "block.layers.2.attention.linear_qkv.weight": {
+                "numel": 6144 * 10240,
+                "shape": [10240, 6144],
+                "rot_in": 1024,
+                "err_low": 0.040,
+                "err_high": 0.002,
+                "low_code": "fq1p75",
+                "high_code": "fq4p5",
+            },
+            "block.layers.2.mlp.shared_gate_up_proj.weight": {
+                "numel": 6144 * 4096,
+                "shape": [4096, 6144],
+                "rot_in": 1024,
+                "err_low": 0.035,
+                "err_high": 0.002,
+                "low_code": "fq1p75",
+                "high_code": "fq4p5",
+            },
+            "block.layers.2.mlp.moe_mlp.w13": {
+                "numel": 16 * 256 * 4096 * 512,
+                "shape": [16 * 256 * 4096, 512],
+                "rot_in": 512,
+                "err_low": 0.015,
+                "err_high": 0.003,
+                "low_code": "fq1p75",
+                "high_code": "fq4",
+            },
+            "block.layers.3.mlp.moe_mlp.w13": {
+                "numel": 16 * 256 * 4096 * 512,
+                "shape": [16 * 256 * 4096, 512],
+                "rot_in": 512,
+                "err_low": 0.050,
+                "err_high": 0.005,
+                "low_code": "fq1p75",
+                "high_code": "fq4",
+            },
+        }
+        prot_b = 100_000_000
+        hdr_b = 1_000_000
+        cap_b = prot_b + hdr_b + 3_000_000_000  # tight cap forcing selective fq1 on insensitive layer 2 w13
+        cmap, summ = solve_magi2_fitq2_code_map(
+            stats,
+            max_total_bytes=cap_b,
+            protected_bytes=prot_b,
+            header_overhead_bytes=hdr_b,
+            allowed_codes=FULL_V2_BUDGET_CODES,
+            moe_allowed_codes=ZERO_CENTRE_V2_BUDGET_CODES,
+            min_attn_code="fq4",
+            min_shared_code="fq4",
+            min_core_code="fq3",
+            min_moe_code="fq1",
+        )
+        self.assertTrue(summ["feasible"])
+        self.assertLessEqual(summ["estimated_total_bytes"], cap_b)
+        self.assertGreaterEqual(summ["attn"]["min_bpw"], 4.0)
+        self.assertGreaterEqual(summ["shared"]["min_bpw"], 4.0)
+        self.assertIn(cmap["block.layers.2.mlp.moe_mlp.w13"], ZERO_CENTRE_V2_BUDGET_CODES)
+        self.assertIn(cmap["block.layers.3.mlp.moe_mlp.w13"], ZERO_CENTRE_V2_BUDGET_CODES)
+
 
 if __name__ == "__main__":
     unittest.main()
