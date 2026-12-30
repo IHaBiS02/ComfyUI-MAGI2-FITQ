@@ -6,10 +6,13 @@ from __future__ import annotations
 
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import contextmanager
+import ctypes
+import errno
 import gc
 import hashlib
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import stat
@@ -46,14 +49,270 @@ LoadMode = Literal["auto", "resident", "hybrid", "nvme_streaming"]
 _PREAD_POOL_LOCK = threading.Lock()
 _PREAD_POOL: Optional[ThreadPoolExecutor] = None
 _PARALLEL_PREAD_THRESHOLD_BYTES = 64 << 20  # 64 MiB: parallel stripe pread for large MoE/Core tensors
+_DIRECT_ALIGN = 4096
+_DIRECT_STRIPE_BYTES = 4 << 20  # 4 MiB per parallel O_DIRECT request
+_DIRECT_THREADS = 12  # Sweet spot on Gen4/Gen5 NVMe
+_COALESCE_MAX_GAP_BYTES = 4 << 20  # Merge adjacent tensor spans separated by <= 4 MiB
+
+_LIBC_LOCK = threading.Lock()
+_LIBC_PREAD: Optional[Any] = None
+_LIBC_MADVISE: Optional[Any] = None
+_LIBC_PREAD_PROBED: bool = False
+_MADV_POPULATE_WRITE = 23  # Linux >= 5.14: pre-fault anonymous pages in parallel without zero-fill stalls
+_REUSABLE_SLAB_MIN_BYTES = 64 << 20  # Pool slabs >= 64 MiB (MoE layers); tiny metadata stays unpooled
+_SLAB_ROUND_BYTES = 64 << 20  # Round pooled slab capacity up to 64 MiB so 3.3-3.9 GiB layers share slots
+
+
+def _get_libc_pread() -> Optional[Any]:
+    """Lazily resolve GIL-releasing `ctypes` binding to POSIX `pread(fd, buf, count, offset)`."""
+    global _LIBC_PREAD, _LIBC_MADVISE, _LIBC_PREAD_PROBED
+    if _LIBC_PREAD_PROBED:
+        return _LIBC_PREAD
+    with _LIBC_LOCK:
+        if _LIBC_PREAD_PROBED:
+            return _LIBC_PREAD
+        _LIBC_PREAD_PROBED = True
+        if os.name != "posix":
+            return None
+        for lib_name in ("libc.so.6", "libc.so", None):
+            try:
+                libc = ctypes.CDLL(lib_name, use_errno=True)
+                fn = libc.pread
+                fn.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
+                fn.restype = ctypes.c_ssize_t
+                _LIBC_PREAD = fn
+                try:
+                    madv = libc.madvise
+                    madv.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+                    madv.restype = ctypes.c_int
+                    _LIBC_MADVISE = madv
+                except AttributeError:
+                    _LIBC_MADVISE = None
+                break
+            except (OSError, AttributeError):
+                continue
+        return _LIBC_PREAD
 
 
 def _get_pread_pool() -> ThreadPoolExecutor:
     global _PREAD_POOL
     with _PREAD_POOL_LOCK:
         if _PREAD_POOL is None:
-            _PREAD_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="magi2-pread")
+            _PREAD_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix="magi2-pread")
         return _PREAD_POOL
+
+
+def _libc_pread_range_exact(
+    pread_fn: Any,
+    fd: int,
+    base_addr: int,
+    file_offset: int,
+    start: int,
+    end: int,
+    *,
+    chunk_bytes: int = _DIRECT_STRIPE_BYTES,
+    stop_event: Optional[threading.Event] = None,
+) -> None:
+    """Zero-copy, GIL-free `libc.pread` directly into `[base_addr + start, base_addr + end)`."""
+    done = start
+    while done < end:
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError(f"Aborted direct/libc pread on fd={fd}")
+        n_req = min(chunk_bytes, end - done)
+        got = int(pread_fn(fd, ctypes.c_void_p(base_addr + done), n_req, file_offset + done))
+        if got < 0:
+            err = ctypes.get_errno()
+            if err == errno.EINTR:
+                continue
+            raise OSError(err, os.strerror(err))
+        if got == 0:
+            raise EOFError(f"Unexpected short pread on fd={fd}: read {done} of {end} bytes")
+        done += got
+
+
+def _alloc_aligned_mmap(size: int, *, prefault: bool = False) -> tuple[mmap.mmap, int]:
+    """Allocate a 4096B-aligned anonymous mmap with best-effort `MADV_HUGEPAGE` + parallel `MADV_POPULATE_WRITE`."""
+    alloc_sz = max(_DIRECT_ALIGN, ((int(size) + _DIRECT_ALIGN - 1) // _DIRECT_ALIGN) * _DIRECT_ALIGN)
+    mm = mmap.mmap(-1, alloc_sz, access=mmap.ACCESS_WRITE)
+    if hasattr(mm, "madvise") and hasattr(mmap, "MADV_HUGEPAGE"):
+        try:
+            mm.madvise(mmap.MADV_HUGEPAGE)
+        except OSError:
+            pass
+    base_addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+    if prefault and alloc_sz >= _REUSABLE_SLAB_MIN_BYTES:
+        _get_libc_pread()
+        madv = _LIBC_MADVISE
+        if madv is not None:
+            part = max(64 << 20, ((alloc_sz + 7) // 8 + _DIRECT_ALIGN - 1) & ~(_DIRECT_ALIGN - 1))
+            pool = _get_pread_pool()
+            futs = [
+                pool.submit(
+                    madv,
+                    ctypes.c_void_p(base_addr + off),
+                    ctypes.c_size_t(min(part, alloc_sz - off)),
+                    ctypes.c_int(_MADV_POPULATE_WRITE),
+                )
+                for off in range(0, alloc_sz, part)
+            ]
+            for f in futs:
+                try:
+                    f.result()
+                except Exception:
+                    pass
+    return mm, base_addr
+
+
+class _SlabLease:
+    """Exclusive checkout handle for a pre-faulted 4096B-aligned mmap slab (zero mmap/munmap per step)."""
+
+    __slots__ = ("_pool", "mm", "base_addr", "capacity", "_released")
+
+    def __init__(self, pool: "_ReusableAlignedSlabPool", mm: mmap.mmap, base_addr: int, capacity: int) -> None:
+        self._pool = pool
+        self.mm = mm
+        self.base_addr = base_addr
+        self.capacity = capacity
+        self._released = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        mm = self.mm
+        self.mm = None  # type: ignore[assignment]
+        if mm is not None:
+            self._pool._checkin(mm, self.base_addr, self.capacity)
+
+
+class _ReusableAlignedSlabPool:
+    """Bounded pool (2 slots: active + prefetched layer) of pre-faulted aligned mmap slabs."""
+
+    def __init__(self, max_slots: int = 2) -> None:
+        self._lock = threading.Lock()
+        self._free: list[tuple[mmap.mmap, int, int]] = []
+        self._max_slots = max(1, int(max_slots))
+        self._closed = False
+        self._finalizer = weakref.finalize(self, _close_slab_list, self._free)
+
+    def checkout(self, min_size: int) -> _SlabLease:
+        need = max(_DIRECT_ALIGN, ((int(min_size) + _DIRECT_ALIGN - 1) // _DIRECT_ALIGN) * _DIRECT_ALIGN)
+        mm: Optional[mmap.mmap] = None
+        addr = 0
+        cap = 0
+        evict_mm: Optional[mmap.mmap] = None
+        with self._lock:
+            if not self._closed and self._free:
+                best_i = -1
+                best_cap = -1
+                for i, (_, _, c) in enumerate(self._free):
+                    if c >= need and (best_i < 0 or c < best_cap):
+                        best_i = i
+                        best_cap = c
+                if best_i >= 0:
+                    mm, addr, cap = self._free.pop(best_i)
+                else:
+                    small_i = min(range(len(self._free)), key=lambda i: self._free[i][2])
+                    evict_mm, _, _ = self._free.pop(small_i)
+        if evict_mm is not None:
+            try:
+                evict_mm.close()
+            except (BufferError, OSError):
+                pass
+        if mm is None:
+            cap = ((need + _SLAB_ROUND_BYTES - 1) // _SLAB_ROUND_BYTES) * _SLAB_ROUND_BYTES
+            mm, addr = _alloc_aligned_mmap(cap, prefault=True)
+        return _SlabLease(self, mm, addr, cap)
+
+    def _checkin(self, mm: mmap.mmap, base_addr: int, capacity: int) -> None:
+        should_close = False
+        with self._lock:
+            if self._closed or len(self._free) >= self._max_slots:
+                should_close = True
+            else:
+                self._free.append((mm, base_addr, capacity))
+        if should_close:
+            try:
+                mm.close()
+            except (BufferError, OSError):
+                pass
+
+    def close(self) -> None:
+        self._finalizer.detach()
+        with self._lock:
+            self._closed = True
+            to_close = list(self._free)
+            self._free.clear()
+        for mm, _, _ in to_close:
+            try:
+                mm.close()
+            except (BufferError, OSError):
+                pass
+
+
+def _close_slab_list(slabs: list[tuple[mmap.mmap, int, int]]) -> None:
+    while slabs:
+        mm, _, _ = slabs.pop()
+        try:
+            mm.close()
+        except (BufferError, OSError):
+            pass
+
+
+class _LeasedHeadsList(list):
+    """`list[Fitq2HeadWeights]` carrying optional reusable slab leases for zero-overhead cleanup."""
+
+    __slots__ = ("leases",)
+
+    def __init__(self, items: list[Fitq2HeadWeights], leases: list[_SlabLease]) -> None:
+        super().__init__(items)
+        self.leases: list[_SlabLease] = leases
+
+
+def _try_open_direct_fd(fd: int, expected_stat: tuple[int, int, int, int, int]) -> Optional[int]:
+    """Open an `O_DIRECT` descriptor to the exact same inode via `/proc/self/fd/{fd}` with strict validation."""
+    o_direct = getattr(os, "O_DIRECT", 0)
+    if not o_direct or os.name != "posix" or _get_libc_pread() is None:
+        return None
+    proc_fd = f"/proc/self/fd/{int(fd)}"
+    if not os.path.exists(proc_fd):
+        return None
+    dfd = -1
+    try:
+        dfd = os.open(proc_fd, os.O_RDONLY | o_direct)
+        st = os.fstat(dfd)
+        if _stat_identity(st) != expected_stat:
+            os.close(dfd)
+            return None
+        # Probe a single 4096B aligned read so tmpfs/FUSE filesystems that reject O_DIRECT fall back cleanly.
+        if int(st.st_size) >= _DIRECT_ALIGN:
+            mm, addr = _alloc_aligned_mmap(_DIRECT_ALIGN)
+            try:
+                fn = _get_libc_pread()
+                got = int(fn(dfd, ctypes.c_void_p(addr), _DIRECT_ALIGN, 0))
+                if got <= 0:
+                    os.close(dfd)
+                    return None
+            finally:
+                mm.close()
+        return dfd
+    except OSError:
+        if dfd >= 0:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+        return None
+
+
+def _close_optional_fd(box: list[Optional[int]]) -> None:
+    dfd = box[0]
+    box[0] = None
+    if dfd is not None:
+        try:
+            os.close(dfd)
+        except OSError:
+            pass
 
 _ST_DTYPE_TO_TORCH: dict[str, torch.dtype] = {
     "F64": torch.float64,
@@ -268,6 +527,239 @@ class _PinnedSafeTensorsReader:
                     f"Overlapping safetensors data spans between {spans[i - 1][2]!r} "
                     f"[{spans[i - 1][0]}, {spans[i - 1][1]}) and {spans[i][2]!r} [{spans[i][0]}, {spans[i][1]})"
                 )
+        self._direct_fd_box: list[Optional[int]] = [_try_open_direct_fd(fd, self.expected_stat)]
+        self._direct_fd_finalizer = weakref.finalize(self, _close_optional_fd, self._direct_fd_box)
+
+    @property
+    def has_direct_io(self) -> bool:
+        return self._direct_fd_box[0] is not None
+
+    def close_direct_fd(self) -> None:
+        self._direct_fd_finalizer.detach()
+        _close_optional_fd(self._direct_fd_box)
+
+    def _parallel_pread_into_addr(
+        self,
+        base_addr: int,
+        file_offset: int,
+        length: int,
+        *,
+        use_direct: bool,
+        workers: int,
+    ) -> bool:
+        """Fill `[base_addr, base_addr + length)` from `[file_offset, file_offset + length)` via GIL-free `libc.pread`.
+
+        Returns True if `O_DIRECT` was used for the read, False if regular buffered fd was used.
+        """
+        pread_fn = _get_libc_pread()
+        assert pread_fn is not None
+        dfd = self._direct_fd_box[0] if use_direct else None
+        aligned_io = (
+            dfd is not None
+            and (base_addr % _DIRECT_ALIGN) == 0
+            and (file_offset % _DIRECT_ALIGN) == 0
+            and (length % _DIRECT_ALIGN) == 0
+        )
+        active_fd = dfd if aligned_io else self.fd
+        used_direct = aligned_io
+
+        def _dispatch(target_fd: int, req_workers: int) -> None:
+            if req_workers <= 1 or length < (_DIRECT_STRIPE_BYTES * 2):
+                _libc_pread_range_exact(
+                    pread_fn,
+                    target_fd,
+                    base_addr,
+                    file_offset,
+                    0,
+                    length,
+                    chunk_bytes=_DIRECT_STRIPE_BYTES,
+                    stop_event=self.stop_event,
+                )
+                return
+            stripe = max(_DIRECT_STRIPE_BYTES, (length + req_workers - 1) // req_workers)
+            stripe = ((stripe + _DIRECT_ALIGN - 1) // _DIRECT_ALIGN) * _DIRECT_ALIGN
+            ranges: list[tuple[int, int]] = []
+            pos = 0
+            while pos < length:
+                end = min(pos + stripe, length)
+                ranges.append((pos, end))
+                pos = end
+            pool = _get_pread_pool()
+            futs = [
+                pool.submit(
+                    _libc_pread_range_exact,
+                    pread_fn,
+                    target_fd,
+                    base_addr,
+                    file_offset,
+                    s0,
+                    s1,
+                    chunk_bytes=_DIRECT_STRIPE_BYTES,
+                    stop_event=self.stop_event,
+                )
+                for s0, s1 in ranges
+            ]
+            first_err: Optional[BaseException] = None
+            for f in futs:
+                try:
+                    f.result()
+                except BaseException as exc:
+                    if first_err is None:
+                        first_err = exc
+            if first_err is not None:
+                raise first_err
+
+        try:
+            _dispatch(active_fd, workers)
+            return used_direct
+        except OSError:
+            if not used_direct:
+                raise
+            # Graceful fallback if O_DIRECT fails mid-run (e.g. filesystem quirk)
+            self.close_direct_fd()
+            _dispatch(self.fd, workers)
+            return False
+
+    def read_tensors_coalesced(
+        self,
+        keys: list[str],
+        *,
+        hash_updater: Optional[Any] = None,
+        slab_pool: Optional[_ReusableAlignedSlabPool] = None,
+        leases_out: Optional[list[_SlabLease]] = None,
+    ) -> tuple[dict[str, torch.Tensor], bool]:
+        """Bulk-read `keys` using coalesced 4096B-aligned `MADV_HUGEPAGE` slabs + 12-thread GIL-free `O_DIRECT`.
+
+        Returns `(tensors_dict, all_reads_used_direct_io)`. When `hash_updater` is supplied, updates
+        SHA-256 over the exact read bytes in `keys` order with zero extra buffer copies.
+        """
+        pread_fn = _get_libc_pread()
+        if pread_fn is None or not keys:
+            out: dict[str, torch.Tensor] = {}
+            for k in keys:
+                if self.stop_event is not None and self.stop_event.is_set():
+                    raise InterruptedError(f"Aborted pinned read on fd={self.fd}")
+                if hash_updater is not None:
+                    dt, shp, _, _ = self._entries[k]
+                    raw_b = self.read_raw_span(k)
+                    hash_updater.update(k.encode("utf-8"))
+                    hash_updater.update(b"\x00")
+                    hash_updater.update(raw_b)
+                    out[k] = (
+                        torch.empty(shp, dtype=dt)
+                        if len(raw_b) == 0
+                        else torch.frombuffer(bytearray(raw_b), dtype=dt).reshape(shp)
+                    )
+                else:
+                    out[k] = self.get_tensor(k)
+            return out, False
+
+        # Sort keys by file offset so adjacent tensors coalesce into one multi-GB parallel O_DIRECT read!
+        items: list[tuple[int, int, str, torch.dtype, tuple[int, ...]]] = []
+        tensors: dict[str, torch.Tensor] = {}
+        raw_views: dict[str, memoryview] = {}
+        for k in keys:
+            dt, shp, start, end = self._entries[k]
+            if end == start:
+                tensors[k] = torch.empty(shp, dtype=dt)
+                if hash_updater is not None:
+                    raw_views[k] = memoryview(b"")
+            else:
+                items.append((start, end, k, dt, shp))
+
+        items.sort(key=lambda x: x[0])
+        slabs: list[list[tuple[int, int, str, torch.dtype, tuple[int, ...]]]] = []
+        for it in items:
+            if not slabs or (it[0] - slabs[-1][-1][1]) > _COALESCE_MAX_GAP_BYTES:
+                slabs.append([it])
+            else:
+                slabs[-1].append(it)
+
+        all_direct = bool(items)
+        # Use 12 NVMe threads on bulk O_DIRECT slabs (or configured io_threads if larger)
+        bulk_workers = max(_DIRECT_THREADS if self.has_direct_io else int(self.io_threads), int(self.io_threads))
+        bulk_workers = max(1, min(12, bulk_workers))
+
+        for slab in slabs:
+            if self.stop_event is not None and self.stop_event.is_set():
+                raise InterruptedError(f"Aborted coalesced read on fd={self.fd}")
+            abs_start = self.data_base + slab[0][0]
+            abs_end = self.data_base + slab[-1][1]
+            a_start = abs_start & ~(_DIRECT_ALIGN - 1)
+            a_end_aligned = ((abs_end + _DIRECT_ALIGN - 1) // _DIRECT_ALIGN) * _DIRECT_ALIGN
+            # Split unaligned EOF tail (< 4096B) cleanly when reading up to the very end of the file.
+            direct_end = min(a_end_aligned, self.file_size & ~(_DIRECT_ALIGN - 1))
+            read_end = min(a_end_aligned, self.file_size)
+            alloc_len = max(read_end - a_start, abs_end - a_start)
+            lease: Optional[_SlabLease] = None
+            if slab_pool is not None and leases_out is not None and alloc_len >= _REUSABLE_SLAB_MIN_BYTES:
+                lease = slab_pool.checkout(alloc_len)
+                mm, base_addr = lease.mm, lease.base_addr
+            else:
+                mm, base_addr = _alloc_aligned_mmap(alloc_len, prefault=(alloc_len >= _REUSABLE_SLAB_MIN_BYTES))
+            try:
+                used_direct_slab = False
+                if self.has_direct_io and direct_end > a_start:
+                    used_direct_slab = self._parallel_pread_into_addr(
+                        base_addr,
+                        a_start,
+                        direct_end - a_start,
+                        use_direct=True,
+                        workers=bulk_workers,
+                    )
+                    if read_end > direct_end:
+                        tail_off = direct_end - a_start
+                        _libc_pread_range_exact(
+                            pread_fn,
+                            self.fd,
+                            base_addr + tail_off,
+                            direct_end,
+                            0,
+                            read_end - direct_end,
+                            chunk_bytes=_DIRECT_STRIPE_BYTES,
+                            stop_event=self.stop_event,
+                        )
+                else:
+                    self._parallel_pread_into_addr(
+                        base_addr,
+                        a_start,
+                        read_end - a_start,
+                        use_direct=False,
+                        workers=bulk_workers,
+                    )
+                if not used_direct_slab:
+                    all_direct = False
+
+                # `torch.frombuffer(mm)` holds a Python buffer ref to `mm` until every sliced view is freed!
+                slab_u8 = torch.frombuffer(mm, dtype=torch.uint8)
+                mm_mv = memoryview(mm) if hash_updater is not None else None
+                for t_start, t_end, k, dt, shp in slab:
+                    rel0 = (self.data_base + t_start) - a_start
+                    rel1 = (self.data_base + t_end) - a_start
+                    t_slice = slab_u8[rel0:rel1]
+                    if (rel0 % int(dt.itemsize)) != 0:
+                        t_slice = t_slice.clone()
+                    tensors[k] = t_slice.view(dt).reshape(shp)
+                    if mm_mv is not None:
+                        raw_views[k] = mm_mv[rel0:rel1]
+                del slab_u8
+                if lease is not None and leases_out is not None:
+                    leases_out.append(lease)
+            except BaseException:
+                if lease is not None:
+                    lease.release()
+                else:
+                    mm.close()
+                raise
+
+        if hash_updater is not None:
+            for k in keys:
+                hash_updater.update(k.encode("utf-8"))
+                hash_updater.update(b"\x00")
+                hash_updater.update(raw_views[k])
+            raw_views.clear()
+
+        return tensors, all_direct
 
     def keys(self) -> list[str]:
         return list(self._entries.keys())
@@ -338,6 +830,7 @@ def _read_heads_from_pinned_fd(
     reader: Optional[_PinnedSafeTensorsReader] = None,
     key_prefix: Optional[str] = None,
     io_threads: Optional[int] = None,
+    slab_pool: Optional[_ReusableAlignedSlabPool] = None,
 ) -> list[Fitq2HeadWeights]:
     """Read MoE layer heads directly from a pinned file descriptor (1x private RAM, zero path reopen).
 
@@ -367,51 +860,48 @@ def _read_heads_from_pinned_fd(
         keys_to_read = sorted(k for k in reader.keys() if k.startswith(key_prefix))
 
     h_check = hashlib.sha256() if expected_layer_digest is not None else None
-    tensors: dict[str, torch.Tensor] = {}
     span_starts: list[int] = []
     span_ends: list[int] = []
     for k in keys_to_read:
-        if stop_event is not None and stop_event.is_set():
-            raise InterruptedError(f"Aborted pinned shard load for layer {layer_idx}")
-        dt_str, shp, st_off, en_off = reader.get_meta(k)
+        _, _, st_off, en_off = reader.get_meta(k)
         span_starts.append(st_off)
         span_ends.append(en_off)
+    leases: list[_SlabLease] = []
+    try:
+        tensors, used_direct = reader.read_tensors_coalesced(
+            keys_to_read,
+            hash_updater=h_check,
+            slab_pool=slab_pool,
+            leases_out=leases if slab_pool is not None else None,
+        )
+        reader.verify_unchanged()
         if h_check is not None:
-            raw_bytes = reader.read_raw_span(k)
-            h_check.update(k.encode("utf-8"))
-            h_check.update(b"\x00")
-            h_check.update(raw_bytes)
-            dt_t = _ST_DTYPE_TO_TORCH[dt_str]
-            tensors[k] = (
-                torch.empty(shp, dtype=dt_t)
-                if len(raw_bytes) == 0
-                else torch.frombuffer(bytearray(raw_bytes), dtype=dt_t).reshape(shp)
-            )
-        else:
-            tensors[k] = reader.get_tensor(k)
-    reader.verify_unchanged()
-    if h_check is not None:
-        got_dig = h_check.hexdigest()
-        if got_dig != expected_layer_digest:
-            raise RuntimeError(
-                f"Pinned MoE layer {layer_idx} failed per-layer SHA-256 verification "
-                f"({got_dig[:12]} != {expected_layer_digest[:12]})"
-            )
-    heads = _parse_heads_from_dict(
-        tensors,
-        layer_idx,
-        num_heads,
-        expected_num_experts=expected_num_experts,
-        expected_d_head=expected_d_head,
-        expected_d_expert=expected_d_expert,
-    )
-    del tensors
-    if key_prefix is None:
-        if hasattr(os, "POSIX_FADV_DONTNEED"):
-            _advise_fd(fd, reader.file_size, os.POSIX_FADV_DONTNEED)
-    elif span_starts and span_ends:
-        reader.advise_dontneed_range(min(span_starts), max(span_ends))
-    return heads
+            got_dig = h_check.hexdigest()
+            if got_dig != expected_layer_digest:
+                raise RuntimeError(
+                    f"Pinned MoE layer {layer_idx} failed per-layer SHA-256 verification "
+                    f"({got_dig[:12]} != {expected_layer_digest[:12]})"
+                )
+        heads = _parse_heads_from_dict(
+            tensors,
+            layer_idx,
+            num_heads,
+            expected_num_experts=expected_num_experts,
+            expected_d_head=expected_d_head,
+            expected_d_expert=expected_d_expert,
+        )
+        del tensors
+    except BaseException:
+        for ls in leases:
+            ls.release()
+        raise
+    if not used_direct:
+        if key_prefix is None:
+            if hasattr(os, "POSIX_FADV_DONTNEED"):
+                _advise_fd(fd, reader.file_size, os.POSIX_FADV_DONTNEED)
+        elif span_starts and span_ends:
+            reader.advise_dontneed_range(min(span_starts), max(span_ends))
+    return _LeasedHeadsList(heads, leases) if leases else heads
 
 
 def _close_pinned_resources(shard_fds: dict[int, int], lock_box: list[Optional[int]]) -> None:
@@ -617,6 +1107,7 @@ class Magi2MoELayerStreamer:
         self._owns_lock = bool(owns_lock)
         self._unified_single_file = bool(unified_single_file)
         self._unified_reader: Optional[_PinnedSafeTensorsReader] = None
+        self._slab_pool: Optional[_ReusableAlignedSlabPool] = _ReusableAlignedSlabPool(max_slots=2)
 
         self._shard_paths: dict[int, Path] = {}
         self._shard_fds: dict[int, int] = {}
@@ -924,6 +1415,15 @@ class Magi2MoELayerStreamer:
     def _load_heads_from_disk(self, layer_idx: int) -> list[Fitq2HeadWeights]:
         fd = self._shard_fds.get(layer_idx)
         kp = f"block.layers.{layer_idx}.mlp.heads." if self._unified_single_file else None
+        is_ephemeral = (
+            self.mode == "nvme_streaming"
+            or (
+                self.mode == "hybrid"
+                and layer_idx not in self._ram_resident_plan
+                and layer_idx not in self._gpu_resident_plan
+            )
+        )
+        use_pool = self._slab_pool if is_ephemeral else None
         if fd is not None and _SUPPORTS_PREAD:
             heads = _read_heads_from_pinned_fd(
                 fd,
@@ -939,6 +1439,7 @@ class Magi2MoELayerStreamer:
                 reader=self._unified_reader,
                 key_prefix=kp,
                 io_threads=self.io_threads,
+                slab_pool=use_pool,
             )
         else:
             heads = _read_heads_eager_evict(
@@ -964,7 +1465,12 @@ class Magi2MoELayerStreamer:
         fut.cancel()
         if wait or fut.done():
             try:
-                _ = fut.result()
+                res = fut.result()
+                leases = getattr(res, "leases", None)
+                del res
+                if leases:
+                    for ls in leases:
+                        ls.release()
             except (CancelledError, InterruptedError, Exception):
                 pass
 
@@ -1162,14 +1668,43 @@ class Magi2MoELayerStreamer:
             had_error = True
             raise
         finally:
+            leases = getattr(heads, "leases", None)
+            if (
+                not had_error
+                and not admitted_to_ram
+                and not leases
+                and bank is not None
+                and self.mode == "hybrid"
+                and layer_idx in self._gpu_resident_plan
+            ):
+                l_bytes = int(self.layer_bytes.get(layer_idx, 0))
+                avail_now = _available_host_ram_bytes()
+                reserve_ok = (
+                    self._ram_reserve_bytes == 0
+                    or (avail_now is not None and avail_now >= self._ram_reserve_bytes)
+                )
+                if reserve_ok:
+                    with self._lock:
+                        if (
+                            layer_idx not in self._gpu_cached_active
+                            and layer_idx not in self._resident_banks
+                            and (self._resident_bytes + l_bytes) <= self._ram_cache_budget
+                        ):
+                            self._resident_banks[layer_idx] = bank
+                            self._resident_bytes += l_bytes
+                            admitted_to_ram = True
+
             if not admitted_to_ram:
                 bank = None
                 heads = None
+                if leases:
+                    for ls in leases:
+                        ls.release()
             if had_error:
                 self._cancel_prefetch(wait=True)
             with self._lock:
                 self.stats["layers_released"] += 1
-            if not admitted_to_ram and layer_idx == (self.moe_layers[-1] if self.moe_layers else -1):
+            if not admitted_to_ram and not leases and layer_idx == (self.moe_layers[-1] if self.moe_layers else -1):
                 gc.collect()
 
     def close(self) -> None:
@@ -1199,7 +1734,13 @@ class Magi2MoELayerStreamer:
                 with self._lock:
                     self._closed = True
                     self._resident_banks.clear()
+                    if self._unified_reader is not None:
+                        self._unified_reader.close_direct_fd()
                     self._unified_reader = None
+                    slab_pool = self._slab_pool
+                    self._slab_pool = None
+                if slab_pool is not None:
+                    slab_pool.close()
                 if self._resource_finalizer is not None:
                     self._resource_finalizer.detach()
                 if self._owns_fds:

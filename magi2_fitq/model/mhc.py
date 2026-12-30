@@ -13,6 +13,11 @@ from torch import nn
 import torch.nn.functional as F
 
 from ..config import Magi2MHCConfig, SwigluLayout
+from ..kernels.triton_mhc import (
+    can_use_triton_mhc,
+    triton_flagship_mhc_post,
+    triton_flagship_mhc_pre,
+)
 from ..loader.lora import get_active_lora_stack
 
 
@@ -512,12 +517,38 @@ class FlagshipHyperConnection(nn.Module):
         chunk_rows: Optional[int] = None,
         exec_device: Optional[torch.device] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        run_dev = s.device if exec_device is None else torch.device(exec_device)
+        move = run_dev != s.device
+        lora_stack = get_active_lora_stack()
+        has_proj_lora = bool(
+            lora_stack is not None
+            and getattr(self.proj, "_lora_path", None)
+            and lora_stack.get_linear(self.proj._lora_path)
+        )
+        if not move and not has_proj_lora and can_use_triton_mhc(s):
+            proj_w = self.proj.weight
+            proj_mw = list(self.proj.modality_weights) if self.proj.modality_weights is not None else None
+            w_on_dev = (
+                all(p.device == s.device for p in proj_mw)
+                if proj_mw is not None
+                else (proj_w is not None and proj_w.device == s.device)
+            )
+            if w_on_dev and self.bias.device == s.device:
+                return triton_flagship_mhc_pre(
+                    s,
+                    proj_w,
+                    proj_mw,
+                    self.bias,
+                    ctx.sizes,
+                    self.proj.num_modality,
+                    sinkhorn_iters=self.sinkhorn_iters,
+                    sinkhorn_eps=self.sinkhorn_eps,
+                )
+
         t, n, c = s.shape[0], self.n, s.shape[2]
         h_post = torch.empty((t, n), dtype=s.dtype, device=s.device)
         h_res = torch.empty((t, n, n), dtype=s.dtype, device=s.device)
         mixed = torch.empty((t, c), dtype=s.dtype, device=s.device)
-        run_dev = s.device if exec_device is None else torch.device(exec_device)
-        move = run_dev != s.device
         step = _MHC_TOKEN_CHUNK if chunk_rows is None else max(1, int(chunk_rows))
 
         # Use thread-local read-only weight copies on `run_dev` instead of mutating `self.proj.to(run_dev)`
@@ -669,6 +700,13 @@ class FlagshipHyperConnection(nn.Module):
 
     @staticmethod
     def post(s: torch.Tensor, out: torch.Tensor, h_post: torch.Tensor, h_res: torch.Tensor) -> torch.Tensor:
+        if (
+            can_use_triton_mhc(s, out, h_post, h_res)
+            and out.dtype == torch.bfloat16
+            and h_post.dtype == torch.bfloat16
+            and h_res.dtype == torch.bfloat16
+        ):
+            return triton_flagship_mhc_post(s, out, h_post, h_res, inplace=False)
         t = s.shape[0]
         if t <= _MHC_TOKEN_CHUNK:
             spread = torch.einsum("tn,tc->tnc", h_post.float(), out.float())
@@ -694,6 +732,14 @@ class FlagshipHyperConnection(nn.Module):
         t, n, c = int(s.shape[0]), int(s.shape[1]), int(s.shape[2])
         run_dev = s.device if exec_device is None else torch.device(exec_device)
         move = run_dev != s.device
+        if (
+            not move
+            and can_use_triton_mhc(s, out, h_post, h_res)
+            and out.dtype == torch.bfloat16
+            and h_post.dtype == torch.bfloat16
+            and h_res.dtype == torch.bfloat16
+        ):
+            return triton_flagship_mhc_post(s, out, h_post, h_res, inplace=True)
         use_pin = move and run_dev.type == "cuda" and t > 0
         s_lease: Optional[PinnedBufferLease] = None
         out_lease: Optional[PinnedBufferLease] = None

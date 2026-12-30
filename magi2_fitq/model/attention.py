@@ -656,10 +656,10 @@ def attention_query_block(
                 return (out_s[0].transpose(0, 1).float() * w.unsqueeze(-1)).to(q.dtype)
             return out_s[0].transpose(0, 1).to(q.dtype)
 
-    # Fast zero-KV-expansion native ATen FlashAttention-2 path (handles BOTH sinks != None and sinks is None!)
+    # Fast zero-KV-expansion native ATen FlashAttention-2 path (PyTorch built-in SDPA Flash backend;
+    # handles BOTH sinks != None and sinks is None across auto/flash/sdpa without Python FP32 fallback!)
     if (
-        get_attention_backend() != "sdpa"
-        and q.is_cuda
+        q.is_cuda
         and q.dtype in (torch.float16, torch.bfloat16)
         and head_dim <= 256
         and torch.cuda.get_device_capability(q.device)[0] >= 8
@@ -786,8 +786,7 @@ def attention_query_block_with_lse(
             if lse_s is not None:
                 return out_s[0].transpose(0, 1).float(), lse_s[0, :, :b_len].float().transpose(0, 1)
     if (
-        get_attention_backend() != "sdpa"
-        and q.is_cuda
+        q.is_cuda
         and q.dtype in (torch.float16, torch.bfloat16)
         and head_dim <= 256
         and torch.cuda.get_device_capability(q.device)[0] >= 8
@@ -941,7 +940,7 @@ def attention_with_sinks(
     if ext_out is not None:
         return ext_out
 
-    if sinks is not None and get_attention_backend() != "sdpa":
+    if sinks is not None:
         nat_out = _try_native_flash_attention_with_sinks(q, k, v, sinks, valid)
         if nat_out is not None:
             return nat_out

@@ -775,6 +775,14 @@ class Magi2ModelHandle:
     def close(self) -> None:
         if not self._owns_resources:
             return
+        try:
+            base = self.base_model
+            stager = getattr(base, "_core_stager", None)
+            if stager is not None:
+                stager.close()
+                base._core_stager = None
+        except Exception:
+            pass
         if self._finalizer is not None:
             self._finalizer.detach()
         if self.resources is not None:

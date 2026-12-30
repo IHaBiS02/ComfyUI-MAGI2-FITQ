@@ -4,8 +4,12 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 import math
-from typing import Any, Optional
+import threading
+from typing import Any, Iterator, Optional
+import weakref
 
 import torch
 from torch import nn
@@ -33,6 +37,258 @@ from .rope import FourierRope
 
 
 _ADAPTER_TOKEN_CHUNK = 4096
+_CORE_STAGE_PIN_CHUNK_BYTES = 64 << 20  # 2x64 MiB alternating pinned slabs -> 128 MiB max pinned RAM
+_CORE_PREFETCH_MIN_HEADROOM_BYTES = 2 << 30  # Only async-prefetch next Core layer when >= 2 GiB free VRAM
+
+
+def _collect_cpu_module_leaves(
+    module: nn.Module,
+) -> tuple[list[tuple[nn.Module, str, nn.Parameter]], list[tuple[nn.Module, str, torch.Tensor]], int]:
+    """Collect all CPU parameters & buffers in `module` without mutating any tensor."""
+    params: list[tuple[nn.Module, str, nn.Parameter]] = []
+    bufs: list[tuple[nn.Module, str, torch.Tensor]] = []
+    seen_ids: set[int] = set()
+    total_bytes = 0
+    for mod in module.modules():
+        for name, p in mod._parameters.items():
+            if p is not None and p.device.type == "cpu":
+                params.append((mod, name, p))
+                pid = id(p)
+                if pid not in seen_ids:
+                    seen_ids.add(pid)
+                    total_bytes += int(p.numel()) * int(p.element_size())
+        for name, b in mod._buffers.items():
+            if b is not None and b.device.type == "cpu":
+                bufs.append((mod, name, b))
+                bid = id(b)
+                if bid not in seen_ids:
+                    seen_ids.add(bid)
+                    total_bytes += int(b.numel()) * int(b.element_size())
+    return params, bufs, total_bytes
+
+
+class _ZeroD2HCoreStager:
+    """Zero-D2H, non-mutating async Core layer stager for CUDA `core_offload='layer'`.
+
+    Keeps original read-only CPU weights permanently untouched on CPU, streams each layer's
+    weights onto CUDA via 2x64 MiB alternating pinned staging buffers on a dedicated copy stream
+    (overlapping Layer `L+1` H2D with Layer `L` GPU compute when VRAM allows), swaps parameter/buffer
+    references for O(1) mount, and unconditionally restores CPU references on exit (ZERO D2H copy!).
+    """
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = torch.device(device)
+        self._copy_stream = torch.cuda.Stream(device=self.device)
+        self._pin_slots: list[torch.Tensor] = []
+        self._pin_events: list[torch.cuda.Event] = []
+        self._pin_busy: list[bool] = [False, False]
+        self._pin_cursor: int = 0
+        self._pin_failed: bool = False
+        self._executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="magi2-core-h2d"
+        )
+        self._prefetch_idx: Optional[int] = None
+        self._prefetch_fut: Optional[Future[Optional[tuple[dict[int, torch.Tensor], torch.cuda.Event]]]] = None
+        self._lock = threading.Lock()
+        self._finalizer = weakref.finalize(self, _shutdown_core_stager_executor, self._executor)
+
+    def drain_prefetch(self) -> None:
+        with self._lock:
+            fut = self._prefetch_fut
+            self._prefetch_fut = None
+            self._prefetch_idx = None
+        if fut is not None:
+            try:
+                _ = fut.result()
+            except Exception:
+                pass
+
+    def _ensure_pin_slots(self) -> bool:
+        if self._pin_failed:
+            return False
+        if not self._pin_slots:
+            try:
+                self._pin_slots = [
+                    torch.empty((_CORE_STAGE_PIN_CHUNK_BYTES,), dtype=torch.uint8, pin_memory=True),
+                    torch.empty((_CORE_STAGE_PIN_CHUNK_BYTES,), dtype=torch.uint8, pin_memory=True),
+                ]
+                self._pin_events = [torch.cuda.Event(), torch.cuda.Event()]
+                self._pin_busy = [False, False]
+            except RuntimeError:
+                self._pin_failed = True
+                return False
+        return True
+
+    def _copy_tensor_to_gpu(self, cpu_t: torch.Tensor) -> torch.Tensor:
+        # Plain contiguous dense tensors >= 1 MiB stream through alternating pinned slabs at full PCIe DMA speed.
+        nbytes = int(cpu_t.numel()) * int(cpu_t.element_size())
+        if (
+            type(cpu_t) is torch.Tensor
+            and not cpu_t.is_pinned()
+            and nbytes >= (1 << 20)
+            and self._ensure_pin_slots()
+        ):
+            src = cpu_t.detach()
+            if not src.is_contiguous():
+                src = src.contiguous()
+            src_u8 = src.view(torch.uint8).reshape(-1)
+            with torch.cuda.stream(self._copy_stream):
+                gpu_u8 = torch.empty((nbytes,), dtype=torch.uint8, device=self.device)
+            off = 0
+            while off < nbytes:
+                chunk = min(_CORE_STAGE_PIN_CHUNK_BYTES, nbytes - off)
+                slot_i = self._pin_cursor
+                self._pin_cursor = 1 - slot_i
+                if self._pin_busy[slot_i]:
+                    self._pin_events[slot_i].synchronize()
+                    self._pin_busy[slot_i] = False
+                pin_v = self._pin_slots[slot_i][:chunk]
+                pin_v.copy_(src_u8[off : off + chunk])
+                with torch.cuda.stream(self._copy_stream):
+                    gpu_u8[off : off + chunk].copy_(pin_v, non_blocking=True)
+                    self._pin_events[slot_i].record(self._copy_stream)
+                self._pin_busy[slot_i] = True
+                off += chunk
+            return gpu_u8.view(src.dtype).view(src.shape)
+        with torch.cuda.stream(self._copy_stream):
+            return cpu_t.detach().to(device=self.device, non_blocking=True)
+
+    def _stage_module_sync(
+        self,
+        module: nn.Module,
+        *,
+        catch_oom: bool = False,
+    ) -> Optional[tuple[dict[int, torch.Tensor], torch.cuda.Event]]:
+        params, bufs, _ = _collect_cpu_module_leaves(module)
+        gpu_map: dict[int, torch.Tensor] = {}
+        try:
+            with torch.cuda.device(self.device), torch.inference_mode(False), torch.no_grad():
+                for _, _, p in params:
+                    pid = id(p)
+                    if pid not in gpu_map:
+                        gpu_map[pid] = self._copy_tensor_to_gpu(p.data)
+                for _, _, b in bufs:
+                    bid = id(b)
+                    if bid not in gpu_map:
+                        gpu_map[bid] = self._copy_tensor_to_gpu(b)
+                ready_ev = torch.cuda.Event()
+                ready_ev.record(self._copy_stream)
+            return gpu_map, ready_ev
+        except torch.cuda.OutOfMemoryError:
+            gpu_map.clear()
+            if catch_oom:
+                return None
+            raise
+
+    def schedule_prefetch(self, layer_idx: int, module: nn.Module) -> None:
+        if self._executor is None:
+            return
+        _, _, need_b = _collect_cpu_module_leaves(module)
+        try:
+            free_b, _ = torch.cuda.mem_get_info(self.device)
+            cached_unused = max(
+                0,
+                int(torch.cuda.memory_reserved(self.device)) - int(torch.cuda.memory_allocated(self.device)),
+            )
+            if (int(free_b) + cached_unused) < (need_b + _CORE_PREFETCH_MIN_HEADROOM_BYTES):
+                return
+        except RuntimeError:
+            return
+        with self._lock:
+            if self._prefetch_fut is not None:
+                if self._prefetch_idx == int(layer_idx):
+                    return
+                stale = self._prefetch_fut
+                self._prefetch_fut = None
+                self._prefetch_idx = None
+            else:
+                stale = None
+        if stale is not None:
+            try:
+                _ = stale.result()
+            except Exception:
+                pass
+        with self._lock:
+            if self._prefetch_fut is not None or self._executor is None:
+                return
+            self._prefetch_idx = int(layer_idx)
+            self._prefetch_fut = self._executor.submit(self._stage_module_sync, module, catch_oom=True)
+
+    @contextmanager
+    def mount_module(
+        self,
+        module: nn.Module,
+        *,
+        layer_idx: Optional[int] = None,
+        next_layer: Optional[tuple[int, nn.Module]] = None,
+    ) -> Iterator[None]:
+        staged: Optional[tuple[dict[int, torch.Tensor], torch.cuda.Event]] = None
+        fut = None
+        with self._lock:
+            if layer_idx is not None and self._prefetch_idx == int(layer_idx) and self._prefetch_fut is not None:
+                fut = self._prefetch_fut
+                self._prefetch_idx = None
+                self._prefetch_fut = None
+        if fut is not None:
+            staged = fut.result()
+        if staged is None:
+            staged = self._stage_module_sync(module, catch_oom=False)
+        assert staged is not None
+        gpu_map, ready_ev = staged
+        params, bufs, _ = _collect_cpu_module_leaves(module)
+        compute_stream = torch.cuda.current_stream(self.device)
+        compute_stream.wait_event(ready_ev)
+        for gt in gpu_map.values():
+            if gt.is_cuda:
+                gt.record_stream(compute_stream)
+
+        saved_params: list[tuple[nn.Module, str, nn.Parameter]] = []
+        saved_bufs: list[tuple[nn.Module, str, torch.Tensor]] = []
+        had_err = False
+        try:
+            with torch.inference_mode(False), torch.no_grad():
+                for mod, name, orig_p in params:
+                    saved_params.append((mod, name, orig_p))
+                    mod._parameters[name] = nn.Parameter(gpu_map[id(orig_p)], requires_grad=False)
+                for mod, name, orig_b in bufs:
+                    saved_bufs.append((mod, name, orig_b))
+                    mod._buffers[name] = gpu_map[id(orig_b)]
+            if next_layer is not None:
+                self.schedule_prefetch(next_layer[0], next_layer[1])
+            yield
+        except BaseException:
+            had_err = True
+            raise
+        finally:
+            with torch.inference_mode(False), torch.no_grad():
+                for mod, name, orig_p in saved_params:
+                    mod._parameters[name] = orig_p
+                for mod, name, orig_b in saved_bufs:
+                    mod._buffers[name] = orig_b
+            gpu_map.clear()
+            if had_err:
+                self.drain_prefetch()
+
+    def close(self) -> None:
+        self._finalizer.detach()
+        self.drain_prefetch()
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
+        try:
+            self._copy_stream.synchronize()
+        except Exception:
+            pass
+        self._pin_slots.clear()
+        self._pin_events.clear()
+
+
+def _shutdown_core_stager_executor(executor: Optional[ThreadPoolExecutor]) -> None:
+    if executor is not None:
+        try:
+            executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
 
 
 def estimate_activation_vram_bytes(
@@ -968,6 +1224,10 @@ class Magi2Transformer(nn.Module):
 
     def reset_buffers(self) -> None:
         self.pre_adapter.rope.reset_buffers()
+        stager = getattr(self, "_core_stager", None)
+        if stager is not None:
+            stager.close()
+            self._core_stager = None
 
     def to(self, *args, **kwargs):
         device, dtype, _, _ = torch._C._nn._parse_to(*args, **kwargs)
@@ -1110,14 +1370,25 @@ class Magi2Transformer(nn.Module):
             modality = modality.to(offload_dev)
             if time_features is not None:
                 time_features = time_features.to(offload_dev)
-            try:
-                with torch.inference_mode(False), torch.no_grad():
-                    self.pre_adapter.to(offload_dev)
-                rope = self.pre_adapter.rope(coords)
-                hidden = self.pre_adapter(x, text, modality, out_dtype=self.compute_dtype)
-            finally:
-                with torch.inference_mode(False), torch.no_grad():
-                    self.pre_adapter.to(torch.device("cpu"))
+            if offload_dev.type == "cuda" and not torch.is_grad_enabled():
+                stager = getattr(self, "_core_stager", None)
+                if stager is None or stager.device != offload_dev:
+                    if stager is not None:
+                        stager.close()
+                    stager = _ZeroD2HCoreStager(offload_dev)
+                    self._core_stager = stager
+                with stager.mount_module(self.pre_adapter):
+                    rope = self.pre_adapter.rope(coords)
+                    hidden = self.pre_adapter(x, text, modality, out_dtype=self.compute_dtype)
+            else:
+                try:
+                    with torch.inference_mode(False), torch.no_grad():
+                        self.pre_adapter.to(offload_dev)
+                    rope = self.pre_adapter.rope(coords)
+                    hidden = self.pre_adapter(x, text, modality, out_dtype=self.compute_dtype)
+                finally:
+                    with torch.inference_mode(False), torch.no_grad():
+                        self.pre_adapter.to(torch.device("cpu"))
         else:
             rope = self.pre_adapter.rope(coords)
             hidden = self.pre_adapter(x, text, modality, out_dtype=self.compute_dtype)
@@ -1259,6 +1530,27 @@ class Magi2Transformer(nn.Module):
         local_spec = self.build_local_attn_spec(coords, modality, valid)
         if offload_dev is not None:
             modality_dev = modality.to(offload_dev)
+            if offload_dev.type == "cuda" and not torch.is_grad_enabled():
+                stager = getattr(self, "_core_stager", None)
+                if stager is None or stager.device != offload_dev:
+                    if stager is not None:
+                        stager.close()
+                    stager = _ZeroD2HCoreStager(offload_dev)
+                    self._core_stager = stager
+                num_l = len(self.block.layers)
+                for l_idx, layer in enumerate(self.block.layers):
+                    nxt = (l_idx + 1, self.block.layers[l_idx + 1]) if (l_idx + 1 < num_l) else None
+                    with stager.mount_module(layer, layer_idx=l_idx, next_layer=nxt):
+                        hidden = layer(
+                            hidden,
+                            rope,
+                            ctx,
+                            local_attn_spec=local_spec,
+                            inplace_state=True,
+                        )
+                hidden = hidden[ctx.inv_perm]
+                with stager.mount_module(self.post_adapter):
+                    return self.post_adapter(hidden, modality_dev)
             for layer in self.block.layers:
                 try:
                     with torch.inference_mode(False), torch.no_grad():

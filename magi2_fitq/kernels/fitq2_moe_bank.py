@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import logging
+import queue
 import threading
 from typing import Callable, Literal, Optional
 
@@ -18,6 +19,8 @@ from .triton_grouped_int8 import (
     grouped_int8_gemm,
     grouped_int8_gemm_swiglu7,
     route_head_tokens,
+    route_head_tokens_with_order,
+    triton_moe_weighted_sum,
     will_use_triton_grouped_int8,
 )
 
@@ -27,6 +30,8 @@ DecodeGranularity = Literal["auto", "full_head", "expert_group"]
 _DECODE_STREAMS_LOCK = threading.Lock()
 _DECODE_STREAMS: dict[int, torch.cuda.Stream] = {}
 _D2H_STREAMS: dict[int, torch.cuda.Stream] = {}
+_HEAD_RING_LOCK = threading.Lock()
+_HEAD_H2D_RINGS: dict[int, "_PinnedHeadH2DRing"] = {}
 _MOE_PIN_POOL = LeasedPinnedBufferPool(max_idle_per_key=8)
 _MOE_EXEC_STATS_LOCK = threading.Lock()
 _MOE_EXEC_STATS: dict[str, int | str] = {
@@ -541,6 +546,216 @@ def _get_d2h_stream(device: torch.device) -> torch.cuda.Stream:
             stream = torch.cuda.Stream(device=device)
             _D2H_STREAMS[dev_idx] = stream
         return stream
+
+
+_HEAD_TENSOR_FIELDS = (
+    "w13_streams",
+    "w13_s_row",
+    "w13_sign_in",
+    "w2_streams",
+    "w2_s_row",
+    "w2_sign_in",
+)
+
+
+class _HeadRingSlot:
+    __slots__ = ("host", "gpu", "copied", "used", "copying")
+
+    def __init__(self) -> None:
+        self.host: dict[str, torch.Tensor] = {}
+        self.gpu: dict[str, torch.Tensor] = {}
+        self.copied = torch.cuda.Event()
+        self.used = torch.cuda.Event()
+        self.copying: bool = False
+
+    def ensure_host(self, name: str, nbytes: int) -> torch.Tensor:
+        buf = self.host.get(name)
+        if buf is None or int(buf.numel()) < nbytes:
+            buf = torch.empty((nbytes,), dtype=torch.uint8, pin_memory=True)
+            self.host[name] = buf
+        return buf
+
+    def ensure_gpu(self, name: str, nbytes: int, device: torch.device) -> torch.Tensor:
+        buf = self.gpu.get(name)
+        if buf is None or int(buf.numel()) < nbytes or buf.device != device:
+            buf = torch.empty((nbytes,), dtype=torch.uint8, device=device)
+            self.gpu[name] = buf
+        return buf
+
+    def clear_gpu(self) -> None:
+        self.gpu.clear()
+        self.copying = False
+
+
+class _PinnedHeadH2DRing:
+    """Per-device pre-allocated pinned-host + GPU ring buffer for GIL-free async MoE head H2D.
+
+    A background thread copies unpinned CPU head tensors into pinned host slots and launches
+    non-blocking PCIe DMA onto `copy_stream` 1-2 heads ahead of GPU compute, with zero per-step
+    allocations and instant OOM release.
+    """
+
+    def __init__(self, device: torch.device, slots: int = 3) -> None:
+        self.device = torch.device(device)
+        self.num_slots = max(2, int(slots))
+        self.use_lock = threading.Lock()
+        self._slots: list[_HeadRingSlot] = []
+        self._copy_stream = _get_decode_stream(self.device)
+        self._thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+        self._free_q: queue.Queue[Optional[_HeadRingSlot]] = queue.Queue()
+        self._ready_q: queue.Queue[tuple[Optional[int], Optional[_HeadRingSlot], object]] = queue.Queue()
+        self._held: Optional[_HeadRingSlot] = None
+
+    def _ensure_slots(self, heads: list["Fitq2HeadWeights"], active_slots: int) -> None:
+        sizes: dict[str, int] = {}
+        for hw in heads:
+            for name in _HEAD_TENSOR_FIELDS:
+                t = getattr(hw, name)
+                if t is not None and t.device != self.device:
+                    nb = int(t.numel()) * int(t.element_size())
+                    if nb > sizes.get(name, 0):
+                        sizes[name] = nb
+        count = max(2, min(self.num_slots, int(active_slots)))
+        while len(self._slots) < count:
+            self._slots.append(_HeadRingSlot())
+        with torch.cuda.device(self.device):
+            ev_main = torch.cuda.Event()
+            ev_main.record(torch.cuda.current_stream(self.device))
+            self._copy_stream.wait_event(ev_main)
+            with torch.cuda.stream(self._copy_stream):
+                for i in range(count):
+                    slot = self._slots[i]
+                    for name, nb in sizes.items():
+                        if nb > 0:
+                            slot.ensure_gpu(name, nb, self.device)
+
+    def start(self, heads: list["Fitq2HeadWeights"], *, active_slots: int = 3) -> None:
+        self.stop()
+        self._ensure_slots(heads, active_slots)
+        self._stop.clear()
+        self._free_q = queue.Queue()
+        self._ready_q = queue.Queue()
+        count = max(2, min(len(self._slots), int(active_slots)))
+        for i in range(count):
+            self._free_q.put(self._slots[i])
+        self._thread = threading.Thread(
+            target=self._feeder,
+            args=(heads,),
+            name=f"magi2-head-h2d-{self.device.index}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _feeder(self, heads: list["Fitq2HeadWeights"]) -> None:
+        try:
+            with torch.cuda.device(self.device), torch.inference_mode(False), torch.no_grad():
+                for h_idx, hw in enumerate(heads):
+                    slot = self._free_q.get()
+                    if slot is None or self._stop.is_set():
+                        return
+                    if slot.copying:
+                        slot.copied.synchronize()
+                        slot.copying = False
+                    staged_host: dict[str, torch.Tensor] = {}
+                    for name in _HEAD_TENSOR_FIELDS:
+                        t = getattr(hw, name)
+                        if t is None or t.device == self.device:
+                            continue
+                        nb = int(t.numel()) * int(t.element_size())
+                        if nb == 0:
+                            continue
+                        if t.is_pinned():
+                            staged_host[name] = t.contiguous()
+                        else:
+                            tc = t if t.is_contiguous() else t.contiguous()
+                            pin_u8 = slot.ensure_host(name, nb)[:nb]
+                            pin_u8.copy_(tc.view(torch.uint8).reshape(-1))
+                            staged_host[name] = pin_u8.view(tc.dtype).view(tc.shape)
+
+                    gpu_fields: dict[str, Optional[torch.Tensor]] = {}
+                    with torch.cuda.stream(self._copy_stream):
+                        self._copy_stream.wait_event(slot.used)
+                        for name in _HEAD_TENSOR_FIELDS:
+                            t = getattr(hw, name)
+                            if t is None:
+                                gpu_fields[name] = None
+                            elif t.device == self.device:
+                                gpu_fields[name] = t
+                            else:
+                                src = staged_host.get(name)
+                                if src is None:
+                                    gpu_fields[name] = t.to(self.device, non_blocking=True)
+                                else:
+                                    nb = int(src.numel()) * int(src.element_size())
+                                    dst = slot.ensure_gpu(name, nb, self.device)[:nb].view(src.dtype).view(src.shape)
+                                    dst.copy_(src, non_blocking=True)
+                                    gpu_fields[name] = dst
+                        slot.copied.record(self._copy_stream)
+                    slot.copying = True
+                    gpu_hw = Fitq2HeadWeights(
+                        code_w13=hw.code_w13,
+                        unit_w13=hw.unit_w13,
+                        rot_in_w13=hw.rot_in_w13,
+                        w13_streams=gpu_fields["w13_streams"],
+                        w13_s_row=gpu_fields["w13_s_row"],
+                        w13_sign_in=gpu_fields["w13_sign_in"],
+                        code_w2=hw.code_w2,
+                        unit_w2=hw.unit_w2,
+                        rot_in_w2=hw.rot_in_w2,
+                        w2_streams=gpu_fields["w2_streams"],
+                        w2_s_row=gpu_fields["w2_s_row"],
+                        w2_sign_in=gpu_fields["w2_sign_in"],
+                    )
+                    self._ready_q.put((h_idx, slot, gpu_hw))
+        except BaseException as exc:
+            self._ready_q.put((None, None, exc))
+
+    def get(self, expected_h: int) -> "Fitq2HeadWeights":
+        self.done()
+        got_h, slot, payload = self._ready_q.get()
+        if got_h != expected_h or slot is None:
+            self.stop()
+            if isinstance(payload, BaseException):
+                raise payload
+            raise RuntimeError(f"HeadH2DRing out-of-order head: expected {expected_h}, got {got_h}")
+        torch.cuda.current_stream(self.device).wait_event(slot.copied)
+        self._held = slot
+        assert isinstance(payload, Fitq2HeadWeights)
+        return payload
+
+    def done(self) -> None:
+        if self._held is not None:
+            self._held.used.record(torch.cuda.current_stream(self.device))
+            self._free_q.put(self._held)
+            self._held = None
+
+    def stop(self) -> None:
+        self.done()
+        if self._thread is not None:
+            self._stop.set()
+            self._free_q.put(None)
+            self._thread.join()
+            self._thread = None
+
+    def release_gpu_on_oom(self) -> None:
+        self.stop()
+        try:
+            self._copy_stream.synchronize()
+        except RuntimeError:
+            pass
+        for slot in self._slots:
+            slot.clear_gpu()
+
+
+def _get_head_h2d_ring(device: torch.device) -> _PinnedHeadH2DRing:
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    with _HEAD_RING_LOCK:
+        ring = _HEAD_H2D_RINGS.get(dev_idx)
+        if ring is None:
+            ring = _PinnedHeadH2DRing(device, slots=3)
+            _HEAD_H2D_RINGS[dev_idx] = ring
+        return ring
 
 
 @dataclass
@@ -1102,9 +1317,23 @@ def _execute_fitq2_head_with_plan(
         if plan.resolved_mode == "expert_major":
             # Modes C (full_head) & D (expert_group): global routing ONCE + head-shared input quant ONCE.
             max_rows = max(1, int(plan.activation_budget) // max(1, bytes_per_routed_row))
+            route_order: Optional[torch.Tensor] = None
+            topk_probs_2d: Optional[torch.Tensor] = None
             if precomputed_routing is not None:
                 gather_ids, probs_sorted, offsets = _slice_precomputed_routing_for_chunk(
                     precomputed_routing, 0, s_len, s_len, x_h.device
+                )
+            elif x_h.is_cuda and not has_lora_w2 and plan.decode_granularity == "full_head":
+                gather_ids, probs_sorted, offsets, route_order, topk_probs_2d = route_head_tokens_with_order(
+                    x_h,
+                    router_weight,
+                    expert_bias,
+                    top_k=top_k,
+                    route_scale=route_scale,
+                    score_func=score_func,
+                    route_norm=route_norm,
+                    norm_eps=norm_eps,
+                    stable_sort=stable_sort,
                 )
             else:
                 gather_ids, probs_sorted, offsets = route_head_tokens(
@@ -1121,11 +1350,10 @@ def _execute_fitq2_head_with_plan(
 
             offsets_list = offsets.tolist()
             routed_total = offsets_list[-1]
-            out_acc = torch.zeros((s_len, d_head), device=x_h.device, dtype=torch.float32)
 
             if routed_total == 0:
                 dead_skipped_local = num_experts
-                result = out_acc.to(x_h.dtype)
+                result = torch.zeros((s_len, d_head), device=x_h.device, dtype=x_h.dtype)
             else:
                 counts = [offsets_list[i + 1] - offsets_list[i] for i in range(num_experts)]
                 groups = _plan_expert_groups(counts, plan.max_group_experts, max_rows)
@@ -1154,41 +1382,135 @@ def _execute_fitq2_head_with_plan(
                     w13_s8 = predecoded_w13[0] if predecoded_w13 is not None else None
                     w2_s8 = predecoded_w2[0] if predecoded_w2 is not None else None
 
-                mega_hot_calls_local = _run_expert_groups_into_acc(
-                    x_src=x_h,
-                    a13_i8=a13_i8,
-                    x13_scale=x13_scale,
-                    sum_a13=sum_a13,
-                    gather_ids=gather_ids,
-                    probs_sorted=probs_sorted,
-                    offsets=offsets,
-                    offsets_list=offsets_list,
-                    groups=groups,
-                    out_acc=out_acc,
-                    head_weights=head_weights,
-                    eff13=eff13,
-                    raw_eff13=raw_eff13,
-                    eff2=eff2,
-                    raw_eff2=raw_eff2,
-                    rc13=rc13,
-                    rc2=rc2,
-                    d_head=d_head,
-                    d_expert=d_expert,
-                    max_rows=max_rows,
-                    uses_fused_w13_swiglu=uses_fused_w13_swiglu,
-                    swiglu_alpha=swiglu_alpha,
-                    swiglu_limit=swiglu_limit,
-                    swiglu_bias=swiglu_bias,
-                    interop=interop,
-                    hl_dev=hl_dev,
-                    has_lora_w13=has_lora_w13,
-                    has_lora_w2=has_lora_w2,
-                    gemm_autotune=gemm_autotune,
-                    w13_full=w13_s8,
-                    w2_full=w2_s8,
+                # Lock-free Triton weighted-sum fast path for Mode C single-group execution:
+                # writes w2 output in BF16 (2x less HBM write) and skips FP32 out_acc + atomic index_add_!
+                can_lockfree_scatter = (
+                    route_order is not None
+                    and topk_probs_2d is not None
+                    and not has_lora_w2
+                    and len(groups) == 1
+                    and not groups[0][2]
+                    and offsets_list[groups[0][0]] == 0
+                    and offsets_list[groups[0][1]] == s_len * int(top_k)
+                    and w13_s8 is not None
+                    and w2_s8 is not None
+                    and uses_triton_w2
                 )
-                del a13_i8, x13_scale, sum_a13, gather_ids, probs_sorted, offsets
-                result = out_acc.to(x_h.dtype)
+                if can_lockfree_scatter:
+                    e0, e1, _ = groups[0]
+                    local_offsets = offsets[e0 : e1 + 1]
+                    if uses_fused_w13_swiglu:
+                        hidden_g = grouped_int8_gemm_swiglu7(
+                            a13_i8,
+                            x13_scale,
+                            w13_s8[e0:e1],
+                            eff13[e0:e1],
+                            gather_ids,
+                            local_offsets,
+                            swiglu_alpha=swiglu_alpha,
+                            swiglu_limit=swiglu_limit,
+                            swiglu_bias=swiglu_bias,
+                            rem_centre=rc13,
+                            sum_a=sum_a13,
+                            w_raw_eff_scale=raw_eff13[e0:e1],
+                            out_dtype=x_h.dtype,
+                            t_total=routed_total,
+                            autotune=gemm_autotune,
+                        )
+                    else:
+                        gate_up_g = grouped_int8_gemm(
+                            a13_i8,
+                            x13_scale,
+                            w13_s8[e0:e1],
+                            eff13[e0:e1],
+                            gather_ids,
+                            local_offsets,
+                            rem_centre=rc13,
+                            sum_a=sum_a13,
+                            w_raw_eff_scale=raw_eff13[e0:e1],
+                            out_dtype=torch.float32,
+                            t_total=routed_total,
+                            autotune=gemm_autotune,
+                        )
+                        if has_lora_w13:
+                            assert hl_dev is not None
+                            hl_dev.apply_w13_inplace(
+                                gate_up_g, x_h, gather_ids, offsets_list[e0 : e1 + 1], expert_offset=e0
+                            )
+                        g_part, u_part = gate_up_g.chunk(2, dim=-1)
+                        hidden_g = swiglu7_pair(
+                            g_part, u_part, alpha=swiglu_alpha, limit=swiglu_limit, bias=swiglu_bias
+                        ).to(x_h.dtype)
+                        del gate_up_g, g_part, u_part
+                    w13_s8 = None
+                    a2_i8, x2_scale, sum_a2 = _quantize_act_head(
+                        hidden_g, head_weights.w2_sign_in, head_weights.rot_in_w2, interop
+                    )
+                    del hidden_g
+                    y_sorted_g = grouped_int8_gemm(
+                        a2_i8,
+                        x2_scale,
+                        w2_s8[e0:e1],
+                        eff2[e0:e1],
+                        None,
+                        local_offsets,
+                        rem_centre=rc2,
+                        sum_a=sum_a2,
+                        w_raw_eff_scale=raw_eff2[e0:e1],
+                        out_dtype=x_h.dtype,
+                        t_total=routed_total,
+                        autotune=gemm_autotune,
+                    )
+                    del a2_i8, x2_scale, sum_a2
+                    w2_s8 = None
+                    assert route_order is not None and topk_probs_2d is not None
+                    fast_res = triton_moe_weighted_sum(
+                        y_sorted_g, route_order, topk_probs_2d, out_dtype=x_h.dtype
+                    )
+                    if fast_res is not None:
+                        result = fast_res
+                    else:
+                        out_acc = torch.zeros((s_len, d_head), device=x_h.device, dtype=torch.float32)
+                        out_acc.index_add_(0, gather_ids.long(), y_sorted_g.float() * probs_sorted[:, None])
+                        result = out_acc.to(x_h.dtype)
+                    del y_sorted_g, local_offsets
+                else:
+                    out_acc = torch.zeros((s_len, d_head), device=x_h.device, dtype=torch.float32)
+                    mega_hot_calls_local = _run_expert_groups_into_acc(
+                        x_src=x_h,
+                        a13_i8=a13_i8,
+                        x13_scale=x13_scale,
+                        sum_a13=sum_a13,
+                        gather_ids=gather_ids,
+                        probs_sorted=probs_sorted,
+                        offsets=offsets,
+                        offsets_list=offsets_list,
+                        groups=groups,
+                        out_acc=out_acc,
+                        head_weights=head_weights,
+                        eff13=eff13,
+                        raw_eff13=raw_eff13,
+                        eff2=eff2,
+                        raw_eff2=raw_eff2,
+                        rc13=rc13,
+                        rc2=rc2,
+                        d_head=d_head,
+                        d_expert=d_expert,
+                        max_rows=max_rows,
+                        uses_fused_w13_swiglu=uses_fused_w13_swiglu,
+                        swiglu_alpha=swiglu_alpha,
+                        swiglu_limit=swiglu_limit,
+                        swiglu_bias=swiglu_bias,
+                        interop=interop,
+                        hl_dev=hl_dev,
+                        has_lora_w13=has_lora_w13,
+                        has_lora_w2=has_lora_w2,
+                        gemm_autotune=gemm_autotune,
+                        w13_full=w13_s8,
+                        w2_full=w2_s8,
+                    )
+                    result = out_acc.to(x_h.dtype)
+                del a13_i8, x13_scale, sum_a13, gather_ids, probs_sorted, offsets, route_order, topk_probs_2d
         else:
             # Modes A (token_major + full_head) & B (token_major + expert_group)
             bytes_per_token = max(1, int(top_k) * bytes_per_routed_row)
@@ -1820,6 +2142,93 @@ class FITQMHLMoEBank:
                 finally:
                     hw_dev = None
             return out
+
+        # High-throughput pinned-host + GPU async head H2D ring buffer for unpinned CPU heads (Mode C / D).
+        if use_async and needs_packed_h2d and not predecode_next:
+            ring = _get_head_h2d_ring(device)
+            if ring.use_lock.acquire(blocking=False):
+                ring_active = False
+                ring_slots = 0
+                try:
+                    h0 = self.heads[0]
+                    head_packed_b = sum(
+                        int(getattr(h0, f).numel()) * int(getattr(h0, f).element_size())
+                        for f in _HEAD_TENSOR_FIELDS
+                        if getattr(h0, f) is not None
+                    )
+                    free_b, _ = torch.cuda.mem_get_info(device)
+                    cached_unused = max(
+                        0,
+                        int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device)),
+                    )
+                    eff_free = int(free_b) + cached_unused
+                    if eff_free >= (head_packed_b * 3 + (3 << 30)):
+                        ring_slots = 3
+                    elif eff_free >= (head_packed_b * 2 + (1536 << 20)):
+                        ring_slots = 2
+                    if ring_slots >= 2:
+                        ring.start(self.heads, active_slots=ring_slots)
+                        ring_active = True
+                except RuntimeError:
+                    ring.release_gpu_on_oom()
+                    ring_active = False
+
+                if ring_active:
+                    oom_dropped = False
+
+                    def _drop_ring_on_oom() -> None:
+                        nonlocal oom_dropped
+                        if not oom_dropped:
+                            oom_dropped = True
+                            ring.release_gpu_on_oom()
+
+                    try:
+                        with torch.cuda.device(device):
+                            for h in range(num_heads):
+                                if oom_dropped:
+                                    hw = self.heads[h]
+                                    hw_dev = hw if hw.w13_streams.device == device else hw.to(device)
+                                else:
+                                    hw_dev = ring.get(h)
+                                yh = _execute_head_with_oom_retry(
+                                    x_heads[:, h],
+                                    hw_dev,
+                                    rw[h],
+                                    None if eb is None else eb[h],
+                                    head_idx=h,
+                                    exec_device=device,
+                                    top_k=top_k,
+                                    route_scale=route_scale,
+                                    score_func=score_func,
+                                    route_norm=route_norm,
+                                    norm_eps=norm_eps,
+                                    swiglu_alpha=swiglu_alpha,
+                                    swiglu_limit=swiglu_limit,
+                                    swiglu_bias=swiglu_bias,
+                                    max_activation_bytes=max_activation_bytes,
+                                    interop=self.interop,
+                                    head_lora=None if head_loras is None else head_loras.get(h),
+                                    gemm_autotune=gemm_autotune,
+                                    moe_execution_mode=moe_execution_mode,
+                                    expert_group_size=expert_group_size,
+                                    decode_granularity=decode_granularity,
+                                    expert_double_buffer=expert_double_buffer,
+                                    on_oom_release=_drop_ring_on_oom,
+                                )
+                                out[:, h] = yh
+                                del yh
+                                if not oom_dropped:
+                                    ring.done()
+                        return out
+                    finally:
+                        ring.stop()
+                        try:
+                            torch.cuda.current_stream(device).wait_stream(ring._copy_stream)
+                        except RuntimeError:
+                            pass
+                        ring.use_lock.release()
+                else:
+                    ring.use_lock.release()
 
         with torch.cuda.device(device):
             compute_stream = torch.cuda.current_stream(device)

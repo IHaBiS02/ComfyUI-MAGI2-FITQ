@@ -431,6 +431,98 @@ def route_head_tokens(
     return gather_ids, probs_sorted, offsets
 
 
+def route_head_tokens_with_order(
+    x_h: torch.Tensor,
+    router_weight: torch.Tensor,
+    expert_bias: Optional[torch.Tensor],
+    *,
+    top_k: int,
+    route_scale: float,
+    score_func: Literal["sigmoid", "softmax"] = "sigmoid",
+    route_norm: bool = True,
+    norm_eps: float = 1e-12,
+    stable_sort: bool = False,
+    route_chunk_tokens: int = 16384,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Same exact FP32 routing as `route_head_tokens`, also returning `(order, topk_probs [S, K])`
+    for lock-free Triton weighted-sum scatter in Mode C."""
+    if score_func not in ("sigmoid", "softmax"):
+        raise ValueError(f"Unsupported routing score_func: {score_func!r}")
+    s_len = int(x_h.shape[0])
+    num_experts = int(router_weight.shape[0])
+    k_val = int(top_k)
+    if s_len == 0 or k_val <= 0:
+        return (
+            torch.empty((0,), device=x_h.device, dtype=torch.int32),
+            torch.empty((0,), device=x_h.device, dtype=torch.float32),
+            torch.zeros((num_experts + 1,), device=x_h.device, dtype=torch.int64),
+            torch.empty((0,), device=x_h.device, dtype=torch.int64),
+            torch.empty((0, max(0, k_val)), device=x_h.device, dtype=torch.float32),
+        )
+    chunk_lim = int(route_chunk_tokens)
+    sort_key_dtype = torch.int16 if num_experts <= 32767 else torch.int32
+    if chunk_lim > 0 and s_len > max(32768, chunk_lim):
+        total_routed = s_len * k_val
+        all_sort_keys = torch.empty((total_routed,), device=x_h.device, dtype=sort_key_dtype)
+        all_probs = torch.empty((total_routed,), device=x_h.device, dtype=torch.float32)
+        counts_i32 = torch.zeros((num_experts,), device=x_h.device, dtype=torch.int32)
+        one_scalar = torch.ones((1,), device=x_h.device, dtype=torch.int32)
+        rw_f32_t = router_weight.float().t()
+        eb_f32 = None if expert_bias is None else expert_bias.float().unsqueeze(0)
+        scale_f = float(route_scale)
+        for t0 in range(0, s_len, chunk_lim):
+            t1 = min(t0 + chunk_lim, s_len)
+            logits = torch.matmul(x_h[t0:t1].float(), rw_f32_t)
+            scores = torch.sigmoid(logits) if score_func == "sigmoid" else F.softmax(logits, dim=-1)
+            choice_scores = scores + eb_f32 if eb_f32 is not None else scores
+            topk_ids = torch.topk(choice_scores, k=k_val, dim=-1).indices
+            tp = scores.gather(-1, topk_ids)
+            if route_norm:
+                tp = tp / tp.sum(dim=-1, keepdim=True).clamp_min(norm_eps)
+            tp = tp * scale_f
+            flat_chunk_ids = topk_ids.reshape(-1)
+            counts_i32.index_add_(0, flat_chunk_ids, one_scalar.expand_as(flat_chunk_ids))
+            r0, r1 = t0 * k_val, t1 * k_val
+            all_sort_keys[r0:r1] = flat_chunk_ids.to(sort_key_dtype)
+            all_probs[r0:r1] = tp.reshape(-1).float()
+            del logits, scores, choice_scores, topk_ids, tp, flat_chunk_ids
+        del rw_f32_t, eb_f32, one_scalar
+        order = torch.argsort(all_sort_keys, stable=bool(stable_sort))
+        del all_sort_keys
+        gather_ids = torch.div(order, k_val, rounding_mode="floor").to(torch.int32)
+        probs_sorted = all_probs[order].float()
+        topk_probs_2d = all_probs.view(s_len, k_val)
+        offsets = torch.zeros((num_experts + 1,), device=x_h.device, dtype=torch.int64)
+        offsets[1:] = counts_i32.to(torch.int64).cumsum(0)
+        return gather_ids, probs_sorted, offsets, order, topk_probs_2d
+
+    logits = torch.matmul(x_h.float(), router_weight.float().t())
+    scores = torch.sigmoid(logits) if score_func == "sigmoid" else F.softmax(logits, dim=-1)
+    choice_scores = scores + expert_bias.float().unsqueeze(0) if expert_bias is not None else scores
+    topk_ids = torch.topk(choice_scores, k=k_val, dim=-1).indices
+    topk_probs = scores.gather(-1, topk_ids)
+    if route_norm:
+        topk_probs = topk_probs / topk_probs.sum(dim=-1, keepdim=True).clamp_min(norm_eps)
+    topk_probs = (topk_probs * float(route_scale)).contiguous().float()
+    flat_ids = topk_ids.reshape(-1)
+    flat_probs = topk_probs.reshape(-1)
+    del logits, scores, choice_scores, topk_ids
+
+    ones = torch.ones((1,), device=x_h.device, dtype=torch.int32).expand_as(flat_ids)
+    counts = torch.zeros((num_experts,), device=x_h.device, dtype=torch.int32).index_add_(0, flat_ids, ones).to(
+        torch.int64
+    )
+    sort_keys = flat_ids.to(sort_key_dtype)
+    del flat_ids, ones
+    order = torch.argsort(sort_keys, stable=bool(stable_sort))
+    del sort_keys
+    gather_ids = torch.div(order, k_val, rounding_mode="floor").to(torch.int32)
+    probs_sorted = flat_probs[order].float()
+    offsets = torch.zeros((num_experts + 1,), device=x_h.device, dtype=torch.int64)
+    offsets[1:] = counts.cumsum(0)
+    return gather_ids, probs_sorted, offsets, order, topk_probs
+
+
 def grouped_int8_gemm_eager(
     a_i8: torch.Tensor,
     x_scale: torch.Tensor,
@@ -980,4 +1072,68 @@ def grouped_int8_gemm_swiglu7(
             run_fn=_launch_fused,
         )
         out = precomputed if precomputed is not None else _launch_fused(chosen_cfg)
+    return out
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _moe_weighted_sum_kernel(
+        y_ptr,
+        place_ptr,
+        probs_ptr,
+        out_ptr,
+        stride_y_m,
+        stride_out_m,
+        D: tl.constexpr,
+        TOP_K: tl.constexpr,
+        BD: tl.constexpr,
+    ):
+        """Lock-free gather-weighted sum: `out[token, d] = sum_{j=0..TOP_K-1} y[place[token, j], d] * probs[token, j]`."""
+        tok = tl.program_id(0).to(tl.int64)
+        col = tl.program_id(1) * BD + tl.arange(0, BD)
+        mask_d = col < D
+        acc = tl.zeros((BD,), dtype=tl.float32)
+        for j in tl.static_range(0, TOP_K):
+            row = tl.load(place_ptr + tok * TOP_K + j).to(tl.int64)
+            w = tl.load(probs_ptr + tok * TOP_K + j).to(tl.float32)
+            val = tl.load(y_ptr + row * stride_y_m + col, mask=mask_d, other=0.0).to(tl.float32)
+            acc += val * w
+        tl.store(out_ptr + tok * stride_out_m + col, acc.to(out_ptr.dtype.element_ty), mask=mask_d)
+
+
+def triton_moe_weighted_sum(
+    y_sorted: torch.Tensor,
+    order: torch.Tensor,
+    topk_probs: torch.Tensor,
+    *,
+    out_dtype: torch.dtype,
+) -> Optional[torch.Tensor]:
+    """Lock-free Triton weighted scatter-sum replacing FP32 atomic `index_add_` when all routed rows are present."""
+    if not _HAS_TRITON or not y_sorted.is_cuda or y_sorted.shape[0] == 0:
+        return None
+    tokens, top_k = int(topk_probs.shape[0]), int(topk_probs.shape[1])
+    d_head = int(y_sorted.shape[1])
+    if tokens * top_k != int(y_sorted.shape[0]) or int(order.shape[0]) != int(y_sorted.shape[0]):
+        return None
+    y_c = y_sorted if y_sorted.is_contiguous() else y_sorted.contiguous()
+    p_c = topk_probs.contiguous().float()
+    with torch.cuda.device(y_c.device):
+        place = torch.empty(int(order.shape[0]), device=y_c.device, dtype=torch.int32)
+        place[order] = torch.arange(int(order.shape[0]), device=y_c.device, dtype=torch.int32)
+        out = torch.empty((tokens, d_head), device=y_c.device, dtype=out_dtype)
+        bd = 256 if (d_head % 256) == 0 else (128 if (d_head % 128) == 0 else 64)
+        grid = (tokens, (d_head + bd - 1) // bd)
+        _moe_weighted_sum_kernel[grid](
+            y_c,
+            place,
+            p_c,
+            out,
+            y_c.stride(0),
+            out.stride(0),
+            D=d_head,
+            TOP_K=top_k,
+            BD=bd,
+            num_warps=4,
+        )
     return out
