@@ -15,7 +15,6 @@ import stat
 from typing import Any, Iterator, Literal, Optional, Sequence
 import weakref
 
-from safetensors import safe_open
 from safetensors.torch import load as load_safetensors_bytes
 import torch
 from torch import nn
@@ -76,9 +75,15 @@ from .nvme_streamer import (
     _available_host_ram_bytes,
     _stat_identity,
 )
+from .safe_io import (
+    O_RDONLY_BIN as _O_RDONLY_BIN,
+    SUPPORTS_POSITIONAL_FD_READ as _SUPPORTS_POSITIONAL_FD_READ,
+    ZeroMmapSafeTensorsReader,
+    read_safetensors_metadata,
+)
 
 
-_SUPPORTS_PREAD: bool = hasattr(os, "pread")
+_SUPPORTS_PREAD: bool = _SUPPORTS_POSITIONAL_FD_READ
 _SUPPORTS_DIRFD_OPEN: bool = (
     _SUPPORTS_PREAD
     and hasattr(os, "O_DIRECTORY")
@@ -1013,9 +1018,9 @@ def load_magi2_fitq2_checkpoint(
         name_or_path: str | Path, *, parent_dir_fd: Optional[int] = None
     ) -> tuple[int, tuple[int, int, int, int, int]]:
         if parent_dir_fd is not None:
-            fd = os.open(str(name_or_path), os.O_RDONLY | nofollow, dir_fd=parent_dir_fd)
+            fd = os.open(str(name_or_path), _O_RDONLY_BIN | nofollow, dir_fd=parent_dir_fd)
         else:
-            fd = os.open(str(name_or_path), os.O_RDONLY | nofollow)
+            fd = os.open(str(name_or_path), _O_RDONLY_BIN | nofollow)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
@@ -1027,7 +1032,7 @@ def load_magi2_fitq2_checkpoint(
 
     def _read_json_from_dirfd(parent_dir_fd: int, filename: str) -> Optional[dict[str, Any]]:
         try:
-            jfd = os.open(filename, os.O_RDONLY | nofollow, dir_fd=parent_dir_fd)
+            jfd = os.open(filename, _O_RDONLY_BIN | nofollow, dir_fd=parent_dir_fd)
         except FileNotFoundError:
             return None
         try:
@@ -1094,8 +1099,7 @@ def load_magi2_fitq2_checkpoint(
                     verified_unified_dict = load_safetensors_bytes(raw_sf_bytes)
                     del raw_sf_bytes
                 else:
-                    with safe_open(str(d_resolved), framework="pt", device="cpu") as sf_fh:
-                        meta = sf_fh.metadata() or {}
+                    meta = read_safetensors_metadata(d_resolved)
                 hdr_reader = None
 
             if meta.get("format") != FORMAT_VERSION or meta.get("layout") != UNIFIED_SINGLE_FILE_LAYOUT:
@@ -1131,7 +1135,7 @@ def load_magi2_fitq2_checkpoint(
                                 f"Unified checkpoint contains unexpected MoE head key on non-MoE layer {lm}: {k_u!r}"
                             )
                 else:
-                    with safe_open(str(d_resolved), framework="pt", device="cpu") as sf_fh:
+                    with ZeroMmapSafeTensorsReader(d_resolved) as sf_fh:
                         _inspect_unified_moe_banks(
                             sf_fh,
                             config,
@@ -1488,7 +1492,7 @@ def load_magi2_fitq2_checkpoint(
                 finally:
                     del verified_core_dict
             else:
-                with safe_open(str(core_path), framework="pt", device="cpu") as fh:
+                with ZeroMmapSafeTensorsReader(core_path) as fh:
                     _consume_core_reader_streaming(fh)
 
         if actual_act_offload == "cpu":
@@ -1774,7 +1778,7 @@ def validate_checkpoint_structure(
     meta_sd = meta_model.state_dict()
 
     core_path = Path(rep["verified_core_path"]) if rep.get("verified_core_path") else (d / CORE_SHARD_NAME)
-    with safe_open(str(core_path), framework="pt", device="cpu") as fh:
+    with ZeroMmapSafeTensorsReader(core_path) as fh:
         all_keys = list(fh.keys())
         all_key_set = set(all_keys)
         fitq_prefixes: dict[str, dict[str, Any]] = {}
@@ -1869,7 +1873,7 @@ def validate_checkpoint_structure(
         d_exp = config.moe.expert_intermediate_size
         for l_idx in config.moe.moe_layers:
             sp = moe_paths[int(l_idx)]
-            with safe_open(str(sp), framework="pt", device="cpu") as fh:
+            with ZeroMmapSafeTensorsReader(sp) as fh:
                 shard_keys = set(fh.keys())
                 expected_shard_keys: set[str] = set()
                 for h_idx in range(config.moe.num_heads):

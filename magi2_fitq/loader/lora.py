@@ -14,11 +14,11 @@ from pathlib import Path
 import re
 from typing import Any, Iterator, Mapping, Optional
 
-from safetensors import safe_open
 import torch
 import torch.nn.functional as F
 
 from ..config import Magi2Config
+from .safe_io import ZeroMmapSafeTensorsReader
 
 _LORA_CHUNK_ROWS = 4096
 
@@ -1201,7 +1201,7 @@ def load_magi2_lora_file(
     if not p.is_file():
         raise FileNotFoundError(f"LoRA checkpoint file not found: {p}")
     tensors: dict[str, torch.Tensor] = {}
-    with safe_open(str(p), framework="pt", device="cpu") as fh:
+    with ZeroMmapSafeTensorsReader(p) as fh:
         meta = fh.metadata() or {}
         for k in fh.keys():
             tensors[k] = fh.get_tensor(k)

@@ -1127,10 +1127,9 @@ def load_config_from_dir(checkpoint_dir: str | Path) -> Magi2Config:
     """Auto-detect and load `Magi2Config` from a FITQ2 manifest, unified `.safetensors`, config.json, or HF shard index."""
     d = Path(checkpoint_dir)
     if d.is_file() and d.suffix == ".safetensors":
-        from safetensors import safe_open
+        from .loader.safe_io import read_safetensors_metadata
 
-        with safe_open(str(d), framework="pt", device="cpu") as fh:
-            meta = fh.metadata() or {}
+        meta = read_safetensors_metadata(d)
         if "model_config" not in meta:
             raise ValueError(f"Single safetensors file {d} is missing __metadata__['model_config']")
         return config_from_dict(json.loads(meta["model_config"]))

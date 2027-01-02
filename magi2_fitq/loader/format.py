@@ -18,13 +18,13 @@ import tempfile
 from typing import Any, Mapping, Optional, Sequence
 import uuid
 
-from safetensors import safe_open
 from safetensors.torch import load as load_safetensors_bytes, save_file
 import torch
 
 from ..config import Magi2Config, config_from_dict, require_strict_int
 from ..fitq_interop import get_fitq_interop
 from ..kernels.fitq2_moe_bank import Fitq2HeadWeights
+from .safe_io import O_RDONLY_BIN, ZeroMmapSafeTensorsReader, pread_fd_chunk
 
 MANIFEST_NAME = "magi2_fitq_manifest.json"
 CORE_SHARD_NAME = "core.safetensors"
@@ -271,12 +271,12 @@ def sha256_file(path: str | Path) -> str:
 
 
 def sha256_fd(fd: int, chunk_bytes: int = 1 << 23) -> str:
-    """Hash a pinned open file descriptor via `os.pread` (does not perturb fd offset)."""
+    """Hash a pinned open file descriptor via stateless positional read (does not perturb fd offset)."""
     h = hashlib.sha256()
     size = os.fstat(fd).st_size
     offset = 0
     while offset < size:
-        chunk = os.pread(fd, min(chunk_bytes, size - offset), offset)
+        chunk = pread_fd_chunk(fd, min(chunk_bytes, size - offset), offset)
         if not chunk:
             break
         h.update(chunk)
@@ -285,7 +285,7 @@ def sha256_fd(fd: int, chunk_bytes: int = 1 << 23) -> str:
 
 
 def read_fd_bytes(fd: int, *, max_bytes: int = 16 << 20) -> bytes:
-    """Read a small regular file descriptor via `os.pread` without perturbing fd offset."""
+    """Read a small regular file descriptor via stateless positional read without perturbing fd offset."""
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
         raise ValueError(f"Pinned fd={fd} is not a regular file")
@@ -296,7 +296,7 @@ def read_fd_bytes(fd: int, *, max_bytes: int = 16 << 20) -> bytes:
     mv = memoryview(buf)
     offset = 0
     while offset < size:
-        chunk = os.pread(fd, min(1 << 20, size - offset), offset)
+        chunk = pread_fd_chunk(fd, min(1 << 20, size - offset), offset)
         if not chunk:
             raise EOFError(f"Unexpected short read on fd={fd}: read {offset} of {size} bytes")
         mv[offset : offset + len(chunk)] = chunk
@@ -640,9 +640,9 @@ def read_moe_layer_shard(
     expected_d_head: Optional[int] = None,
     expected_d_expert: Optional[int] = None,
 ) -> list[Fitq2HeadWeights]:
-    """Read a `moe_layer_{L:02d}.safetensors` shard from disk via `safe_open`."""
+    """Read a `moe_layer_{L:02d}.safetensors` shard from disk via zero-mmap binary I/O."""
     tensors: dict[str, torch.Tensor] = {}
-    with safe_open(str(path), framework="pt", device="cpu") as fh:
+    with ZeroMmapSafeTensorsReader(path) as fh:
         for k in fh.keys():
             tensors[k] = fh.get_tensor(k)
     return _parse_heads_from_dict(
@@ -859,15 +859,16 @@ def _publish_temp_file_atomic(tmp_path: Path, out_path: Path, *, overwrite: bool
         # Kernel-enforced atomic no-clobber fallback on filesystems without hardlink support:
         # create `out_path` strictly via `O_CREAT|O_EXCL|O_NOFOLLOW` instead of racy `exists()+replace()`.
         nofollow = getattr(os, "O_NOFOLLOW", 0)
+        o_bin = getattr(os, "O_BINARY", 0)
         try:
-            dst_fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+            dst_fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_bin | nofollow, 0o600)
         except FileExistsError as exists_exc:
             raise FileExistsError(
                 f"Destination file already exists: {out_path}; pass overwrite=True to replace."
             ) from exists_exc
         dst_fd_owned = True
         try:
-            src_fd = os.open(str(tmp_path), os.O_RDONLY | nofollow)
+            src_fd = os.open(str(tmp_path), O_RDONLY_BIN | nofollow)
             try:
                 with os.fdopen(dst_fd, "wb") as dst_fh:
                     dst_fd_owned = False
@@ -957,7 +958,7 @@ def _merge_safetensors_streaming(
                     fd_pairs.append((int(fd_p), st_p))
             else:
                 for part in part_paths:
-                    fd_i = os.open(str(part), os.O_RDONLY | nofollow)
+                    fd_i = os.open(str(part), O_RDONLY_BIN | nofollow)
                     try:
                         st_i = os.fstat(fd_i)
                         if not stat.S_ISREG(st_i.st_mode):
@@ -1063,7 +1064,7 @@ def _merge_safetensors_streaming(
                         off = file_off
                         left = rem
                         while left > 0:
-                            chunk = os.pread(reader.fd, min(buf_size, left), off)
+                            chunk = pread_fd_chunk(reader.fd, min(buf_size, left), off)
                             if not chunk:
                                 raise EOFError(
                                     f"Unexpected short read streaming pinned part {part_paths[part_idx]} "
@@ -1098,7 +1099,7 @@ def _merge_safetensors_streaming(
             # Validate the completed temporary safetensors file header strictly before publication!
             expected_tensor_count = len(header) - 1
             if _SUPPORTS_PREAD:
-                vfd = os.open(str(tmp_path), os.O_RDONLY | nofollow)
+                vfd = os.open(str(tmp_path), O_RDONLY_BIN | nofollow)
                 try:
                     v_reader = _PinnedSafeTensorsReader(vfd)
                     if len(v_reader.keys()) != expected_tensor_count:
@@ -1109,7 +1110,7 @@ def _merge_safetensors_streaming(
                 finally:
                     os.close(vfd)
             else:
-                with safe_open(str(tmp_path), framework="pt", device="cpu") as v_fh:
+                with ZeroMmapSafeTensorsReader(tmp_path) as v_fh:
                     if len(list(v_fh.keys())) != expected_tensor_count:
                         raise RuntimeError("Merged safetensors temp file key count mismatch")
 
@@ -1216,9 +1217,9 @@ def merge_sharded_to_single_safetensors(
 
     def _open_reg(name_or_path: str | Path, *, parent_dir_fd: Optional[int] = None) -> tuple[int, tuple[int, int, int, int, int]]:
         fd = (
-            os.open(str(name_or_path), os.O_RDONLY | nofollow, dir_fd=parent_dir_fd)
+            os.open(str(name_or_path), O_RDONLY_BIN | nofollow, dir_fd=parent_dir_fd)
             if parent_dir_fd is not None
-            else os.open(str(name_or_path), os.O_RDONLY | nofollow)
+            else os.open(str(name_or_path), O_RDONLY_BIN | nofollow)
         )
         try:
             st = os.fstat(fd)

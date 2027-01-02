@@ -470,7 +470,13 @@ class TieredMoEPlacement:
 
 
 def total_host_ram_bytes() -> Optional[int]:
-    """Return total physical host RAM in bytes via `/proc/meminfo` (Linux) or None."""
+    """Return total physical host RAM in bytes via `/proc/meminfo` (Linux) or `GlobalMemoryStatusEx` (Windows)."""
+    if os.name == "nt":
+        from .loader.safe_io import _win_memory_status
+
+        ms = _win_memory_status()
+        if ms is not None:
+            return ms[0]
     try:
         with open("/proc/meminfo", encoding="utf-8") as fh:
             for line in fh:
@@ -482,7 +488,13 @@ def total_host_ram_bytes() -> Optional[int]:
 
 
 def available_host_ram_bytes() -> Optional[int]:
-    """Return available host RAM in bytes via `/proc/meminfo` (`MemAvailable`, already excludes active RSS)."""
+    """Return available host RAM in bytes via `/proc/meminfo` (`MemAvailable`, Linux) or `GlobalMemoryStatusEx` (Windows)."""
+    if os.name == "nt":
+        from .loader.safe_io import _win_memory_status
+
+        ms = _win_memory_status()
+        if ms is not None:
+            return ms[1]
     try:
         with open("/proc/meminfo", encoding="utf-8") as fh:
             for line in fh:

@@ -22,7 +22,6 @@ import time
 from typing import Any, Iterator, Literal, Mapping, Optional
 import weakref
 
-from safetensors import safe_open
 from safetensors.torch import load as load_safetensors_bytes
 import torch
 
@@ -30,6 +29,7 @@ from ..fitq_interop import FitqInterop, get_fitq_interop
 from ..kernels.fitq2_moe_bank import FITQMHLMoEBank, Fitq2HeadWeights
 from ..runtime_policy import (
     PlacementPolicy,
+    available_host_ram_bytes,
     default_io_threads,
     plan_tiered_moe_placement,
     resolve_auto_load_mode,
@@ -42,6 +42,15 @@ from .format import (
     release_checkpoint_lock,
     require_strict_int,
     sha256_fd,
+)
+from .safe_io import (
+    MAX_SAFETENSORS_HEADER_BYTES as _MAX_SAFETENSORS_HEADER_BYTES,
+    O_RDONLY_BIN as _O_RDONLY_BIN,
+    ST_DTYPE_TO_TORCH as _ST_DTYPE_TO_TORCH,
+    SUPPORTS_POSITIONAL_FD_READ as _SUPPORTS_POSITIONAL_FD_READ,
+    ZeroMmapSafeTensorsReader,
+    parse_json_no_duplicates as _parse_json_no_duplicates,
+    pread_fd_range_exact,
 )
 
 LoadMode = Literal["auto", "resident", "hybrid", "nvme_streaming"]
@@ -314,22 +323,7 @@ def _close_optional_fd(box: list[Optional[int]]) -> None:
         except OSError:
             pass
 
-_ST_DTYPE_TO_TORCH: dict[str, torch.dtype] = {
-    "F64": torch.float64,
-    "F32": torch.float32,
-    "F16": torch.float16,
-    "BF16": torch.bfloat16,
-    "I64": torch.int64,
-    "I32": torch.int32,
-    "U32": torch.uint32,
-    "I16": torch.int16,
-    "I8": torch.int8,
-    "U8": torch.uint8,
-    "BOOL": torch.bool,
-}
-
-_MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
-_SUPPORTS_PREAD: bool = hasattr(os, "pread")
+_SUPPORTS_PREAD: bool = _SUPPORTS_POSITIONAL_FD_READ
 _SUPPORTS_DIRFD_OPEN: bool = (
     _SUPPORTS_PREAD
     and hasattr(os, "O_DIRECTORY")
@@ -352,16 +346,15 @@ def _pread_range_exact(
     chunk_bytes: int = 16 << 20,
     stop_event: Optional[threading.Event] = None,
 ) -> None:
-    done = start
-    while done < end:
-        if stop_event is not None and stop_event.is_set():
-            raise InterruptedError(f"Aborted pinned shard read on fd={fd}")
-        n_req = min(chunk_bytes, end - done)
-        chunk = os.pread(fd, n_req, file_offset + done)
-        if not chunk:
-            raise EOFError(f"Unexpected short read on pinned fd={fd}: read {done} of {end} bytes")
-        mv[done : done + len(chunk)] = chunk
-        done += len(chunk)
+    pread_fd_range_exact(
+        fd,
+        mv,
+        file_offset,
+        start,
+        end,
+        chunk_bytes=chunk_bytes,
+        stop_event=stop_event,
+    )
 
 
 def _pread_exact_into(
@@ -377,7 +370,7 @@ def _pread_exact_into(
     if total == 0:
         return
     workers = max(1, min(8, int(io_threads)))
-    if workers <= 1 or total < _PARALLEL_PREAD_THRESHOLD_BYTES:
+    if not hasattr(os, "pread") or workers <= 1 or total < _PARALLEL_PREAD_THRESHOLD_BYTES:
         _pread_range_exact(
             fd, mv, file_offset, 0, total, chunk_bytes=chunk_bytes, stop_event=stop_event
         )
@@ -424,18 +417,6 @@ def _pread_exact_into(
                 first_err = exc
     if first_err is not None:
         raise first_err
-
-
-def _parse_json_no_duplicates(raw_text: str) -> Any:
-    def _reject_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for k, v in pairs:
-            if k in out:
-                raise ValueError(f"Duplicate key in safetensors header: {k!r}")
-            out[k] = v
-        return out
-
-    return json.loads(raw_text, object_pairs_hook=_reject_dups)
 
 
 class _PinnedSafeTensorsReader:
@@ -917,15 +898,8 @@ def _close_pinned_resources(shard_fds: dict[int, int], lock_box: list[Optional[i
 
 
 def _available_host_ram_bytes() -> int | None:
-    """Return conservative available host RAM in bytes via `/proc/meminfo` (Linux) or None."""
-    try:
-        with open("/proc/meminfo", encoding="utf-8") as fh:
-            for line in fh:
-                if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024
-    except OSError:
-        pass
-    return None
+    """Return conservative available host RAM in bytes via `/proc/meminfo` (Linux) or `GlobalMemoryStatusEx` (Windows)."""
+    return available_host_ram_bytes()
 
 
 def _advise_fd(fd: int, size: int, advice: int) -> None:
@@ -941,24 +915,22 @@ def _read_file_sequential_evict(
     chunk_bytes: int = 16 << 20,
     stop_event: Optional[threading.Event] = None,
 ) -> bytes:
-    """Read a shard file via `os.pread` with abort checks, short-read guard, and best-effort `POSIX_FADV_DONTNEED`."""
-    fd = os.open(str(path), os.O_RDONLY)
+    """Read a shard file via positional read with abort checks, short-read guard, and best-effort `POSIX_FADV_DONTNEED`."""
+    fd = os.open(str(path), _O_RDONLY_BIN)
     try:
         size = os.fstat(fd).st_size
         if hasattr(os, "POSIX_FADV_SEQUENTIAL"):
             _advise_fd(fd, size, os.POSIX_FADV_SEQUENTIAL)
         buf = bytearray(size)
-        mv = memoryview(buf)
-        offset = 0
-        while offset < size:
-            if stop_event is not None and stop_event.is_set():
-                raise InterruptedError(f"Aborted sequential shard read of {path}")
-            end = min(offset + chunk_bytes, size)
-            chunk = os.pread(fd, end - offset, offset)
-            if not chunk:
-                raise EOFError(f"Unexpected short read on {path}: read {offset} of {size} bytes")
-            mv[offset : offset + len(chunk)] = chunk
-            offset += len(chunk)
+        _pread_range_exact(
+            fd,
+            memoryview(buf),
+            0,
+            0,
+            size,
+            chunk_bytes=chunk_bytes,
+            stop_event=stop_event,
+        )
         if hasattr(os, "POSIX_FADV_DONTNEED"):
             _advise_fd(fd, size, os.POSIX_FADV_DONTNEED)
         return bytes(buf)
@@ -1017,20 +989,19 @@ def _read_heads_eager_evict(
         del tensors
         return heads
 
-    fd = os.open(str(path), os.O_RDONLY)
+    fd = os.open(str(path), _O_RDONLY_BIN)
     try:
         size = os.fstat(fd).st_size
         if key_prefix is None and hasattr(os, "POSIX_FADV_SEQUENTIAL"):
             _advise_fd(fd, size, os.POSIX_FADV_SEQUENTIAL)
         tensors = {}
-        with safe_open(str(path), framework="pt", device="cpu") as fh:
+        with ZeroMmapSafeTensorsReader(path, stop_event=stop_event) as fh:
             for k in fh.keys():
                 if key_prefix is not None and not k.startswith(key_prefix):
                     continue
                 if stop_event is not None and stop_event.is_set():
                     raise InterruptedError(f"Aborted shard load of {path}")
-                # `.clone()` forces eager physical read into anonymous RAM so page eviction is decoupled from mmap.
-                tensors[k] = fh.get_tensor(k).clone()
+                tensors[k] = fh.get_tensor(k)
         heads = _parse_heads_from_dict(
             tensors,
             layer_idx,
@@ -1107,7 +1078,9 @@ class Magi2MoELayerStreamer:
         self._owns_lock = bool(owns_lock)
         self._unified_single_file = bool(unified_single_file)
         self._unified_reader: Optional[_PinnedSafeTensorsReader] = None
-        self._slab_pool: Optional[_ReusableAlignedSlabPool] = _ReusableAlignedSlabPool(max_slots=2)
+        self._slab_pool: Optional[_ReusableAlignedSlabPool] = (
+            _ReusableAlignedSlabPool(max_slots=2) if os.name == "posix" else None
+        )
 
         self._shard_paths: dict[int, Path] = {}
         self._shard_fds: dict[int, int] = {}
@@ -1168,7 +1141,7 @@ class Magi2MoELayerStreamer:
                 elif _SUPPORTS_PREAD:
                     if not single_path.is_file():
                         raise FileNotFoundError(f"Missing unified safetensors checkpoint {single_path}")
-                    single_fd = os.open(str(single_path), os.O_RDONLY | nofollow)
+                    single_fd = os.open(str(single_path), _O_RDONLY_BIN | nofollow)
                     try:
                         st = os.fstat(single_fd)
                         if not stat.S_ISREG(st.st_mode):
@@ -1236,13 +1209,13 @@ class Magi2MoELayerStreamer:
                         if _SUPPORTS_PREAD:
                             if dir_fd is not None:
                                 try:
-                                    fd = os.open(moe_shard_name(l_idx), os.O_RDONLY | nofollow, dir_fd=dir_fd)
+                                    fd = os.open(moe_shard_name(l_idx), _O_RDONLY_BIN | nofollow, dir_fd=dir_fd)
                                 except FileNotFoundError as exc:
                                     raise FileNotFoundError(f"Missing MoE shard {p}") from exc
                             else:
                                 if not p.is_file():
                                     raise FileNotFoundError(f"Missing MoE shard {p}")
-                                fd = os.open(str(p), os.O_RDONLY | nofollow)
+                                fd = os.open(str(p), _O_RDONLY_BIN | nofollow)
                             try:
                                 st = os.fstat(fd)
                                 if not stat.S_ISREG(st.st_mode):
