@@ -6,7 +6,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
+import gc
 import json
+import mmap
 import os
 from pathlib import Path
 import struct
@@ -279,6 +281,230 @@ class TestWindowsZeroMmapIO(unittest.TestCase):
             self.assertEqual(rp_mod.total_host_ram_bytes(), fake_total)
             self.assertEqual(rp_mod.available_host_ram_bytes(), fake_avail)
             self.assertEqual(ns_mod._available_host_ram_bytes(), fake_avail)
+
+    def test_win32_unbuffered_overlapped_parallel_and_virtualalloc_slab_pool(self) -> None:
+        """Full Windows 3-part fast-path test: FILE_FLAG_NO_BUFFERING alignment, ERROR_IO_PENDING, VirtualAlloc reuse & leak=0."""
+        real_pread = os.pread
+        lock = threading.Lock()
+        state: dict[str, object] = {
+            "valloc_count": 0,
+            "vfree_count": 0,
+            "live_slabs": {},      # addr -> mmap.mmap
+            "reopen_handles": {},  # handle -> fd
+            "live_events": set(),
+            "next_h": 1000,
+            "read_calls": 0,
+            "pending_results": {}, # event_h -> bytes_read
+            "inject_midrun_err": False,
+            "last_err": threading.local(),
+        }
+
+        def _set_err(code: int) -> None:
+            state["last_err"].val = code
+
+        def _get_err() -> int:
+            return getattr(state["last_err"], "val", 0)
+
+        def _valloc(_addr, size_c, _alloc_t, _prot):
+            sz = int(size_c.value)
+            mm = mmap.mmap(-1, sz, access=mmap.ACCESS_WRITE)
+            addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+            assert (addr % 4096) == 0
+            with lock:
+                state["valloc_count"] += 1
+                state["live_slabs"][addr] = mm
+            return addr
+
+        def _vfree(addr_c, _sz, _free_t):
+            addr = int(addr_c.value)
+            with lock:
+                mm = state["live_slabs"].pop(addr, None)
+                if mm is not None:
+                    state["vfree_count"] += 1
+                    mm.close()
+            return 1
+
+        def _reopen(orig_h_c, access_c, share_c, flags_c):
+            assert int(flags_c.value) == (safe_io._WIN_FILE_FLAG_NO_BUFFERING | safe_io._WIN_FILE_FLAG_OVERLAPPED)
+            with lock:
+                h = state["next_h"]
+                state["next_h"] += 1
+                state["reopen_handles"][h] = int(orig_h_c.value)  # fd encoded as handle
+            return h
+
+        def _create_event(_sec, _manual, _init, _name):
+            with lock:
+                h = state["next_h"]
+                state["next_h"] += 1
+                state["live_events"].add(h)
+            return h
+
+        def _reset_event(ev_c):
+            with lock:
+                assert int(ev_c.value) in state["live_events"]
+            return 1
+
+        def _close_handle(h_c):
+            h = int(h_c.value)
+            with lock:
+                state["live_events"].discard(h)
+                state["reopen_handles"].pop(h, None)
+            return 1
+
+        def _readfile(h_c, buf_c, n_c, bytes_read_ptr, ov_ptr):
+            h = int(h_c.value)
+            buf_addr = int(buf_c.value)
+            n_req = int(n_c.value)
+            ov = ov_ptr._obj
+            off = (int(ov.OffsetHigh) << 32) | int(ov.Offset)
+            ev_h = int(ov.hEvent or 0)
+            with lock:
+                fd = state["reopen_handles"][h]
+                state["read_calls"] += 1
+                call_num = state["read_calls"]
+                fail_now = bool(state["inject_midrun_err"])
+            if fail_now:
+                _set_err(5)  # ERROR_ACCESS_DENIED simulated mid-run quirk
+                return 0
+            # Strictly enforce Win32 FILE_FLAG_NO_BUFFERING 4096B sector alignment rules!
+            if (buf_addr % 4096) != 0 or (off % 4096) != 0 or (n_req % 4096) != 0:
+                _set_err(87)  # ERROR_INVALID_PARAMETER
+                return 0
+            chunk = real_pread(fd, n_req, off)
+            if not chunk:
+                _set_err(safe_io._WIN_ERROR_HANDLE_EOF)
+                return 0
+            ctypes.memmove(buf_addr, chunk, len(chunk))
+            # Alternate between synchronous completion and async ERROR_IO_PENDING (997)!
+            if (call_num % 2) == 0:
+                with lock:
+                    state["pending_results"][ev_h] = len(chunk)
+                _set_err(safe_io._WIN_ERROR_IO_PENDING)
+                return 0
+            bytes_read_ptr._obj.value = len(chunk)
+            return 1
+
+        def _get_ov(h_c, ov_ptr, bytes_read_ptr, b_wait):
+            assert int(b_wait) == 1
+            ev_h = int(ov_ptr._obj.hEvent or 0)
+            with lock:
+                got = state["pending_results"].pop(ev_h, 0)
+            bytes_read_ptr._obj.value = got
+            return 1
+
+        fake_api = {
+            "ReadFile": _readfile,
+            "ReOpenFile": _reopen,
+            "GetOverlappedResult": _get_ov,
+            "CreateEventW": _create_event,
+            "ResetEvent": _reset_event,
+            "CloseHandle": _close_handle,
+            "VirtualAlloc": _valloc,
+            "VirtualFree": _vfree,
+        }
+        fake_msvcrt = mock.MagicMock()
+        fake_msvcrt.get_osfhandle.side_effect = lambda fd_i: int(fd_i)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Create a non-4K-aligned safetensors file (> 64 KiB) with multiple tensors to test:
+            #   1) parallel multi-stripe unbuffered OVERLAPPED ReadFile + ERROR_IO_PENDING
+            #   2) unaligned EOF tail split (< 4096B)
+            #   3) VirtualAlloc 2-slot reusable slab pool (zero reallocation on reuse)
+            #   4) lifetime safety when a tensor slice outlives lease.release()
+            #   5) graceful mid-run OSError fallback to buffered pread
+            p = Path(tmp) / "win_unbuffered_test.safetensors"
+            tensors_src = {
+                "a_big": torch.randn(256, 128, dtype=torch.bfloat16),   # 64 KiB
+                "b_big": torch.randint(-100, 100, (128, 128), dtype=torch.int32),  # 64 KiB
+                "c_tail": torch.arange(37, dtype=torch.uint8),          # forces non-4K EOF tail!
+            }
+            save_file(tensors_src, str(p))
+            self.assertNotEqual(p.stat().st_size % 4096, 0)
+
+            no_pread_os = _NoPreadOSProxy(os)
+            fd = os.open(str(p), safe_io.O_RDONLY_BIN)
+            try:
+                with (
+                    mock.patch.object(safe_io, "os", no_pread_os),
+                    mock.patch.object(safe_io, "_get_win_k32_api", return_value=fake_api),
+                    mock.patch.object(ns_mod, "_get_win_k32_api", return_value=fake_api),
+                    mock.patch.object(ns_mod, "_get_libc_pread", return_value=None),
+                    mock.patch.object(ns_mod, "_REUSABLE_SLAB_MIN_BYTES", 4096),
+                    mock.patch.object(ns_mod, "_SLAB_ROUND_BYTES", 65536),
+                    mock.patch.object(ns_mod, "_DIRECT_STRIPE_BYTES", 16384),
+                    mock.patch.object(ctypes, "get_last_error", side_effect=_get_err, create=True),
+                    mock.patch.dict(sys.modules, {"msvcrt": fake_msvcrt}),
+                ):
+                    reader = _PinnedSafeTensorsReader(fd)
+                    self.assertTrue(reader.has_direct_io)
+                    pool = ns_mod._ReusableAlignedSlabPool(max_slots=2)
+
+                    # Repeated reads MUST reuse the exact same VirtualAlloc slab (0 extra allocations)!
+                    valloc_after_first = None
+                    for step in range(4):
+                        leases: list[ns_mod._SlabLease] = []
+                        import hashlib
+                        h_coal = hashlib.sha256()
+                        out, used_direct = reader.read_tensors_coalesced(
+                            sorted(tensors_src.keys()),
+                            hash_updater=h_coal,
+                            slab_pool=pool,
+                            leases_out=leases,
+                        )
+                        self.assertTrue(used_direct)
+                        self.assertEqual(len(leases), 1)
+                        for k, exp in tensors_src.items():
+                            self.assertTrue(torch.equal(out[k], exp), f"Step {step} mismatch on {k}")
+                        # Verify SHA-256 over coalesced VirtualAlloc view matches raw span hash!
+                        h_ref = hashlib.sha256()
+                        for k in sorted(tensors_src.keys()):
+                            h_ref.update(k.encode("utf-8") + b"\x00" + reader.read_raw_span(k))
+                        self.assertEqual(h_coal.hexdigest(), h_ref.hexdigest())
+                        del out
+                        for ls in leases:
+                            ls.release()
+                        if valloc_after_first is None:
+                            valloc_after_first = state["valloc_count"]
+                        else:
+                            self.assertEqual(state["valloc_count"], valloc_after_first, "Pool must reuse VirtualAlloc slab!")
+
+                    # Leaked tensor view guard: if a tensor outlives lease.release(), pool must NOT reuse/overwrite
+                    # the slab and VirtualFree MUST wait until the leaked tensor dies!
+                    leases_leak: list[ns_mod._SlabLease] = []
+                    out_leak, _ = reader.read_tensors_coalesced(
+                        sorted(tensors_src.keys()), slab_pool=pool, leases_out=leases_leak
+                    )
+                    leaked_tensor = out_leak["a_big"]
+                    del out_leak
+                    for ls in leases_leak:
+                        ls.release()
+                    self.assertEqual(len(pool._free), 0, "Pool must NOT check in slab while leaked_tensor holds view!")
+                    self.assertGreater(len(state["live_slabs"]), 0, "VirtualFree must NOT fire while leaked_tensor lives!")
+                    self.assertTrue(torch.equal(leaked_tensor, tensors_src["a_big"]))
+                    del leaked_tensor
+                    gc.collect()
+                    self.assertEqual(len(state["live_slabs"]), 0, "VirtualFree must fire once leaked_tensor dies!")
+
+                    # Mid-run unbuffered failure MUST gracefully close unbuffered handle & fall back to buffered read!
+                    state["inject_midrun_err"] = True
+                    out_fb, used_direct_fb = reader.read_tensors_coalesced(sorted(tensors_src.keys()))
+                    self.assertFalse(used_direct_fb)
+                    self.assertFalse(reader.has_direct_io)
+                    for k, exp in tensors_src.items():
+                        self.assertTrue(torch.equal(out_fb[k], exp))
+                    del out_fb
+                    pool.close()
+                    reader.close_direct_fd()
+                    gc.collect()
+            finally:
+                os.close(fd)
+
+        # ZERO handle leaks, ZERO event leaks, ZERO VirtualAlloc leaks!
+        self.assertEqual(len(state["live_events"]), 0)
+        self.assertEqual(len(state["reopen_handles"]), 0)
+        self.assertEqual(len(state["live_slabs"]), 0)
+        self.assertEqual(state["valloc_count"], state["vfree_count"])
+        self.assertGreater(state["read_calls"], 4)
 
 
 if __name__ == "__main__":

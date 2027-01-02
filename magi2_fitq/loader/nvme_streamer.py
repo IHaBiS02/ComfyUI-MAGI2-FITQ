@@ -48,9 +48,14 @@ from .safe_io import (
     O_RDONLY_BIN as _O_RDONLY_BIN,
     ST_DTYPE_TO_TORCH as _ST_DTYPE_TO_TORCH,
     SUPPORTS_POSITIONAL_FD_READ as _SUPPORTS_POSITIONAL_FD_READ,
+    WinAlignedSlab,
     ZeroMmapSafeTensorsReader,
+    _get_win_k32_api,
+    _win_close_handle,
     parse_json_no_duplicates as _parse_json_no_duplicates,
     pread_fd_range_exact,
+    try_open_win_unbuffered_handle,
+    win_overlapped_read_range_exact,
 )
 
 LoadMode = Literal["auto", "resident", "hybrid", "nvme_streaming"]
@@ -172,12 +177,20 @@ def _alloc_aligned_mmap(size: int, *, prefault: bool = False) -> tuple[mmap.mmap
     return mm, base_addr
 
 
+def _alloc_aligned_slab(size: int, *, prefault: bool = False) -> tuple[Any, int]:
+    """Allocate a sector-aligned slab: `WinAlignedSlab` (`VirtualAlloc`) on Windows, anonymous `mmap` on POSIX."""
+    if _get_win_k32_api() is not None:
+        slab = WinAlignedSlab(size, prefault=prefault, pool_executor=_get_pread_pool())
+        return slab, slab.addr
+    return _alloc_aligned_mmap(size, prefault=prefault)
+
+
 class _SlabLease:
-    """Exclusive checkout handle for a pre-faulted 4096B-aligned mmap slab (zero mmap/munmap per step)."""
+    """Exclusive checkout handle for a pre-faulted aligned slab (Linux `mmap` or Windows `VirtualAlloc`)."""
 
     __slots__ = ("_pool", "mm", "base_addr", "capacity", "_released")
 
-    def __init__(self, pool: "_ReusableAlignedSlabPool", mm: mmap.mmap, base_addr: int, capacity: int) -> None:
+    def __init__(self, pool: "_ReusableAlignedSlabPool", mm: Any, base_addr: int, capacity: int) -> None:
         self._pool = pool
         self.mm = mm
         self.base_addr = base_addr
@@ -189,27 +202,32 @@ class _SlabLease:
             return
         self._released = True
         mm = self.mm
-        self.mm = None  # type: ignore[assignment]
+        self.mm = None
         if mm is not None:
+            if isinstance(mm, WinAlignedSlab) and not mm.is_reusable():
+                # A tensor view still outlives this checkout: drop pool ownership without overwriting;
+                # `WinAlignedSlab`'s weakref finalizer frees VirtualAlloc automatically when views die.
+                mm.close()
+                return
             self._pool._checkin(mm, self.base_addr, self.capacity)
 
 
 class _ReusableAlignedSlabPool:
-    """Bounded pool (2 slots: active + prefetched layer) of pre-faulted aligned mmap slabs."""
+    """Bounded pool (2 slots: active + prefetched layer) of pre-faulted aligned slabs (Linux mmap / Win VirtualAlloc)."""
 
     def __init__(self, max_slots: int = 2) -> None:
         self._lock = threading.Lock()
-        self._free: list[tuple[mmap.mmap, int, int]] = []
+        self._free: list[tuple[Any, int, int]] = []
         self._max_slots = max(1, int(max_slots))
         self._closed = False
         self._finalizer = weakref.finalize(self, _close_slab_list, self._free)
 
     def checkout(self, min_size: int) -> _SlabLease:
         need = max(_DIRECT_ALIGN, ((int(min_size) + _DIRECT_ALIGN - 1) // _DIRECT_ALIGN) * _DIRECT_ALIGN)
-        mm: Optional[mmap.mmap] = None
+        mm: Optional[Any] = None
         addr = 0
         cap = 0
-        evict_mm: Optional[mmap.mmap] = None
+        evict_mm: Optional[Any] = None
         with self._lock:
             if not self._closed and self._free:
                 best_i = -1
@@ -230,10 +248,10 @@ class _ReusableAlignedSlabPool:
                 pass
         if mm is None:
             cap = ((need + _SLAB_ROUND_BYTES - 1) // _SLAB_ROUND_BYTES) * _SLAB_ROUND_BYTES
-            mm, addr = _alloc_aligned_mmap(cap, prefault=True)
+            mm, addr = _alloc_aligned_slab(cap, prefault=True)
         return _SlabLease(self, mm, addr, cap)
 
-    def _checkin(self, mm: mmap.mmap, base_addr: int, capacity: int) -> None:
+    def _checkin(self, mm: Any, base_addr: int, capacity: int) -> None:
         should_close = False
         with self._lock:
             if self._closed or len(self._free) >= self._max_slots:
@@ -259,7 +277,7 @@ class _ReusableAlignedSlabPool:
                 pass
 
 
-def _close_slab_list(slabs: list[tuple[mmap.mmap, int, int]]) -> None:
+def _close_slab_list(slabs: list[tuple[Any, int, int]]) -> None:
     while slabs:
         mm, _, _ = slabs.pop()
         try:
@@ -322,6 +340,13 @@ def _close_optional_fd(box: list[Optional[int]]) -> None:
             os.close(dfd)
         except OSError:
             pass
+
+
+def _close_optional_win_handle(box: list[Optional[int]]) -> None:
+    h = box[0]
+    box[0] = None
+    if h is not None:
+        _win_close_handle(h)
 
 _SUPPORTS_PREAD: bool = _SUPPORTS_POSITIONAL_FD_READ
 _SUPPORTS_DIRFD_OPEN: bool = (
@@ -510,14 +535,105 @@ class _PinnedSafeTensorsReader:
                 )
         self._direct_fd_box: list[Optional[int]] = [_try_open_direct_fd(fd, self.expected_stat)]
         self._direct_fd_finalizer = weakref.finalize(self, _close_optional_fd, self._direct_fd_box)
+        self._win_direct_handle_box: list[Optional[int]] = [
+            try_open_win_unbuffered_handle(fd, self.file_size) if _get_win_k32_api() is not None else None
+        ]
+        self._win_direct_handle_finalizer = weakref.finalize(
+            self, _close_optional_win_handle, self._win_direct_handle_box
+        )
 
     @property
     def has_direct_io(self) -> bool:
-        return self._direct_fd_box[0] is not None
+        return self._direct_fd_box[0] is not None or self._win_direct_handle_box[0] is not None
 
     def close_direct_fd(self) -> None:
         self._direct_fd_finalizer.detach()
         _close_optional_fd(self._direct_fd_box)
+        self._win_direct_handle_finalizer.detach()
+        _close_optional_win_handle(self._win_direct_handle_box)
+
+    def _parallel_win_unbuffered_read_into_addr(
+        self,
+        base_addr: int,
+        file_offset: int,
+        length: int,
+        *,
+        use_direct: bool,
+        workers: int,
+    ) -> bool:
+        """Fill `[base_addr, base_addr + length)` on Windows via parallel `FILE_FLAG_NO_BUFFERING|OVERLAPPED` ReadFile."""
+        if length <= 0:
+            return False
+        h_direct = self._win_direct_handle_box[0] if use_direct else None
+        aligned_io = (
+            h_direct is not None
+            and (base_addr % _DIRECT_ALIGN) == 0
+            and (file_offset % _DIRECT_ALIGN) == 0
+            and (length % _DIRECT_ALIGN) == 0
+        )
+        if aligned_io:
+            assert h_direct is not None
+            try:
+                if workers <= 1 or length < (_DIRECT_STRIPE_BYTES * 2):
+                    win_overlapped_read_range_exact(
+                        h_direct,
+                        base_addr,
+                        file_offset,
+                        0,
+                        length,
+                        chunk_bytes=_DIRECT_STRIPE_BYTES,
+                        stop_event=self.stop_event,
+                    )
+                    return True
+                stripe = max(_DIRECT_STRIPE_BYTES, (length + workers - 1) // workers)
+                stripe = ((stripe + _DIRECT_ALIGN - 1) // _DIRECT_ALIGN) * _DIRECT_ALIGN
+                ranges: list[tuple[int, int]] = []
+                pos = 0
+                while pos < length:
+                    end = min(pos + stripe, length)
+                    ranges.append((pos, end))
+                    pos = end
+                pool = _get_pread_pool()
+                futs = [
+                    pool.submit(
+                        win_overlapped_read_range_exact,
+                        h_direct,
+                        base_addr,
+                        file_offset,
+                        s0,
+                        s1,
+                        chunk_bytes=_DIRECT_STRIPE_BYTES,
+                        stop_event=self.stop_event,
+                    )
+                    for s0, s1 in ranges
+                ]
+                first_err: Optional[BaseException] = None
+                for f in futs:
+                    try:
+                        f.result()
+                    except BaseException as exc:
+                        if first_err is None:
+                            first_err = exc
+                if first_err is not None:
+                    raise first_err
+                return True
+            except OSError:
+                # Graceful fallback if unbuffered handle fails mid-run (e.g. filesystem quirk)
+                self._win_direct_handle_finalizer.detach()
+                _close_optional_win_handle(self._win_direct_handle_box)
+
+        # Buffered Windows ReadFile fallback straight into the pre-faulted aligned slab!
+        dst_arr = (ctypes.c_uint8 * length).from_address(base_addr)
+        pread_fd_range_exact(
+            self.fd,
+            memoryview(dst_arr).cast("B"),
+            file_offset,
+            0,
+            length,
+            chunk_bytes=16 << 20,
+            stop_event=self.stop_event,
+        )
+        return False
 
     def _parallel_pread_into_addr(
         self,
@@ -615,7 +731,8 @@ class _PinnedSafeTensorsReader:
         SHA-256 over the exact read bytes in `keys` order with zero extra buffer copies.
         """
         pread_fn = _get_libc_pread()
-        if pread_fn is None or not keys:
+        win_k32 = _get_win_k32_api() if pread_fn is None else None
+        if (pread_fn is None and win_k32 is None) or not keys:
             out: dict[str, torch.Tensor] = {}
             for k in keys:
                 if self.stop_event is not None and self.stop_event.is_set():
@@ -635,7 +752,7 @@ class _PinnedSafeTensorsReader:
                     out[k] = self.get_tensor(k)
             return out, False
 
-        # Sort keys by file offset so adjacent tensors coalesce into one multi-GB parallel O_DIRECT read!
+        # Sort keys by file offset so adjacent tensors coalesce into one multi-GB parallel direct read!
         items: list[tuple[int, int, str, torch.dtype, tuple[int, ...]]] = []
         tensors: dict[str, torch.Tensor] = {}
         raw_views: dict[str, memoryview] = {}
@@ -657,7 +774,7 @@ class _PinnedSafeTensorsReader:
                 slabs[-1].append(it)
 
         all_direct = bool(items)
-        # Use 12 NVMe threads on bulk O_DIRECT slabs (or configured io_threads if larger)
+        # Use 12 NVMe threads on bulk direct slabs (Linux O_DIRECT or Windows FILE_FLAG_NO_BUFFERING|OVERLAPPED)
         bulk_workers = max(_DIRECT_THREADS if self.has_direct_io else int(self.io_threads), int(self.io_threads))
         bulk_workers = max(1, min(12, bulk_workers))
 
@@ -677,43 +794,75 @@ class _PinnedSafeTensorsReader:
                 lease = slab_pool.checkout(alloc_len)
                 mm, base_addr = lease.mm, lease.base_addr
             else:
-                mm, base_addr = _alloc_aligned_mmap(alloc_len, prefault=(alloc_len >= _REUSABLE_SLAB_MIN_BYTES))
+                mm, base_addr = _alloc_aligned_slab(alloc_len, prefault=(alloc_len >= _REUSABLE_SLAB_MIN_BYTES))
             try:
                 used_direct_slab = False
-                if self.has_direct_io and direct_end > a_start:
-                    used_direct_slab = self._parallel_pread_into_addr(
-                        base_addr,
-                        a_start,
-                        direct_end - a_start,
-                        use_direct=True,
-                        workers=bulk_workers,
-                    )
-                    if read_end > direct_end:
-                        tail_off = direct_end - a_start
-                        _libc_pread_range_exact(
-                            pread_fn,
-                            self.fd,
-                            base_addr + tail_off,
-                            direct_end,
-                            0,
-                            read_end - direct_end,
-                            chunk_bytes=_DIRECT_STRIPE_BYTES,
-                            stop_event=self.stop_event,
+                if pread_fn is not None:
+                    if self.has_direct_io and direct_end > a_start:
+                        used_direct_slab = self._parallel_pread_into_addr(
+                            base_addr,
+                            a_start,
+                            direct_end - a_start,
+                            use_direct=True,
+                            workers=bulk_workers,
+                        )
+                        if read_end > direct_end:
+                            tail_off = direct_end - a_start
+                            _libc_pread_range_exact(
+                                pread_fn,
+                                self.fd,
+                                base_addr + tail_off,
+                                direct_end,
+                                0,
+                                read_end - direct_end,
+                                chunk_bytes=_DIRECT_STRIPE_BYTES,
+                                stop_event=self.stop_event,
+                            )
+                    else:
+                        self._parallel_pread_into_addr(
+                            base_addr,
+                            a_start,
+                            read_end - a_start,
+                            use_direct=False,
+                            workers=bulk_workers,
                         )
                 else:
-                    self._parallel_pread_into_addr(
-                        base_addr,
-                        a_start,
-                        read_end - a_start,
-                        use_direct=False,
-                        workers=bulk_workers,
-                    )
+                    if self.has_direct_io and direct_end > a_start:
+                        used_direct_slab = self._parallel_win_unbuffered_read_into_addr(
+                            base_addr,
+                            a_start,
+                            direct_end - a_start,
+                            use_direct=True,
+                            workers=bulk_workers,
+                        )
+                        if read_end > direct_end:
+                            tail_off = direct_end - a_start
+                            tail_len = read_end - direct_end
+                            tail_arr = (ctypes.c_uint8 * tail_len).from_address(base_addr + tail_off)
+                            pread_fd_range_exact(
+                                self.fd,
+                                memoryview(tail_arr).cast("B"),
+                                direct_end,
+                                0,
+                                tail_len,
+                                chunk_bytes=16 << 20,
+                                stop_event=self.stop_event,
+                            )
+                    else:
+                        self._parallel_win_unbuffered_read_into_addr(
+                            base_addr,
+                            a_start,
+                            read_end - a_start,
+                            use_direct=False,
+                            workers=bulk_workers,
+                        )
                 if not used_direct_slab:
                     all_direct = False
 
-                # `torch.frombuffer(mm)` holds a Python buffer ref to `mm` until every sliced view is freed!
-                slab_u8 = torch.frombuffer(mm, dtype=torch.uint8)
-                mm_mv = memoryview(mm) if hash_updater is not None else None
+                # Zero-copy tensor slicing: `torch.frombuffer(slab_buf)` keeps slab backing alive until all views die!
+                slab_buf = mm.make_buffer_view() if isinstance(mm, WinAlignedSlab) else mm
+                slab_u8 = torch.frombuffer(slab_buf, dtype=torch.uint8)
+                mm_mv = memoryview(slab_buf).cast("B") if hash_updater is not None else None
                 for t_start, t_end, k, dt, shp in slab:
                     rel0 = (self.data_base + t_start) - a_start
                     rel1 = (self.data_base + t_end) - a_start
@@ -723,9 +872,12 @@ class _PinnedSafeTensorsReader:
                     tensors[k] = t_slice.view(dt).reshape(shp)
                     if mm_mv is not None:
                         raw_views[k] = mm_mv[rel0:rel1]
-                del slab_u8
+                del slab_u8, slab_buf, mm_mv
                 if lease is not None and leases_out is not None:
                     leases_out.append(lease)
+                elif isinstance(mm, WinAlignedSlab):
+                    # Transfer VirtualAlloc ownership solely to the derived tensor views' weakref finalizer.
+                    mm.close()
             except BaseException:
                 if lease is not None:
                     lease.release()
@@ -819,6 +971,7 @@ def _read_heads_from_pinned_fd(
     when `expected_sha256` (sharded file) or `expected_layer_digest` (unified single file) is supplied,
     also verifies cryptographic SHA-256 content integrity on the pinned descriptor.
     """
+    created_local_reader = reader is None
     if reader is None:
         reader = _PinnedSafeTensorsReader(
             fd, expected_stat=expected_stat, stop_event=stop_event, io_threads=io_threads
@@ -826,63 +979,67 @@ def _read_heads_from_pinned_fd(
     else:
         reader.verify_unchanged()
 
-    if key_prefix is None:
-        if hasattr(os, "POSIX_FADV_SEQUENTIAL"):
-            _advise_fd(fd, reader.file_size, os.POSIX_FADV_SEQUENTIAL)
-        if expected_sha256 is not None:
-            got_sha = sha256_fd(fd)
-            if got_sha != expected_sha256:
-                raise RuntimeError(
-                    f"Pinned MoE shard for layer {layer_idx} failed SHA-256 integrity check on read "
-                    f"({got_sha[:12]} != {expected_sha256[:12]})"
-                )
-        keys_to_read = sorted(reader.keys())
-    else:
-        keys_to_read = sorted(k for k in reader.keys() if k.startswith(key_prefix))
-
-    h_check = hashlib.sha256() if expected_layer_digest is not None else None
-    span_starts: list[int] = []
-    span_ends: list[int] = []
-    for k in keys_to_read:
-        _, _, st_off, en_off = reader.get_meta(k)
-        span_starts.append(st_off)
-        span_ends.append(en_off)
-    leases: list[_SlabLease] = []
     try:
-        tensors, used_direct = reader.read_tensors_coalesced(
-            keys_to_read,
-            hash_updater=h_check,
-            slab_pool=slab_pool,
-            leases_out=leases if slab_pool is not None else None,
-        )
-        reader.verify_unchanged()
-        if h_check is not None:
-            got_dig = h_check.hexdigest()
-            if got_dig != expected_layer_digest:
-                raise RuntimeError(
-                    f"Pinned MoE layer {layer_idx} failed per-layer SHA-256 verification "
-                    f"({got_dig[:12]} != {expected_layer_digest[:12]})"
-                )
-        heads = _parse_heads_from_dict(
-            tensors,
-            layer_idx,
-            num_heads,
-            expected_num_experts=expected_num_experts,
-            expected_d_head=expected_d_head,
-            expected_d_expert=expected_d_expert,
-        )
-        del tensors
-    except BaseException:
-        for ls in leases:
-            ls.release()
-        raise
-    if not used_direct:
         if key_prefix is None:
-            if hasattr(os, "POSIX_FADV_DONTNEED"):
-                _advise_fd(fd, reader.file_size, os.POSIX_FADV_DONTNEED)
-        elif span_starts and span_ends:
-            reader.advise_dontneed_range(min(span_starts), max(span_ends))
-    return _LeasedHeadsList(heads, leases) if leases else heads
+            if hasattr(os, "POSIX_FADV_SEQUENTIAL"):
+                _advise_fd(fd, reader.file_size, os.POSIX_FADV_SEQUENTIAL)
+            if expected_sha256 is not None:
+                got_sha = sha256_fd(fd)
+                if got_sha != expected_sha256:
+                    raise RuntimeError(
+                        f"Pinned MoE shard for layer {layer_idx} failed SHA-256 integrity check on read "
+                        f"({got_sha[:12]} != {expected_sha256[:12]})"
+                    )
+            keys_to_read = sorted(reader.keys())
+        else:
+            keys_to_read = sorted(k for k in reader.keys() if k.startswith(key_prefix))
+
+        h_check = hashlib.sha256() if expected_layer_digest is not None else None
+        span_starts: list[int] = []
+        span_ends: list[int] = []
+        for k in keys_to_read:
+            _, _, st_off, en_off = reader.get_meta(k)
+            span_starts.append(st_off)
+            span_ends.append(en_off)
+        leases: list[_SlabLease] = []
+        try:
+            tensors, used_direct = reader.read_tensors_coalesced(
+                keys_to_read,
+                hash_updater=h_check,
+                slab_pool=slab_pool,
+                leases_out=leases if slab_pool is not None else None,
+            )
+            reader.verify_unchanged()
+            if h_check is not None:
+                got_dig = h_check.hexdigest()
+                if got_dig != expected_layer_digest:
+                    raise RuntimeError(
+                        f"Pinned MoE layer {layer_idx} failed per-layer SHA-256 verification "
+                        f"({got_dig[:12]} != {expected_layer_digest[:12]})"
+                    )
+            heads = _parse_heads_from_dict(
+                tensors,
+                layer_idx,
+                num_heads,
+                expected_num_experts=expected_num_experts,
+                expected_d_head=expected_d_head,
+                expected_d_expert=expected_d_expert,
+            )
+            del tensors
+        except BaseException:
+            for ls in leases:
+                ls.release()
+            raise
+        if not used_direct:
+            if key_prefix is None:
+                if hasattr(os, "POSIX_FADV_DONTNEED"):
+                    _advise_fd(fd, reader.file_size, os.POSIX_FADV_DONTNEED)
+            elif span_starts and span_ends:
+                reader.advise_dontneed_range(min(span_starts), max(span_ends))
+        return _LeasedHeadsList(heads, leases) if leases else heads
+    finally:
+        if created_local_reader:
+            reader.close_direct_fd()
 
 
 def _close_pinned_resources(shard_fds: dict[int, int], lock_box: list[Optional[int]]) -> None:
@@ -1079,7 +1236,7 @@ class Magi2MoELayerStreamer:
         self._unified_single_file = bool(unified_single_file)
         self._unified_reader: Optional[_PinnedSafeTensorsReader] = None
         self._slab_pool: Optional[_ReusableAlignedSlabPool] = (
-            _ReusableAlignedSlabPool(max_slots=2) if os.name == "posix" else None
+            _ReusableAlignedSlabPool(max_slots=2) if (os.name in ("posix", "nt") or _get_win_k32_api() is not None) else None
         )
 
         self._shard_paths: dict[int, Path] = {}
